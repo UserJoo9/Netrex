@@ -30,7 +30,11 @@ at exit) — the ``env`` fixture guarantees it via ``yield``/finally.
 
 
 # import asyncio
+import ipaddress
 import json
+import os
+import re
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
@@ -52,6 +56,7 @@ from quota.firewall import (
     SET_ALLOW,
     SET_BANS,
     SET_DENY,
+    SET_SCAN,
     FirewallManager,
     render_commands,
 )
@@ -65,6 +70,30 @@ BOX_IPS = ["192.168.2.1", "192.168.1.1"]
 
 def _run(coro):
     return _get_loop().run_until_complete(coro)
+
+
+def _find_v6(text: str) -> str | None:
+    """First IPv6 literal in ``text`` (bare address or CIDR), else None.
+
+    Proved against real nft 1.0.9 (``unshare -r -n nft --check -f``):
+    a v6 literal in an ``ip saddr`` rule or an ``ipv4_addr`` set element is
+    rejected, while ``192.168.2.10:22`` (v4:port) is not an IPv6 literal.
+    """
+    for tok in re.split(r"[\s{},;]+", text):
+        tok = tok.strip()
+        if not tok or ":" not in tok:
+            continue
+        parsed = None
+        try:
+            parsed = ipaddress.ip_address(tok)
+        except ValueError:
+            try:
+                parsed = ipaddress.ip_network(tok, strict=False)
+            except ValueError:
+                continue
+        if parsed.version == 6:
+            return tok
+    return None
 
 
 class FakeNft:
@@ -83,6 +112,19 @@ class FakeNft:
         self.counters: dict[str, int] = {}  # name -> packets
         self.scan_set: dict[str, int] = {}  # ip -> syn packets
         self.chain_rules: dict[str, list[str]] = {}  # hook -> [expr]
+        #: set name -> nft address type (from `add set` lines; the real table
+        #: defines every set as ipv4_addr).
+        self.set_types: dict[str, str] = {SET_ALLOW: "ipv4_addr",
+                                          SET_DENY: "ipv4_addr",
+                                          SET_BANS: "ipv4_addr",
+                                          SET_SCAN: "ipv4_addr"}
+        #: test hook: any `add` command whose text contains this substring is
+        #: rejected by nft (simulates a kernel rejection validation cannot see).
+        self.fail_substring: str | None = None
+        #: file modes (st_mode & 0o777) of every `-f` script the fake read.
+        self.script_modes: list[int] = []
+        #: text of the most recent `-f` script the fake read.
+        self.last_script: str = ""
         #: persistent write failure (add/flush/delete/reset all return 1).
         self.reject_writes = False
         #: simulates `nft flush ruleset` having wiped the table
@@ -98,11 +140,119 @@ class FakeNft:
             "set": {"elem": {ip: {"counter": {"packets": n}}
                              for ip, n in self.scan_set.items()}}})
 
+    def _validate_script_line(self, line: str,
+                              set_types: dict[str, str]) -> str | None:
+        """Validate one nft script line (v6 rejection); None when valid.
+
+        ``set_types`` is updated in order as `add set` lines are seen, so an
+        element line is checked against the set's type as declared in the
+        same script (real nft resolves the same way)."""
+        toks = line.split()
+        if len(toks) >= 2 and toks[0] == "add" and toks[1] == "set":
+            m = re.search(r"type\s+(ipv[46]_addr)", line)
+            if m and len(toks) >= 5:
+                set_types[toks[4]] = m.group(1)
+            return None
+        if len(toks) >= 2 and toks[0] == "add" and toks[1] == "element":
+            name = toks[4] if len(toks) >= 5 else ""
+            if set_types.get(name, "ipv4_addr") == "ipv4_addr":
+                bad = _find_v6(line)
+                if bad:
+                    return (f"fake: IPv6 value {bad!r} in ipv4_addr set "
+                            f"{name}")
+            return None
+        bad = _find_v6(line)
+        if bad:
+            return f"fake: IPv6 value {bad!r} is not valid here"
+        return None
+
+    @staticmethod
+    def _script_line_argv(line: str) -> list[str]:
+        """Rebuild the per-command argv for one serialized script line.
+
+        The manager serializes each rendered command with " ".join(cmd), so
+        ``inet quota_firewall`` (one argv element) becomes two words on the
+        line; this folds it back so the per-command branches see the same
+        argv shape they get from a direct call."""
+        toks = line.split()
+        verb, obj = toks[0], toks[1]
+        table = "inet quota_firewall"
+        if verb == "add" and obj == "table":
+            return ["add", "table", table]
+        if verb == "flush":
+            return ["flush", "table", table]
+        if verb == "add" and obj == "chain":
+            return ["add", "chain", table, toks[4], " ".join(toks[5:])]
+        if verb == "add" and obj == "set":
+            return ["add", "set", table, toks[4], " ".join(toks[5:])]
+        if verb == "add" and obj == "counter":
+            return ["add", "counter", table, toks[4]]
+        if verb == "add" and obj == "element":
+            return ["add", "element", table, toks[4], " ".join(toks[5:])]
+        if verb == "add" and obj == "rule":
+            return ["add", "rule", table, toks[4], " ".join(toks[5:])]
+        if verb == "delete" and obj == "element":
+            return ["delete", "element", table, toks[4], " ".join(toks[5:])]
+        return toks
+
+    def _run_script(self, args: list[str]) -> tuple[int, str]:
+        """Handle ``nft [-f FILE | --check -f FILE]`` all-or-nothing.
+
+        Proved against real nft 1.0.9 in a user namespace: a mid-file failure
+        leaves the previous ruleset byte-identical (the `flush table` inside
+        the failed script does NOT take effect), and `--check` validates
+        without mutating anything."""
+        check = args[0] in ("--check", "-c")
+        try:
+            fidx = args.index("-f")
+            path = args[fidx + 1]
+        except (ValueError, IndexError):
+            return 1, "fake: -f requires a file"
+        try:
+            self.script_modes.append(os.stat(path).st_mode & 0o777)
+        except OSError as exc:
+            return 1, f"fake: cannot stat {path}: {exc}"
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            return 1, f"fake: cannot read {path}: {exc}"
+        self.last_script = text
+        lines = [ln.strip() for ln in text.splitlines()
+                 if ln.strip() and not ln.strip().startswith("#")]
+        # Validation pass: the WHOLE script before ANY mutation.
+        set_types = dict(self.set_types)
+        for ln in lines:
+            err = self._validate_script_line(ln, set_types)
+            if err:
+                return 1, err
+        if self.fail_substring and self.fail_substring in text:
+            return 1, (f"fake: nft rejected script containing "
+                       f"{self.fail_substring!r}")
+        if check:
+            return 0, ""
+        if self.reject_writes:
+            return 1, "fake: write rejected"
+        saved = self.reject_writes
+        self.reject_writes = False
+        try:
+            for ln in lines:
+                code, out = self(["nft", *self._script_line_argv(ln)])
+                if code != 0:
+                    return code, out
+        finally:
+            self.reject_writes = saved
+        return 0, ""
+
     def __call__(self, argv: list[str]) -> tuple[int, str]:
         self.calls.append(list(argv))
         if argv[0] != "nft":
             return 1, f"unknown binary {argv[0]}"
         args = argv[1:]
+        if args and args[0] in ("-f", "--check", "-c"):
+            return self._run_script(args)
+        if args and args[0] == "add" and self.fail_substring \
+                and self.fail_substring in " ".join(argv):
+            return 1, (f"fake: nft rejected {self.fail_substring!r}")
         if self.reject_writes and args[0] in ("add", "flush", "delete", "reset"):
             return 1, "fake: write rejected"
         if args[:2] == ["list", "table"]:
@@ -129,11 +279,20 @@ class FakeNft:
         if args[0] == "add":
             if args[1] == "rule":
                 expr = args[-1]
+                bad = _find_v6(expr)
+                if bad:
+                    return 1, (f"fake: IPv6 value {bad!r} is not valid in "
+                               f"an IPv4 rule")
                 self.rules.append(expr)
                 hook = args[3]
                 self.chain_rules.setdefault(hook, []).append(expr)
                 return 0, ""
-            if args[1] in ("table", "chain", "set"):
+            if args[1] in ("table", "chain"):
+                return 0, ""
+            if args[1] == "set":
+                m = re.search(r"type\s+(ipv[46]_addr)", args[-1])
+                if m:
+                    self.set_types[args[3]] = m.group(1)
                 return 0, ""
             if args[1] == "counter":
                 self.counters.setdefault(args[-1], 0)
@@ -147,6 +306,12 @@ class FakeNft:
                     name = args[2].split()[-1]
                 members = {m.strip()
                            for m in args[-1].strip("{}").split(",") if m.strip()}
+                if self.set_types.get(name, "ipv4_addr") == "ipv4_addr":
+                    for m in members:
+                        bad = _find_v6(m.split()[0] if m.split() else m)
+                        if bad:
+                            return 1, (f"fake: IPv6 value {bad!r} in "
+                                       f"ipv4_addr set {name}")
                 if name == SET_BANS:
                     for m in members:
                         ip, _, timeout = m.partition("timeout")
@@ -156,9 +321,10 @@ class FakeNft:
                 return 0, ""
             return 0, ""
         if args[0] == "flush" and args[1] == "table":
+            # Real nft `flush table` clears rules but NOT set elements
+            # (proved in a user namespace: elements survive the flush).
             self.rules = []
             self.chain_rules = {}
-            self.bans = {}
             return 0, ""
         if args[0] == "delete" and args[1] == "element":
             name = args[2].split()[-1]
@@ -888,3 +1054,355 @@ def test_lan_guard_skipped_without_local_networks():
     """No resolvable home network => never emit a rule that could drop everyone."""
     cmds = render_commands(_base_cfg(), "lan", [], [])
     assert "tcp dport 8080 ct state new" not in " | ".join(_rules(cmds))
+
+# ---------------------------------------------------------------------------
+# 10. P0-1 — firewall fail-open (TDD red, 2026-11-29)
+#
+# Every test here FAILS on the base (it reproduces the bug) and passes after
+# the fix. FakeNft fidelity was proved against real nft 1.0.9 first (in a
+# user namespace, where the sandbox allows CAP_NET_ADMIN):
+#   * `nft --check -f` accepts a valid script (rc 0) and rejects a v6 literal
+#     in an `ip saddr` rule or an `ipv4_addr` set element (rc 1).
+#   * `nft -f` is transactional: a script whose LAST rule is v6 fails with
+#     rc 1 and the previous ruleset is byte-identical afterwards — the
+#     `flush table` inside the failed script does NOT take effect.
+#   * `flush table` clears rules but NOT set elements.
+# The live box (`nft --version` on the owner's box) is still a Phase 5 item:
+# this VM's nft is 1.0.9, the box's version was never read.
+# ---------------------------------------------------------------------------
+
+V6_CIDR = "2001:db8::/32"
+V6_IP = "2001:db8::1"
+
+
+def _api_app(env):
+    service = QuotaService(env.db, timezone=TZ)
+    return create_app(env.db, service, SnapshotHolder(), firewall=env.fw)
+
+
+def _login(c):
+    assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+
+
+def _flush_calls(fake):
+    return [c for c in fake.calls
+            if len(c) > 2 and c[1] == "flush" and c[2] == "table"]
+
+
+def test_fake_nft_rejects_ipv6_rule_and_element():
+    """The fake models real nft: v6 is rejected in rules and ipv4 sets."""
+    fake = FakeNft()
+    assert fake(["nft", "add", "rule", "inet quota_firewall", "fw_input",
+                 "ip saddr 2001:db8::/32 drop"])[0] != 0
+    assert fake(["nft", "add", "element", "inet quota_firewall", SET_ALLOW,
+                 "{ 2001:db8::/32 }"])[0] != 0
+    assert fake.rules == []
+    assert fake.elements[SET_ALLOW] == set()
+    # v4 still accepted, and v4:port is not mistaken for v6
+    assert fake(["nft", "add", "rule", "inet quota_firewall", "fw_input",
+                 "ip saddr 10.0.0.1 accept"])[0] == 0
+    assert fake(["nft", "add", "element", "inet quota_firewall", SET_ALLOW,
+                 "{ 10.0.0.0/8 }"])[0] == 0
+
+
+def test_fake_nft_f_script_is_all_or_nothing(tmp_path):
+    """A mid-script v6 failure mutates nothing; --check mutates nothing."""
+    fake = FakeNft()
+    good = tmp_path / "good.nft"
+    good.write_text(
+        "add table inet quota_firewall\n"
+        "add chain inet quota_firewall fw_input "
+        "{ type filter hook input priority -100; policy accept; }\n"
+        "add set inet quota_firewall fw_allow "
+        "{ type ipv4_addr; flags interval; }\n"
+        "add element inet quota_firewall fw_allow { 10.0.0.0/8 }\n"
+        "add rule inet quota_firewall fw_input ip saddr 10.0.0.1 accept\n")
+    assert fake(["nft", "-f", str(good)])[0] == 0
+    assert fake.elements[SET_ALLOW] == {"10.0.0.0/8"}
+    assert fake.rules == ["ip saddr 10.0.0.1 accept"]
+    before_rules, before_elems = list(fake.rules), dict(fake.elements)
+    bad = tmp_path / "bad.nft"
+    bad.write_text(
+        "add table inet quota_firewall\n"
+        "flush table inet quota_firewall\n"
+        "add rule inet quota_firewall fw_input ip saddr 10.0.0.9 accept\n"
+        "add element inet quota_firewall fw_allow { 2001:db8::/32 }\n")
+    code, out = fake(["nft", "-f", str(bad)])
+    assert code != 0 and "2001:db8" in out
+    assert fake.rules == before_rules, "failed script must not flush rules"
+    assert fake.elements == before_elems, "failed script must not add elements"
+    # --check validates the same script without touching state, and accepts
+    # the good script without touching state either.
+    assert fake(["nft", "--check", "-f", str(bad)])[0] != 0
+    assert fake.rules == before_rules
+    assert fake(["nft", "--check", "-f", str(good)])[0] == 0
+    assert fake.rules == before_rules
+
+
+def test_ipv6_allow_rule_src_flushes_nothing_and_persists_nothing(env):
+    _run(env.fw.safe_apply(_base_cfg()))
+    good_db = _run(env.db.get_setting("firewall_config"))
+    env.fake.calls.clear()
+    result = _run(env.fw.safe_apply(_base_cfg(rules=[
+        {"name": "v6", "chain": "forward", "action": "allow",
+         "src": V6_CIDR, "protocol": "tcp", "dst_port": 80}])))
+    assert result["ok"] is False
+    assert _flush_calls(env.fake) == [], "v6 must be rejected before any flush"
+    assert _run(env.db.get_setting("firewall_config")) == good_db
+    assert env.fw._config.get("rules") == []
+
+
+def test_ipv6_allow_cidr_rejected_before_flush(env):
+    _run(env.fw.safe_apply(_base_cfg()))
+    good_db = _run(env.db.get_setting("firewall_config"))
+    env.fake.calls.clear()
+    result = _run(env.fw.safe_apply(_base_cfg(allow_cidrs=[V6_CIDR])))
+    assert result["ok"] is False
+    assert _flush_calls(env.fake) == [], "v6 allow-list must fail at validation"
+    assert _run(env.db.get_setting("firewall_config")) == good_db
+    assert V6_CIDR not in json.dumps(env.fw._config)
+
+
+def test_ipv6_deny_cidr_returns_422_not_500(env):
+    # The base crashes sanitize() with an uncaught TypeError here (500);
+    # the fix is a clean 422 naming the field and the value (AC1.6).
+    with TestClient(_api_app(env), raise_server_exceptions=False) as c:
+        _login(c)
+        r = c.post("/api/firewall", json=_base_cfg(deny_cidrs=[V6_CIDR]))
+        assert r.status_code == 422, r.text
+        assert "deny_cidrs" in r.text and "2001:db8" in r.text
+
+
+@pytest.mark.parametrize("payload", [
+    {"services": [{"name": "s", "protocol": "tcp", "port": 80,
+                   "source": V6_CIDR}]},
+    {"port_forwards": [{"name": "f", "protocol": "tcp", "source_port": 2222,
+                        "target_ip": V6_IP, "target_port": 22}]},
+    {"dmz": V6_IP},
+    {"probe_ip": V6_IP},
+    {"rules": [{"name": "r", "chain": "forward", "action": "allow",
+                "dst": V6_CIDR}]},
+])
+def test_ipv6_service_source_forward_target_dmz_probe_rejected(env, payload):
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall", json={**_base_cfg(), **payload})
+        assert r.status_code == 422, r.text
+        assert "2001:db8" in r.text
+
+
+def test_atomic_apply_mid_script_failure_keeps_previous_ruleset(env):
+    """A failure nft rejects mid-script (that validation cannot foresee)
+    leaves the previous ruleset byte-identical: rules, sets, bans, counters.
+
+    The plan names this test for a v6 element; after the §1.2 boundary no v6
+    value can reach render at all, so the unvalidatable failure is simulated
+    with FakeNft.fail_substring instead. V6-mid-script atomicity is proved
+    at the fake level by test_fake_nft_f_script_is_all_or_nothing.
+    """
+    _run(env.fw.safe_apply(_base_cfg(
+        allow_cidrs=["10.0.0.0/8"],
+        rules=[{"name": "torrent", "chain": "forward", "action": "deny",
+                "protocol": "tcp", "dst_port": 6881}])))
+    _run(env.fw.ban_ip("203.0.113.9", 1800, "manual"))
+    before_rules = list(env.fake.rules)
+    before_elems = {k: set(v) for k, v in env.fake.elements.items()}
+    before_bans = dict(env.fake.bans)
+    env.fake.fail_substring = "203.0.113.99"
+    assert env.fw.apply(_base_cfg(deny_cidrs=["203.0.113.99"])) is False
+    assert env.fake.rules == before_rules
+    assert env.fake.elements == before_elems
+    assert env.fake.bans == before_bans
+
+
+def test_apply_serializes_to_single_nft_script(env, tmp_path):
+    """apply() programs via one `nft -f` script (0600, deleted after)."""
+    _run(env.fw.safe_apply(_base_cfg(
+        rules=[{"name": "torrent", "chain": "forward", "action": "deny",
+                "protocol": "tcp", "dst_port": 6881}])))
+    script_calls = [c for c in env.fake.calls if "-f" in c]
+    assert script_calls, "apply must go through nft -f"
+    assert any(c[1] == "-f" for c in script_calls), "real apply, not just --check"
+    assert any(c[1] == "--check" for c in script_calls), "dry run first"
+    assert env.fake.script_modes and all(m == 0o600
+                                          for m in env.fake.script_modes)
+    assert "tcp dport 6881" in env.fake.last_script
+    assert "flush table inet quota_firewall" in env.fake.last_script
+    script_path = next(c[c.index("-f") + 1] for c in script_calls
+                       if c[1] == "-f")
+    assert not Path(script_path).exists(), "temp script must be deleted"
+
+
+def test_failed_apply_never_persists_config(env, tmp_path):
+    env.fw._state_dir = tmp_path / "state"
+    _run(env.fw.safe_apply(_base_cfg(deny_cidrs=["198.51.100.0/24"])))
+    good_db = _run(env.db.get_setting("firewall_config"))
+    good_mirror = (tmp_path / "state" / "firewall_config.json").read_text(
+        encoding="utf-8")
+    good_last = _run(env.db.get_setting("firewall_last_good"))
+    good_cfg = json.loads(json.dumps(env.fw._config))
+    env.fake.reject_writes = True
+    result = _run(env.fw.safe_apply(
+        _base_cfg(deny_cidrs=["203.0.113.0/24"])))
+    assert result["ok"] is False
+    assert _run(env.db.get_setting("firewall_config")) == good_db
+    assert (tmp_path / "state" / "firewall_config.json").read_text(
+        encoding="utf-8") == good_mirror
+    assert _run(env.db.get_setting("firewall_last_good")) == good_last
+    assert env.fw._config == good_cfg
+
+
+def _seed_poisoned(env, tmp_path):
+    """Seed DB + mirror with a v6-poisoned config; returns the last-good."""
+    env.fw._state_dir = tmp_path / "state"
+    _run(env.fw.safe_apply(_base_cfg(deny_cidrs=["198.51.100.0/24"])))
+    poison = _base_cfg(allow_cidrs=[V6_CIDR])
+    _run(env.db.set_setting("firewall_config",
+                            json.dumps(poison, sort_keys=True)))
+    (tmp_path / "state" / "firewall_config.json").write_text(
+        json.dumps(poison, sort_keys=True), encoding="utf-8")
+    return poison
+
+
+def test_poisoned_config_on_boot_is_quarantined(env, tmp_path):
+    _seed_poisoned(env, tmp_path)
+    cfg = _run(env.fw.load_config())
+    assert V6_CIDR not in json.dumps(cfg)
+    q = env.fw.quarantine_info
+    assert q is not None
+    assert V6_CIDR in " ".join(q["fields"]) or "allow_cidrs" in " ".join(q["fields"])
+    assert _run(env.db.get_setting(q["backup"])) != "", "poison kept in DB backup"
+    assert V6_CIDR in _run(env.db.get_setting(q["backup"]))
+    assert Path(q["backup_file"]).exists(), "poison kept in mirror backup"
+    assert V6_CIDR in Path(q["backup_file"]).read_text(encoding="utf-8")
+    # The replacement good config is what is stored now (both stores).
+    assert "198.51.100.0/24" in _run(env.db.get_setting("firewall_config"))
+    assert V6_CIDR not in _run(env.db.get_setting("firewall_config"))
+    assert "198.51.100.0/24" in (tmp_path / "state" /
+                                 "firewall_config.json").read_text(encoding="utf-8")
+    # Quarantine is idempotent: a second load does not rename again.
+    q2 = _run(env.fw.load_config())
+    assert env.fw.quarantine_info["backup"] == q["backup"]
+    assert q2 == cfg
+    # Reconcile applies last-good, never the poison.
+    _run(env.fw.reconcile())
+    assert "198.51.100.0/24" in env.fake.elements[SET_DENY]
+    assert V6_CIDR not in json.dumps(env.fake.elements)
+    assert not any("2001:" in r for r in env.fake.rules)
+    # And GET /api/firewall surfaces the quarantine.
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        data = c.get("/api/firewall").json()
+        assert data["quarantined"] is not None
+        assert "backup" in data["quarantined"]
+
+
+def test_reconcile_does_not_reflush_poisoned_config(env, tmp_path):
+    _seed_poisoned(env, tmp_path)
+    _run(env.fw.reconcile())
+    n = len(_flush_calls(env.fake))
+    assert n >= 1, "the last-good apply flushes once"
+    env.fw._fail_mono -= 61  # force the retry window open (base retries poison)
+    _run(env.fw.reconcile())
+    _run(env.fw.reconcile())
+    assert len(_flush_calls(env.fake)) == n, \
+        "a quarantined config must never be re-flushed"
+
+
+def test_ban_ipv6_reports_failure(env):
+    assert _run(env.fw.ban_ip(V6_IP, 1800, "manual")) is False
+    assert env.fake.bans == {}
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall/ban",
+                   json={"ip": V6_IP, "seconds": 1800, "reason": "manual"})
+        assert r.status_code == 400, r.text
+
+
+def test_ban_while_nft_down_reports_failure(env):
+    _run(env.fw.reconcile())
+    env.fake.reject_writes = True
+    assert _run(env.fw.ban_ip("203.0.113.9", 1800, "manual")) is False
+    assert "203.0.113.9" not in env.fw.list_bans()
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall/ban",
+                   json={"ip": "203.0.113.9", "seconds": 1800,
+                         "reason": "manual"})
+        assert r.status_code == 400, r.text
+
+
+def test_unban_while_nft_down_reports_failure(env):
+    _run(env.fw.reconcile())
+    _run(env.fw.ban_ip("203.0.113.9", 1800, "manual"))
+    env.fake.reject_writes = True
+    assert _run(env.fw.unban_ip("203.0.113.9")) is False
+    assert "203.0.113.9" in env.fake.bans
+
+
+def test_revert_failed_apply_reports_failure(env):
+    _run(env.fw.safe_apply(_base_cfg()))
+    env.fake.reject_writes = True
+    result = _run(env.fw.revert_last_good())
+    assert result["ok"] is False
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall/revert")
+        assert r.status_code == 500, r.text
+
+
+def test_safe_apply_disabled_reports_apply_failure(env):
+    env.fake.reject_writes = True
+    result = _run(env.fw.safe_apply(_base_cfg(enabled=False)))
+    assert result["ok"] is False
+
+
+@pytest.mark.parametrize("payload", [
+    {"syn_flood": {"rate": -5, "burst": 20}},
+    {"syn_flood": {"rate": 0, "burst": 20}},
+    {"syn_flood": {"rate": "fast", "burst": 20}},
+    {"brute_force": {"threshold": 0, "ban_seconds": 1800}},
+    {"scan_detect": {"enabled": True, "syn_threshold": -1,
+                     "ban_seconds": 3600}},
+])
+def test_bad_syn_flood_rate_rejected_and_not_persisted(env, payload):
+    _run(env.fw.safe_apply(_base_cfg()))
+    good_db = _run(env.db.get_setting("firewall_config"))
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall", json={**_base_cfg(), **payload})
+        assert r.status_code == 422, r.text
+    assert _run(env.db.get_setting("firewall_config")) == good_db
+
+
+def test_invalid_allow_cidr_warns_and_is_not_shown_as_enforced(env):
+    clean = env.fw.sanitize(_base_cfg(
+        allow_cidrs=["garbage", "10.0.0.0/8", V6_CIDR],
+        deny_cidrs=["192.168.2.0/24"]))
+    assert clean["allow_cidrs"] == ["10.0.0.0/8"]
+    warnings = clean.pop("_warnings", [])
+    assert any("garbage" in w for w in warnings), warnings
+    assert any(V6_CIDR in w for w in warnings), warnings
+    assert any("192.168.2.0/24" in w for w in warnings), warnings
+    # API: a garbage allow entry is a 422 (strict boundary), and a deny
+    # covering a protected IP is warned about by name, never enforced.
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall",
+                   json=_base_cfg(allow_cidrs=["garbage"]))
+        assert r.status_code == 422, r.text
+        r = c.post("/api/firewall",
+                   json=_base_cfg(deny_cidrs=["192.168.2.0/24"]))
+        assert r.status_code == 200, r.text
+        assert any("192.168.2.0/24" in w for w in r.json()["warnings"])
+        assert c.get("/api/firewall").json()["config"]["deny_cidrs"] == []
+
+
+def test_post_firewall_ipv6_rule_returns_422(env):
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall", json=_base_cfg(rules=[
+            {"name": "v6", "chain": "forward", "action": "allow",
+             "src": V6_CIDR, "protocol": "tcp", "dst_port": 80}]))
+        assert r.status_code == 422, r.text
+        assert "rules[0].src" in r.text and "2001:db8" in r.text
