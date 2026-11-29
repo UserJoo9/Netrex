@@ -726,3 +726,57 @@ def test_login_limiter_escalation():
     assert retry2 > retry1
     lim.success(key)
     assert lim.check(key, now + 3.6) == 0.0
+
+
+def test_login_limiter_configure_custom_attempts_and_duration():
+    """configure(3, 60): the 4th consecutive failure arms a 60 s lockout,
+    and the lockout expires after the configured duration."""
+    from api.app import _LoginLimiter
+    lim = _LoginLimiter()
+    lim.configure(3, 60)
+    key = "ip:10.0.0.9"
+    now = 1000.0
+    for i in range(3):
+        assert lim.check(key, now + i) == 0.0
+        lim.fail(key, now + i)
+    # 3 failures: still inside the configured budget (backoff only)
+    assert lim.check(key, now + 3.0) == 0.0
+    lim.fail(key, now + 3.0)  # 4th consecutive failure -> lockout
+    retry = lim.check(key, now + 3.5)
+    assert 55.0 < retry <= 60.0
+    # lockout expires after the configured duration
+    assert lim.check(key, now + 3.0 + 60.5) == 0.0
+    # a success resets the configured budget too
+    lim.success(key)
+    for i in range(3):
+        lim.fail(key, now + 200 + i)
+    assert lim.check(key, now + 203.0) == 0.0
+
+
+def test_login_limiter_defaults_when_unconfigured():
+    """No configure() call: the limiter behaves exactly as before —
+    12 attempts / 1800 s lockout."""
+    from api.app import _LoginLimiter
+    lim = _LoginLimiter()
+    key = "ip:10.0.0.9"
+    now = 1000.0
+    for i in range(12):
+        lim.fail(key, now + i)
+    # 12 failures only arm backoff (capped at 300 s), not the lockout
+    assert lim.check(key, now + 12.0) < 1800.0
+    lim.fail(key, now + 12.0)  # 13th consecutive failure -> lockout
+    retry = lim.check(key, now + 12.5)
+    assert 1700.0 < retry <= 1800.0
+
+
+def test_login_limiter_configure_global_breaker_duration():
+    """The global circuit breaker trips for the CONFIGURED lockout
+    duration, not the hardcoded 1800 s."""
+    from api.app import _LoginLimiter
+    lim = _LoginLimiter()
+    lim.configure(3, 60)
+    now = 1000.0
+    for i in range(50):
+        lim.fail(f"ip:10.0.0.{i}", now)
+    retry = lim.check("ip:10.9.9.9", now + 1.0)
+    assert 55.0 < retry <= 60.0

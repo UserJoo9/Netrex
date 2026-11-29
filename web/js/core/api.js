@@ -21,6 +21,11 @@ async function req(method, path, body) {
     const msg = (data && data.detail) || `HTTP ${res.status}`;
     const error = new Error(typeof msg === "string" ? nice(msg) : JSON.stringify(msg));
     if (data && data.detail !== undefined) error.detail = data.detail;
+    // Callers that need to tell a 429 (login lockout) from any other
+    // failure read the status and the Retry-After wait here.
+    error.status = res.status;
+    const ra = res.headers.get("Retry-After");
+    if (ra !== null) { const n = parseInt(ra, 10); if (Number.isFinite(n)) error.retryAfter = n; }
     throw error;
   }
   return data;

@@ -109,6 +109,97 @@ def test_login_rate_limit(client):
     assert r.status_code == 429
 
 
+def test_login_settings_defaults(client):
+    """Fresh DB (no keys saved): the settings endpoint serves today's
+    behaviour — 12 attempts / 1800 s."""
+    c, _, _ = client
+    r = c.get("/api/login/settings")
+    assert r.status_code == 401  # auth required
+    _login(c)
+    r = c.get("/api/login/settings")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"lockout_attempts": 12, "lockout_seconds": 1800}
+
+
+def test_login_settings_persist_and_read_back(client):
+    """Saving new values persists them in the DB settings store and a
+    partial save leaves the other value untouched."""
+    c, db, _ = client
+    _login(c)
+    r = c.post("/api/login/settings",
+               json={"lockout_attempts": 3, "lockout_seconds": 60})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"lockout_attempts": 3, "lockout_seconds": 60}
+    r = c.get("/api/login/settings")
+    assert r.json() == {"lockout_attempts": 3, "lockout_seconds": 60}
+    stored = _get_loop().run_until_complete(
+        db.get_setting("login_lockout_attempts", ""))
+    assert stored == "3"
+    stored = _get_loop().run_until_complete(
+        db.get_setting("login_lockout_seconds", ""))
+    assert stored == "60"
+    # partial save: only the attempts change
+    r = c.post("/api/login/settings", json={"lockout_attempts": 5})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"lockout_attempts": 5, "lockout_seconds": 60}
+
+
+def test_login_settings_enforcement(client):
+    """The login path enforces the SAVED values: with attempts=3,
+    lockout=60, the 4th consecutive failure arms a 60 s lockout and the
+    next attempt gets 429 with Retry-After <= 61."""
+    c, _, _ = client
+    _login(c)
+    r = c.post("/api/login/settings",
+               json={"lockout_attempts": 3, "lockout_seconds": 60})
+    assert r.status_code == 200, r.text
+    for i in range(4):
+        r = c.post("/api/login", json={"password": f"wrong-{i}"})
+        assert r.status_code == 401, r.text
+    r = c.post("/api/login", json={"password": "wrong-4"})
+    assert r.status_code == 429, r.text
+    retry_after = int(r.headers.get("Retry-After", "0"))
+    assert 1 <= retry_after <= 61
+
+
+def test_login_settings_invalid(client):
+    """Out-of-range values are rejected (422): attempts 1-100,
+    seconds 60-86400."""
+    c, _, _ = client
+    _login(c)
+    for body in ({"lockout_attempts": 0}, {"lockout_attempts": 101},
+                 {"lockout_seconds": 30}, {"lockout_seconds": 86401},
+                 {"lockout_attempts": "three"}):
+        r = c.post("/api/login/settings", json=body)
+        assert r.status_code == 422, (body, r.text)
+    # rejected saves changed nothing
+    r = c.get("/api/login/settings")
+    assert r.json() == {"lockout_attempts": 12, "lockout_seconds": 1800}
+
+
+def test_login_settings_survive_restart(tmp_path):
+    """Saved values survive a restart: a second app instance over the
+    same DB reads them at startup (lifespan load)."""
+    database = _db.Database(tmp_path / "restart.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0, tzinfo=TZ))
+    holder = SnapshotHolder()
+
+    async def _init():
+        await database.connect()
+        await database.set_setting("login_lockout_attempts", "3")
+        await database.set_setting("login_lockout_seconds", "60")
+
+    _get_loop().run_until_complete(_init())
+    app = create_app(database, service, holder)
+    with TestClient(app) as c:
+        _login(c)
+        r = c.get("/api/login/settings")
+        assert r.status_code == 200, r.text
+        assert r.json() == {"lockout_attempts": 3, "lockout_seconds": 60}
+    _get_loop().run_until_complete(database.close())
+
+
 def test_legacy_password_hash_verified_and_rehashed(client):
     """Pre-v0.2.1 hashes were PBKDF2 at 200k in the 2-part format — they must
     still verify, and a successful login must upgrade the stored hash to the

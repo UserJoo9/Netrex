@@ -50,7 +50,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          FirewallGeoUpdate, FirewallUnbanRequest,
                          UpnpConfigUpdate, UpnpRemove,
                          GuestUpdate, GuestVoucherCreate, GuestVoucherRedeem,
-                         LoginRequest, MacListsUpdate,
+                         LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
                          NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, RechargeCreate, SetupComplete,
                          StaticLeaseCreate,
@@ -190,6 +190,12 @@ class _LoginLimiter:
     touching the PBKDF2 path. Past ``LOGIN_LOCKOUT_FAILURES`` consecutive
     failures the next_allowed jumps to a 30-minute lockout. A success resets
     every bucket. The global breaker mirrors the same shape over all sources.
+
+    The lockout budget and duration are admin-configurable (DB settings
+    ``login_lockout_attempts`` / ``login_lockout_seconds``, served by
+    ``GET/POST /api/login/settings``): ``configure()`` replaces the two
+    module constants for THIS instance only — the constants stay the
+    defaults, and a lockout already armed keeps its original expiry.
     """
 
     def __init__(self) -> None:
@@ -197,6 +203,15 @@ class _LoginLimiter:
         self._next_allowed: dict[str, float] = {}
         self._global_fails: list[float] = []       # timestamps of all failures
         self._global_next_allowed = 0.0
+        self._lockout_attempts = LOGIN_LOCKOUT_FAILURES
+        self._lockout_sec = float(LOGIN_LOCKOUT_SEC)
+
+    def configure(self, max_attempts: int, lockout_sec: float) -> None:
+        """Apply the admin-configured lockout (attempts, seconds). Only
+        failures AFTER the change use the new values; a lockout already
+        armed keeps the expiry it was given."""
+        self._lockout_attempts = max(1, int(max_attempts))
+        self._lockout_sec = max(1.0, float(lockout_sec))
 
     def _retry_after(self, key: str) -> float:
         """Seconds until the next attempt for ``key`` is processed (0 = now)."""
@@ -221,8 +236,8 @@ class _LoginLimiter:
         # No delay for the first LOGIN_FREE_FAILURES failures (typo-friendly);
         # the failure that CROSSES the free tier arms the first backoff step,
         # so the NEXT attempt is the first one throttled.
-        if fails > LOGIN_LOCKOUT_FAILURES:
-            self._next_allowed[key] = now + LOGIN_LOCKOUT_SEC
+        if fails > self._lockout_attempts:
+            self._next_allowed[key] = now + self._lockout_sec
         elif fails > LOGIN_FREE_FAILURES:
             delay = (LOGIN_BACKOFF_BASE_SEC *
                      (LOGIN_BACKOFF_FACTOR ** (fails - LOGIN_FREE_FAILURES - 1)))
@@ -232,7 +247,7 @@ class _LoginLimiter:
                               if now - t <= LOGIN_GLOBAL_WINDOW_SEC]
         self._global_fails.append(now)
         if len(self._global_fails) >= LOGIN_GLOBAL_MAX_FAILURES:
-            self._global_next_allowed = now + LOGIN_LOCKOUT_SEC
+            self._global_next_allowed = now + self._lockout_sec
 
     def success(self, key: str) -> None:
         self._fails.pop(key, None)
@@ -4134,6 +4149,41 @@ def create_app(
     #: same PBKDF2 time as a real one (no username-enumeration timing oracle).
     _DUMMY_HASH = _hash_password(secrets.token_hex(16))
 
+    async def _login_settings() -> dict[str, int]:
+        """Current login-protection values from the DB settings store;
+        absent (fresh DB) or unreadable keys fall back to today's
+        behaviour (12 attempts / 1800 s)."""
+        try:
+            attempts = int(await database.get_setting(
+                "login_lockout_attempts", "") or LOGIN_LOCKOUT_FAILURES)
+        except (TypeError, ValueError):
+            attempts = LOGIN_LOCKOUT_FAILURES
+        try:
+            seconds = int(await database.get_setting(
+                "login_lockout_seconds", "") or LOGIN_LOCKOUT_SEC)
+        except (TypeError, ValueError):
+            seconds = int(LOGIN_LOCKOUT_SEC)
+        return {"lockout_attempts": attempts, "lockout_seconds": seconds}
+
+    @app.get("/api/login/settings", dependencies=[Depends(_require_auth)])
+    async def get_login_settings() -> dict[str, Any]:
+        return await _login_settings()
+
+    @app.post("/api/login/settings", dependencies=[Depends(_require_auth)])
+    async def update_login_settings(body: LoginSettingsUpdate) -> dict[str, Any]:
+        """Persist the login-protection values and apply them to the
+        running limiter at once (a partial save leaves the other value
+        untouched). Returns the current values."""
+        if body.lockout_attempts is not None:
+            await database.set_setting("login_lockout_attempts",
+                                       str(body.lockout_attempts))
+        if body.lockout_seconds is not None:
+            await database.set_setting("login_lockout_seconds",
+                                       str(body.lockout_seconds))
+        cur = await _login_settings()
+        login_limiter.configure(cur["lockout_attempts"], cur["lockout_seconds"])
+        return cur
+
     def _secure_cookies() -> bool:
         return (bool(getattr(web_cfg, "tls_certfile", "")) or
                 bool(getattr(web_cfg, "secure_cookies", False)))
@@ -4469,6 +4519,11 @@ def create_app(
     async def _lifespan(_app: FastAPI):
         # startup
         await _ensure_admin_password(database)
+        # Login-protection values saved by the admin survive a restart:
+        # load them into the limiter before the first login is served.
+        _saved_login = await _login_settings()
+        login_limiter.configure(_saved_login["lockout_attempts"],
+                                _saved_login["lockout_seconds"])
         await service.ensure_period()
         push_task = asyncio.get_running_loop().create_task(_push_loop())
         # Auto-restore persistent VPN tunnel if previously connected
