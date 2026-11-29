@@ -44,6 +44,7 @@ export default {
   "sys.about": "About",
     "unit.ps": "/s", "unit.b": "B", "unit.kb": "KB", "unit.mb": "MB", "unit.gb": "GB",
   "vpn.connected": "Connected", "vpn.connecting": "Connecting…", "vpn.disconnected": "Disconnected", "vpn.error": "Error",
+  "vpn.verify_failed": "VPN verification failed: {msg}", "vpn.pin_failed": "VPN server address could not be resolved: {host}", "vpn.verifying": "Verifying tunnel…",
   "vpn.connect": "Connect", "vpn.disconnect": "Disconnect", "vpn.nonode": "No VPN node selected",
   "vpn.down": "Download speed", "vpn.up": "Upload speed", "vpn.sess_down": "Session download", "vpn.sess_up": "Session upload",
   "vpn.conns": "Active connections", "vpn.uptime": "Uptime",

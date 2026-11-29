@@ -43,6 +43,7 @@ export default {
   "sys.about": "حول",
     "unit.ps": "/ث", "unit.b": "بايت", "unit.kb": "ك.ب", "unit.mb": "م.ب", "unit.gb": "جيجا",
   "vpn.connected": "متصل", "vpn.connecting": "جارٍ الاتصال…", "vpn.disconnected": "غير متصل", "vpn.error": "خطأ",
+  "vpn.verify_failed": "فشل التحقق من الـ VPN: {msg}", "vpn.pin_failed": "تعذّر حلّ عنوان خادم الـ VPN: {host}", "vpn.verifying": "جارٍ التحقق من النفق…",
   "vpn.connect": "اتصال", "vpn.disconnect": "قطع الاتصال", "vpn.nonode": "لم يتم اختيار عقدة VPN",
   "vpn.down": "سرعة التحميل", "vpn.up": "سرعة الرفع", "vpn.sess_down": "تحميل الجلسة", "vpn.sess_up": "رفع الجلسة",
   "vpn.conns": "اتصالات نشطة", "vpn.uptime": "مدة التشغيل",
