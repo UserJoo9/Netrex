@@ -1957,6 +1957,7 @@ def create_app(
             "config": cfg_data,
             "status": firewall.status(),
             "quarantined": firewall.quarantine_info,
+            "warnings": firewall.load_warnings,
             "log": firewall.recent_log(100),
             "geo": geo if isinstance(geo, dict) else {},
         }

@@ -984,6 +984,25 @@ def test_api_firewall_geo(env):
         assert c.post("/api/firewall", json=_base_cfg(geo_block=False)).status_code == 200
 
 
+def test_api_firewall_geo_rejects_ipv6(env):
+    """POST /api/firewall/geo with a v6 mapping is a 422 naming the value
+    (like every other firewall field) — render used to drop it silently."""
+    service = QuotaService(env.db, timezone=TZ)
+    app = create_app(env.db, service, SnapshotHolder(), firewall=env.fw)
+    with TestClient(app) as c:
+        assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+        r = c.post("/api/firewall/geo",
+                   json={"mapping": {"CN": ["2001:db8::/32"]}})
+        assert r.status_code == 422, r.text
+        assert "2001:db8" in r.text
+        assert c.get("/api/firewall").json()["geo"] == {}, \
+            "a rejected mapping must not be stored"
+        r = c.post("/api/firewall/geo",
+                   json={"mapping": {"CN": ["1.0.1.0/24"]}})
+        assert r.status_code == 200, r.text
+        assert c.get("/api/firewall").json()["geo"] == {"CN": ["1.0.1.0/24"]}
+
+
 def test_login_brute_force_triggers_firewall_ban(tmp_path):
     env = _make_env(tmp_path)
     try:
@@ -1208,11 +1227,27 @@ def test_atomic_apply_mid_script_failure_keeps_previous_ruleset(env):
     before_rules = list(env.fake.rules)
     before_elems = {k: set(v) for k, v in env.fake.elements.items()}
     before_bans = dict(env.fake.bans)
+    # Counters (AC1.2 names them alongside rules, sets and bans): seed
+    # nonzero kernel counters and let the manager read them once, so the
+    # baselines it keeps (_counters_last / _counter_stats) are populated.
+    for name in list(env.fake.counters):
+        env.fake.counters[name] = 137
+    env.fw.drain_counters()
+    before_counters = dict(env.fake.counters)
+    before_last = dict(env.fw._counters_last)
+    before_stats = list(env.fw._counter_stats)
+    assert before_counters and before_last and before_stats, \
+        "the seed must actually populate counters + baselines"
     env.fake.fail_substring = "203.0.113.99"
     assert env.fw.apply(_base_cfg(deny_cidrs=["203.0.113.99"])) is False
     assert env.fake.rules == before_rules
     assert env.fake.elements == before_elems
     assert env.fake.bans == before_bans
+    assert env.fake.counters == before_counters, \
+        "a failed apply must not reset kernel counters"
+    assert env.fw._counters_last == before_last, \
+        "a failed apply must not reset the counter baselines"
+    assert env.fw._counter_stats == before_stats
 
 
 def test_apply_serializes_to_single_nft_script(env, tmp_path):
@@ -1270,6 +1305,8 @@ def test_poisoned_config_on_boot_is_quarantined(env, tmp_path):
     assert V6_CIDR not in json.dumps(cfg)
     q = env.fw.quarantine_info
     assert q is not None
+    assert q["source"] == "last_good", \
+        "a stored last-good exists here, so that is what runs"
     assert V6_CIDR in " ".join(q["fields"]) or "allow_cidrs" in " ".join(q["fields"])
     assert _run(env.db.get_setting(q["backup"])) != "", "poison kept in DB backup"
     assert V6_CIDR in _run(env.db.get_setting(q["backup"]))
@@ -1306,6 +1343,25 @@ def test_poisoned_config_on_boot_is_quarantined(env, tmp_path):
         data = c.get("/api/firewall").json()
         assert data["quarantined"] is not None
         assert "backup" in data["quarantined"]
+
+
+def test_quarantine_without_last_good_runs_factory_defaults(env, tmp_path):
+    """Quarantine notice distinguishes the fallback: with no last-good
+    stored the box runs factory defaults, and the record says so."""
+    env.fw._state_dir = tmp_path / "state"
+    poison = _base_cfg(allow_cidrs=[V6_CIDR])
+    raw = json.dumps(poison, sort_keys=True)
+    _run(env.db.set_setting("firewall_config", raw))
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "firewall_config.json").write_text(
+        raw, encoding="utf-8")
+    cfg = _run(env.fw.load_config())
+    assert V6_CIDR not in json.dumps(cfg)
+    q = env.fw.quarantine_info
+    assert q is not None
+    assert q["source"] == "factory_defaults"
+    assert q["backup_file"] and Path(q["backup_file"]).exists()
+    assert cfg["allow_cidrs"] == [] and cfg["deny_cidrs"] == []
 
 
 def test_reconcile_does_not_reflush_poisoned_config(env, tmp_path):
@@ -1353,6 +1409,19 @@ def test_unban_while_nft_down_reports_failure(env):
     assert "203.0.113.9" in env.fake.bans
 
 
+def test_unban_api_returns_500_on_kernel_delete_failure(env):
+    """P1-10 at the API level: a valid v4 IP whose kernel delete fails
+    is a 500 (manager level alone was already covered)."""
+    _run(env.fw.reconcile())
+    _run(env.fw.ban_ip("203.0.113.9", 1800, "manual"))
+    env.fake.reject_writes = True
+    with TestClient(_api_app(env), raise_server_exceptions=False) as c:
+        _login(c)
+        r = c.post("/api/firewall/unban", json={"ip": "203.0.113.9"})
+        assert r.status_code == 500, r.text
+        assert "unban" in r.text.lower()
+
+
 def test_revert_failed_apply_reports_failure(env):
     _run(env.fw.safe_apply(_base_cfg()))
     env.fake.reject_writes = True
@@ -1386,6 +1455,55 @@ def test_bad_syn_flood_rate_rejected_and_not_persisted(env, payload):
         r = c.post("/api/firewall", json={**_base_cfg(), **payload})
         assert r.status_code == 422, r.text
     assert _run(env.db.get_setting("firewall_config")) == good_db
+
+
+def test_legacy_garbage_config_sanitized_on_load_and_get(env, tmp_path):
+    """AC1.5 (legacy-load gap): a pre-fix stored config with garbage CIDRs
+    must not be displayed as enforced. ``load_config`` sanitizes on the
+    display path (the stored JSON is left untouched — no silent rewrite)
+    and GET names every dropped entry in ``warnings``; the kernel only
+    ever sees the valid entries. Garbage is NOT poison: no quarantine."""
+    env.fw._state_dir = tmp_path / "state"
+    legacy = _base_cfg(
+        allow_cidrs=["garbage", "10.0.0.0/8"],
+        deny_cidrs=["also-bad", "192.0.2.0/24"],
+        services=[{"name": "s", "protocol": "tcp", "port": 80,
+                   "source": "junk"}],
+        port_forwards=[{"name": "f", "protocol": "tcp", "source_port": 2222,
+                        "target_ip": "junk", "target_port": 22}])
+    raw = json.dumps(legacy, sort_keys=True)
+    _run(env.db.set_setting("firewall_config", raw))
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "firewall_config.json").write_text(
+        raw, encoding="utf-8")
+    cfg = _run(env.fw.load_config())
+    assert cfg["allow_cidrs"] == ["10.0.0.0/8"]
+    assert cfg["deny_cidrs"] == ["192.0.2.0/24"]
+    assert cfg["services"] == [{"name": "s", "protocol": "tcp", "port": 80,
+                                "source": "0.0.0.0/0"}]
+    assert cfg["port_forwards"] == []
+    assert env.fw.quarantine_info is None, \
+        "garbage is not poison — nothing is quarantined"
+    warnings = env.fw.load_warnings
+    assert any("garbage" in w for w in warnings), warnings
+    assert any("also-bad" in w for w in warnings), warnings
+    assert any("junk" in w for w in warnings), warnings
+    # Display-only: the stored JSON is untouched (no silent rewrite).
+    assert _run(env.db.get_setting("firewall_config")) == raw
+    assert (tmp_path / "state" / "firewall_config.json").read_text(
+        encoding="utf-8") == raw
+    # GET shows the sanitized config + warnings, never the garbage.
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        data = c.get("/api/firewall").json()
+    assert "garbage" not in json.dumps(data["config"])
+    assert "also-bad" not in json.dumps(data["config"])
+    assert any("garbage" in w for w in data["warnings"]), data
+    assert any("also-bad" in w for w in data["warnings"]), data
+    # And the kernel only ever sees the valid entries.
+    _run(env.fw.reconcile())
+    assert env.fake.elements[SET_ALLOW] == {"10.0.0.0/8"}
+    assert env.fake.elements[SET_DENY] == {"192.0.2.0/24"}
 
 
 def test_invalid_allow_cidr_warns_and_is_not_shown_as_enforced(env):

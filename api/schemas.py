@@ -683,6 +683,21 @@ class FirewallGeoUpdate(BaseModel):
 
     mapping: dict = Field(default_factory=dict)
 
+    @field_validator("mapping")
+    @classmethod
+    def _validate_v4_cidrs(cls, v: dict) -> dict:
+        """Every mapped CIDR must be IPv4 — a v6 value is a 422 like every
+        other firewall field (render used to drop it silently, so a bad
+        geo import looked stored-but-enforced while the kernel saw
+        nothing). Non-list country values are rejected the same way."""
+        for country, nets in (v or {}).items():
+            if not isinstance(nets, list):
+                raise ValueError(
+                    f"'{country}' must map to a list of CIDRs") from None
+            for net in nets:
+                _v4_ip_or_cidr(str(net))
+        return v
+
 
 class UpdateSettings(BaseModel):
     """Self-update preferences (the dashboard Admin tab).

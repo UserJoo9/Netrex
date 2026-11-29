@@ -463,6 +463,8 @@ export default {
   "fw.err.badCidr": "Not a valid IPv4 address or CIDR (field {field}: {value})",
   "fw.err.badNumber": "That number is out of range (field {field}: {value})",
   "fw.quarantined": "The saved firewall config was invalid, so it was quarantined and the last good config is running instead. Backup: {backup}",
+  "fw.quarantined.defaults": "The saved firewall config was invalid, so it was quarantined and the box is running on factory defaults instead. Backup: {backup}",
+  "fw.quarantined.file": "Mirror backup: {file}",
   "fw.revert": "Revert to last good",
   "fw.reverted": "Reverted to last good",
   "fw.revert.fail": "Revert failed",

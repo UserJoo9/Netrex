@@ -48,6 +48,11 @@ async function load(ctx, force) {
   try {
     const [state, tls] = await Promise.all([api.get("/api/firewall"), api.get("/api/security/tls").catch(() => null)]);
     fw.state = state; fw.tls = tls; fw.at = Date.now();
+    // Legacy-load warnings (GET): a stored config that still carries
+    // garbage shows its dropped entries here. Only adopt them when
+    // non-empty — an empty GET must not wipe the warnings a just-applied
+    // POST returned (its stored config is already clean).
+    if (state && Array.isArray(state.warnings) && state.warnings.length) fw.warnings = state.warnings;
     if (!fw.dirty && state && state.config) fw.cfg = clone(state.config);
   } catch (e) { fw.failAt = Date.now(); fw.error = e.message; } finally { fw.loading = false; ctx.touch(); }
 }
@@ -184,7 +189,7 @@ function firewallTab(ctx) {
           sw(c.enabled !== false, t("fw.enabled"), flag(c, "enabled", true)))),
       st.available === false ? h("div", { class: "note", style: { color: "var(--warn)" } }, t("fw.nonft") + " " + (st.reason || "")) : null,
       s.apply_ok === false && s.last_error ? h("div", { class: "note", style: { color: "var(--danger)" } }, s.last_error) : null,
-      q ? h("div", { class: "note", style: { color: "var(--warn)" } }, h("b", {}, t("fw.quarantined").replace("{backup}", q.backup || "")), (q.fields || []).length ? h("div", {}, "• " + q.fields.join(", ")) : null) : null,
+      q ? h("div", { class: "note", style: { color: "var(--warn)" } }, h("b", {}, t(q.source === "factory_defaults" ? "fw.quarantined.defaults" : "fw.quarantined").replace("{backup}", q.backup || "")), (q.fields || []).length ? h("div", {}, "• " + q.fields.join(", ")) : null, q.backup_file ? h("div", {}, t("fw.quarantined.file").replace("{file}", q.backup_file)) : null) : null,
       (fw.warnings || []).length ? h("div", { class: "note", style: { color: "var(--warn)" } }, h("b", {}, t("fw.ignored")), fw.warnings.map((w) => h("div", {}, "• " + w))) : null,
       h("div", { class: "fa", style: { "margin-top": "14px" } },
         h("button", { type: "button", class: "btn primary", disabled: fw.applying, onclick: apply }, fw.applying ? t("fw.applying") : t("fw.apply")),
