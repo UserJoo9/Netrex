@@ -888,16 +888,26 @@ class FirewallManager:
         code, _ = self._run_command(["nft", "list", "table", FAMILY, TABLE])
         return code == 0
 
-    async def persist_config(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Sanitize + store a config and make it the runtime master."""
-        clean = self.sanitize(data)
-        stored = {k: v for k, v in clean.items() if not k.startswith("_")}
+    async def _write_config(self, cfg: dict[str, Any]) -> None:
+        """Write step of persistence: DB setting + mirror + runtime master.
+
+        ``cfg`` must already be sanitized/validated; ``_*`` keys are never
+        stored and never kept in the runtime master.
+        """
+        stored = {k: v for k, v in cfg.items() if not k.startswith("_")}
         if self._db is not None:
             await self._db.set_setting("firewall_config",
                                        json.dumps(stored, sort_keys=True))
             self._write_mirror(json.dumps(stored, sort_keys=True))
-        self._config = clean
-        return clean
+        self._config = dict(stored)
+
+    async def persist_config(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Sanitize + store a config and make it the runtime master."""
+        clean = self.sanitize(data)
+        clean.pop("_warnings", None)
+        merged = _merge_defaults(clean)
+        await self._write_config(merged)
+        return merged
 
     def sanitize(self, data: dict[str, Any]) -> dict[str, Any]:
         """Refuse configurations that can lock the admin out.
@@ -1201,8 +1211,14 @@ class FirewallManager:
     def apply(self, cfg: dict[str, Any] | None = None) -> bool:
         """Program the kernel ruleset for ``cfg`` (or the current config).
 
-        Sync (subprocess — callers wrap in ``asyncio.to_thread``). Reseeds the
-        delta baselines so a flush never reports stale bytes as events.
+        Sync (subprocess — callers wrap in ``asyncio.to_thread``). The whole
+        rendered ruleset goes through ONE ``nft -f`` script (``--check`` dry
+        run first, then the real apply), so a mid-script failure rolls the
+        whole batch back — including the flush, which used to run first and
+        leave the box fail-open on any later failure (P0-1). The script is a
+        temp file under the state dir (0600, deleted after the apply).
+        Reseeds the delta baselines so a flush never reports stale bytes as
+        events.
         """
         if not self.available:
             return False
@@ -1218,13 +1234,32 @@ class FirewallManager:
             self._last_error = f"render failed: {exc}"
             log.exception("firewall: render failed")
             return False
-        for cmd in cmds:
-            if not self._run(cmd):
+        script_path = self._write_nft_script(cmds)
+        if script_path is None:
+            self._last_apply_ok = False
+            return False
+        try:
+            # Dry run: a validation failure here is a config error, not an
+            # nft outage — do NOT mark the firewall unavailable for it
+            # (hence the direct _run_command call, not _run).
+            code, out = self._run_command(
+                ["nft", "--check", "-f", str(script_path)])
+            if code != 0:
+                self._last_apply_ok = False
+                self._last_error = f"nft --check failed: {out.strip()}"
+                if code in (124, 127):
+                    self._fail(self._last_error)
+                return False
+            if not self._run(["-f", str(script_path)]):
                 self._last_apply_ok = False
                 if not self._last_error:
-                    self._last_error = (f"nft {cmd[0]} {cmd[1]} failed — "
-                                        f"firewall unavailable")
+                    self._last_error = "nft -f apply failed"
                 return False
+        finally:
+            try:
+                script_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         # Runtime-injected ``_*`` keys are per-apply, never part of the stored config.
         self._config = {k: v for k, v in cfg.items() if not k.startswith("_")}
         self._last_apply_ok = True
@@ -1236,13 +1271,32 @@ class FirewallManager:
                  topology, len(cmds))
         return True
 
-    async def safe_apply(self, data: dict[str, Any], reason: str = "dashboard") -> dict[str, Any]:
-        """Sanitize -> snapshot -> apply -> watchdog. Returns a status dict.
+    def _write_nft_script(self, cmds: list[list[str]]) -> Path | None:
+        """Serialize rendered commands to one nft script (0600 temp file)."""
+        try:
+            parent = self._state_dir or self._snapshot_dir
+            parent.mkdir(parents=True, exist_ok=True)
+            path = parent / f".fw-apply-{time.time_ns()}.nft"
+            path.write_text("\n".join(" ".join(c) for c in cmds) + "\n",
+                            encoding="utf-8")
+            path.chmod(0o600)
+            return path
+        except OSError as exc:
+            self._last_error = f"nft script write failed: {exc}"
+            log.warning("firewall: %s", self._last_error)
+            return None
 
-        The previous good config is preserved as ``firewall_last_good`` (DB)
-        and the pre-apply ruleset snapshot lands in ``data/firewall_snapshots/``.
-        A watchdog task re-verifies reachability after ``watchdog_seconds`` and
-        auto-reverts to the last-good config on failure.
+    async def safe_apply(self, data: dict[str, Any], reason: str = "dashboard") -> dict[str, Any]:
+        """Validate -> sanitize -> snapshot -> apply -> persist-on-success.
+
+        Order is the fix (P0-1): nothing is written to disk until the kernel
+        has accepted the new ruleset. A failed apply leaves the DB setting,
+        the mirror file, the in-memory master and ``firewall_last_good`` all
+        on the previous-good config. The previous good config is preserved
+        as ``firewall_last_good`` (DB) and the pre-apply ruleset snapshot
+        lands in ``data/firewall_snapshots/``. A watchdog task re-verifies
+        reachability after ``watchdog_seconds`` and auto-reverts to the
+        last-good config on failure.
         """
         # Validation is the gate: an IPv6 value or a bad numeric guard is
         # rejected BEFORE anything is persisted or any nft call runs (P0-1).
@@ -1261,42 +1315,57 @@ class FirewallManager:
                     "code": first["reason"], "field": first["field"],
                     "value": first["value"], "errors": errors}
         # The config in force BEFORE this apply is the rollback target. It must
-        # be read before persist_config(), which makes the new config the
-        # runtime master (reading it afterwards made the very first apply since
+        # be read before any persist, which makes the new config the runtime
+        # master (reading it afterwards made the very first apply since
         # boot "revert" to itself, and later applies keep reverting to the
         # first one instead of the previous one).
         previous_good = json.loads(json.dumps(self._config)) if self._config else None
-        clean = await self.persist_config(data)
+        clean = self.sanitize(data)
         warnings = clean.pop("_warnings", [])
         if not self.available:
             return {"ok": False, "applied": False, "error": "firewall unavailable",
                     "warnings": warnings}
-        if not clean.get("enabled"):
-            self.apply(clean)
+        merged = _merge_defaults(clean)
+        if not merged.get("enabled"):
+            ok = await asyncio.to_thread(self.apply, merged)
+            if not ok:
+                await self._event(f"FW: apply failed ({reason}) — {self._last_error}", "error")
+                return {"ok": False, "applied": False,
+                        "error": self._last_error, "warnings": warnings}
+            await self._write_config(merged)
+            if previous_good is not None:
+                self._last_good = previous_good
+                if self._db is not None:
+                    await self._db.set_setting(
+                        "firewall_last_good",
+                        json.dumps(previous_good, sort_keys=True))
             await self._event(f"FW: firewall disabled ({reason})", "warn")
             return {"ok": True, "applied": True, "warnings": warnings}
 
-        self._snapshot(clean, reason)
+        self._snapshot(merged, reason)
         # Rollback target = the config that was GOOD BEFORE this apply. A
         # failed watchdog must restore the previous working rules — NOT the
         # just-applied ones that locked the admin out (the naive "last good =
         # what I just applied" would revert to the same broken ruleset).
         if previous_good is None:
-            previous_good = self._last_good or clean
-        ok = await asyncio.to_thread(self.apply, clean)
+            previous_good = self._last_good or merged
+        ok = await asyncio.to_thread(self.apply, merged)
         if not ok:
             await self._event(f"FW: apply failed ({reason}) — {self._last_error}", "error")
             return {"ok": False, "applied": False,
                     "error": self._last_error, "warnings": warnings}
+        # Persist-on-success only: the applied config becomes the stored
+        # master, and the PREVIOUS config becomes last-good.
+        await self._write_config(merged)
         self._last_good = previous_good
         if self._db is not None:
             await self._db.set_setting("firewall_last_good",
                                        json.dumps(previous_good, sort_keys=True))
         await self._event(f"FW: rules applied ({reason}, {self.topology} mode)", "info")
 
-        watchdog = max(1, int(clean.get("watchdog_seconds", DEFAULT_WATCHDOG_SEC)))
+        watchdog = max(1, int(merged.get("watchdog_seconds", DEFAULT_WATCHDOG_SEC)))
         loop = asyncio.get_running_loop()
-        task = loop.create_task(self._watchdog(clean, watchdog, reason))
+        task = loop.create_task(self._watchdog(merged, watchdog, reason))
         self._watchdog_tasks.add(task)
         task.add_done_callback(self._watchdog_tasks.discard)
         return {"ok": True, "applied": True, "watchdog_seconds": watchdog,
@@ -1316,7 +1385,10 @@ class FirewallManager:
             good = self._last_good or self._config
         if not good.get("enabled", True):
             good = {**good, "enabled": True}
-        await asyncio.to_thread(self.apply, good)
+        ok = await asyncio.to_thread(self.apply, good)
+        if not ok:
+            await self._event(f"FW: revert failed — {self._last_error}", "error")
+            return {"ok": False, "applied": False, "error": self._last_error}
         # The reverted rules become the stored config too, otherwise the next
         # restart (reconcile) would bring the reverted-away rules back.
         try:
@@ -1405,11 +1477,18 @@ class FirewallManager:
                     return False
             except ValueError:
                 pass
-        seconds = max(60, int(seconds))
+        try:
+            seconds = max(60, int(seconds))
+        except (TypeError, ValueError):
+            return False
+        # Kernel first, memory second: a failed nft call must NOT record a
+        # ban the kernel never saw (P1-10) — and a v6 value recorded in
+        # _bans used to make every later apply's _reseed_bans fail.
+        if not self._run(["add", "element", f"{FAMILY} {TABLE} {SET_BANS}",
+                          f"{{ {ip} timeout {seconds}s }}"]):
+            return False
         self._bans[ip] = {"until": time.time() + seconds, "reason": reason,
                           "seconds": seconds}
-        self._run(["add", "element", f"{FAMILY} {TABLE} {SET_BANS}",
-                   f"{{ {ip} timeout {seconds}s }}"])
         await self._event(
             f"FW: banned {ip} for {seconds}s ({reason})", "warn")
         return True
@@ -1418,10 +1497,12 @@ class FirewallManager:
         ip = _as_ip(str(ip))
         if not ip:
             return False
-        self._bans.pop(ip, None)
         if self.available:
-            self._run(["delete", "element", f"{FAMILY} {TABLE} {SET_BANS}",
-                       f"{{ {ip} }}"])
+            if not self._run(["delete", "element",
+                              f"{FAMILY} {TABLE} {SET_BANS}",
+                              f"{{ {ip} }}"]):
+                return False
+        self._bans.pop(ip, None)
         await self._event(f"FW: unbanned {ip}", "info")
         return True
 

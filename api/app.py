@@ -1986,7 +1986,10 @@ def create_app(
         """Re-apply the stored last-good config (manual rollback)."""
         if firewall is None:
             raise HTTPException(404, "firewall disabled in config")
-        return await firewall.revert_last_good()
+        result = await firewall.revert_last_good()
+        if not result.get("ok"):
+            raise HTTPException(500, result.get("error", "firewall revert failed"))
+        return result
 
     @app.post("/api/firewall/ban", dependencies=[Depends(_require_auth)])
     async def ban_firewall(body: FirewallBanRequest) -> dict[str, Any]:
@@ -1996,14 +1999,24 @@ def create_app(
             raise HTTPException(404, "firewall disabled in config")
         ok = await firewall.ban_ip(body.ip, body.seconds, body.reason)
         if not ok:
-            raise HTTPException(400, "refusing to ban the box itself or the client subnet")
+            raise HTTPException(
+                400, "could not ban that address (invalid or IPv6, the box "
+                     "itself / the client subnet, or the firewall is down)")
         return {"ok": True}
 
     @app.post("/api/firewall/unban", dependencies=[Depends(_require_auth)])
     async def unban_firewall(body: FirewallUnbanRequest) -> dict[str, Any]:
         if firewall is None:
             raise HTTPException(404, "firewall disabled in config")
-        await firewall.unban_ip(body.ip)
+        ok = await firewall.unban_ip(body.ip)
+        if not ok:
+            try:
+                valid = ipaddress.ip_address(body.ip).version == 4
+            except ValueError:
+                valid = False
+            if valid:
+                raise HTTPException(500, "firewall unban failed")
+            raise HTTPException(400, "not a valid IPv4 address")
         return {"ok": True}
 
     @app.post("/api/firewall/geo", dependencies=[Depends(_require_auth)])
