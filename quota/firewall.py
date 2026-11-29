@@ -771,6 +771,10 @@ class FirewallManager:
         self._config: dict[str, Any] = config_to_dict(
             getattr(cfg, "firewall", None) or FirewallConfig())
         self._last_good: dict[str, Any] | None = None
+        #: Quarantine record once a poisoned stored config was found (see
+        #: load_config): {reason, fields, values, backup, backup_file}.
+        #: Set once per process; a quarantined config is never retried.
+        self._quarantine: dict[str, Any] | None = None
         self._last_sig: str | None = None
         self._applied_sig: str | None = None
         self._last_apply_ok = False
@@ -804,6 +808,12 @@ class FirewallManager:
         cfg stays on the current topology until the scheduled restart.
         """
         self._topology_override = (topology or "").strip().lower() or None
+
+    @property
+    def quarantine_info(self) -> dict[str, Any] | None:
+        """Quarantine record ({reason, fields, values, backup, backup_file})
+        once a poisoned stored config was found, else None."""
+        return dict(self._quarantine) if self._quarantine else None
 
     @property
     def enabled(self) -> bool:
@@ -841,7 +851,12 @@ class FirewallManager:
 
     async def load_config(self) -> dict[str, Any]:
         """Runtime master = the ``firewall_config`` DB setting; fall back to the
-        seeded in-memory config (YAML defaults) when unset/unparseable."""
+        seeded in-memory config (YAML defaults) when unset/unparseable.
+
+        A stored config that fails validation (IPv6 values, bad numeric
+        guards — the poison the old persist-before-apply bug wrote) is
+        QUARANTINED, never applied: see :meth:`_quarantine_poison`.
+        """
         if self._db is None:
             return self._config
         raw = await self._db.get_setting("firewall_config", "")
@@ -855,11 +870,95 @@ class FirewallManager:
             try:
                 data = json.loads(raw)
                 if isinstance(data, dict):
+                    errors = validate_config(data)
+                    if errors:
+                        return await self._quarantine_poison(data, errors)
                     self._config = _merge_defaults(data)
                     return self._config
             except ValueError:
                 log.warning("firewall: ignoring unparseable firewall_config")
         self._config = _merge_defaults(self._config)
+        return self._config
+
+    async def _load_last_good(self) -> dict[str, Any] | None:
+        """The stored last-good config when present AND valid, else None."""
+        if self._db is not None:
+            raw = await self._db.get_setting("firewall_last_good", "")
+            if raw:
+                try:
+                    good = json.loads(raw)
+                except ValueError:
+                    good = None
+                if isinstance(good, dict) and not validate_config(good):
+                    return good
+        if self._last_good is not None \
+                and not validate_config(self._last_good):
+            return self._last_good
+        return None
+
+    async def _quarantine_poison(self, data: dict[str, Any],
+                                 errors: list[dict[str, str]]) -> dict[str, Any]:
+        """Quarantine a poisoned stored config; return the replacement good one.
+
+        The poison is renamed, never deleted, in BOTH stores (the DB setting
+        becomes ``firewall_config_quarantined_<UTC ts>`` and the mirror file
+        becomes ``firewall_config.json.quarantined-<ts>`` — quarantining only
+        the DB would re-poison on the next boot via the mirror-restore path).
+        The box then runs ``firewall_last_good`` if present and valid, else
+        factory defaults; the good config is written into both stores.
+        Quarantine happens once per process — a stored poison that survives
+        (e.g. a failed good-config write) is ignored, never re-flushed.
+        """
+        if self._quarantine is not None:
+            return self._config
+        fields = sorted({e["field"] for e in errors})
+        reason = "; ".join(
+            f"{e['field']}: '{e['value']}' is not valid" for e in errors)
+        good = await self._load_last_good()
+        if good is None:
+            good = config_to_dict(FirewallConfig())
+        ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        backup_setting = f"firewall_config_quarantined_{ts}"
+        backup_file: str | None = None
+        poison_raw = json.dumps(data, sort_keys=True)
+        if self._db is not None:
+            await self._db.set_setting(backup_setting, poison_raw)
+            await self._db.set_setting("firewall_config",
+                                       json.dumps(good, sort_keys=True))
+        # Rename the mirror only when ITS content is poison too — a good
+        # mirror must not be renamed away (it is overwritten with the
+        # replacement good config below either way).
+        mirror = self._mirror_path()
+        if mirror is not None and mirror.exists():
+            rename = True
+            try:
+                mirror_data = json.loads(mirror.read_text(encoding="utf-8"))
+                if isinstance(mirror_data, dict) \
+                        and not validate_config(mirror_data):
+                    rename = False
+            except ValueError:
+                rename = True
+            if rename:
+                backup_path = mirror.with_name(
+                    f"firewall_config.json.quarantined-{ts}")
+                try:
+                    mirror.replace(backup_path)
+                    backup_file = str(backup_path)
+                except OSError as exc:
+                    log.warning("firewall: quarantine mirror rename failed: %s",
+                                exc)
+        if mirror is not None:
+            self._write_mirror(json.dumps(good, sort_keys=True))
+        self._quarantine = {"reason": reason, "fields": fields,
+                            "values": [e["value"] for e in errors],
+                            "backup": backup_setting,
+                            "backup_file": backup_file}
+        self._config = _merge_defaults(good)
+        log.warning("firewall: quarantined invalid firewall config (%s); "
+                    "backup in %s", reason, backup_setting)
+        await self._event(
+            f"FW: quarantined invalid firewall config ({reason}); "
+            f"backup: {backup_setting}", "error")
         return self._config
 
     def _mirror_path(self) -> Path | None:
@@ -1651,6 +1750,7 @@ class FirewallManager:
             "applied": self._applied_sig is not None,
             "apply_ok": self._last_apply_ok,
             "last_error": self._last_error,
+            "quarantined": self.quarantine_info,
             "bans": self.list_bans(),
             "counters": self._counter_stats,
             "probe_ip": self.probe_ip(),
