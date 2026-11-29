@@ -528,6 +528,19 @@ def test_reconcile_on_auto_detects_tunnel():
                     "lookup", "200", "pref", "1000")
 
 
+def test_share_on_programs_no_ipv6_rule():
+    """P0-4 (b) guard: share ON programs IPv4 policy routing ONLY — zero
+    argv starting ["ip", "-6", ...]. Pins the v4-only behaviour so a future
+    half-built v6 twin cannot land silently. Scoped to reconcile() argv:
+    the legitimate probe/startup-health calls (ipv6_probe.py, startup
+    health) DO use `ip -6` and must not trip this."""
+    m, fake = tunnel_mgr("utun4")
+    st = m.reconcile(True, interface_pin="utun4")
+    assert st.state == STATE_ON
+    v6_calls = [c for c in fake.calls if c[:2] == ["ip", "-6"]]
+    assert v6_calls == [], f"unexpected IPv6 ip calls: {v6_calls}"
+
+
 def test_reconcile_on_respects_pin_over_detection():
     root = make_sysfs(("utun4", "65534"), ("wg0", "65534"))
     fake = FakeIp()
