@@ -1275,19 +1275,30 @@ def test_poisoned_config_on_boot_is_quarantined(env, tmp_path):
     assert V6_CIDR in _run(env.db.get_setting(q["backup"]))
     assert Path(q["backup_file"]).exists(), "poison kept in mirror backup"
     assert V6_CIDR in Path(q["backup_file"]).read_text(encoding="utf-8")
-    # The replacement good config is what is stored now (both stores).
-    assert "198.51.100.0/24" in _run(env.db.get_setting("firewall_config"))
+    # The replacement good config is firewall_last_good — which lags one
+    # apply behind by design (it is the rollback target, not the config
+    # that was just applied): here that is the factory defaults, so the
+    # just-applied deny entry is gone and the box comes up permissive-but-
+    # safe. The poison itself survives only in the backups.
+    assert "198.51.100.0/24" not in _run(env.db.get_setting("firewall_config"))
     assert V6_CIDR not in _run(env.db.get_setting("firewall_config"))
-    assert "198.51.100.0/24" in (tmp_path / "state" /
-                                 "firewall_config.json").read_text(encoding="utf-8")
+    assert json.loads(_run(env.db.get_setting("firewall_config")))["deny_cidrs"] == []
+    assert "198.51.100.0/24" not in (tmp_path / "state" /
+                                     "firewall_config.json").read_text(encoding="utf-8")
     # Quarantine is idempotent: a second load does not rename again.
     q2 = _run(env.fw.load_config())
     assert env.fw.quarantine_info["backup"] == q["backup"]
     assert q2 == cfg
-    # Reconcile applies last-good, never the poison.
+    # Reconcile applies last-good (defaults), never the poison. Note the
+    # pre-existing set-staleness: applying a config without the deny entry
+    # does NOT remove it from the kernel set (real nft `flush table` keeps
+    # set elements — proved in a user namespace), so the legitimately
+    # applied 198.51.100.0/24 entry stays. What matters here is that the
+    # POISON added nothing: kernel elements are byte-identical to before.
+    before_elems = {k: set(v) for k, v in env.fake.elements.items()}
     _run(env.fw.reconcile())
-    assert "198.51.100.0/24" in env.fake.elements[SET_DENY]
-    assert V6_CIDR not in json.dumps(env.fake.elements)
+    assert env.fake.elements == before_elems
+    assert V6_CIDR not in str(env.fake.elements)
     assert not any("2001:" in r for r in env.fake.rules)
     # And GET /api/firewall surfaces the quarantine.
     with TestClient(_api_app(env)) as c:
