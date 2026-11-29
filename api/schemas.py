@@ -534,6 +534,68 @@ class FirewallRule(BaseModel):
     dst_port: int = Field(0, ge=0, le=65535)
     log: bool = True
 
+    @field_validator("src", "dst")
+    @classmethod
+    def _validate_v4_cidr(cls, v: str) -> str:
+        return _v4_ip_or_cidr(v)
+
+
+def _v4_ip_or_cidr(v: str) -> str:
+    """Validate an IPv4 address or CIDR string; empty stays empty ("any").
+
+    Raises the ``'<value>' is not an IPv4 address/CIDR`` message the API
+    error handler maps to a structured ``ipv6_not_supported`` / ``bad_cidr``
+    422 (the firewall path is v4-only by design — P0-1).
+    """
+    v = (v or "").strip()
+    if not v:
+        return v
+    try:
+        parsed = ipaddress.ip_network(v, strict=False)
+    except ValueError:
+        raise ValueError(f"'{v}' is not an IPv4 address/CIDR") from None
+    if parsed.version != 4:
+        raise ValueError(f"'{v}' is not an IPv4 address/CIDR") from None
+    return v
+
+
+def _v4_bare_ip(v: str, *, allow_empty: bool = True) -> str:
+    """Validate a bare IPv4 address (no CIDR); empty stays empty (off)."""
+    v = (v or "").strip()
+    if not v:
+        if allow_empty:
+            return v
+        raise ValueError("a bare IPv4 address is required") from None
+    try:
+        parsed = ipaddress.ip_address(v)
+    except ValueError:
+        raise ValueError(f"'{v}' is not an IPv4 address") from None
+    if parsed.version != 4:
+        raise ValueError(f"'{v}' is not an IPv4 address") from None
+    return v
+
+
+class FirewallSynFlood(BaseModel):
+    """SYN-flood guard rates (typed — a bad value is a 422, never poison)."""
+
+    rate: int = Field(10, ge=1, le=1000)
+    burst: int = Field(20, ge=1, le=10000)
+
+
+class FirewallBruteForce(BaseModel):
+    """Login brute-force -> kernel ban (typed; bounds match quota/firewall)."""
+
+    threshold: int = Field(10, ge=1, le=1000)
+    ban_seconds: int = Field(1800, ge=60, le=604800)
+
+
+class FirewallScanDetect(BaseModel):
+    """Port-scan detection (typed)."""
+
+    enabled: bool = True
+    syn_threshold: int = Field(200, ge=1, le=100000)
+    ban_seconds: int = Field(3600, ge=60, le=604800)
+
 
 class FirewallService(BaseModel):
     """A box service exposed on the internet under WAN mode."""
@@ -542,6 +604,11 @@ class FirewallService(BaseModel):
     protocol: str = Field("tcp", pattern="^(tcp|udp)$")
     port: int = Field(..., ge=1, le=65535)
     source: str = "0.0.0.0/0"
+
+    @field_validator("source")
+    @classmethod
+    def _validate_v4_source(cls, v: str) -> str:
+        return _v4_ip_or_cidr(v)
 
 
 class FirewallPortForward(BaseModel):
@@ -556,12 +623,7 @@ class FirewallPortForward(BaseModel):
     @field_validator("target_ip")
     @classmethod
     def _validate_target_ip(cls, v: str) -> str:
-        v = v.strip()
-        try:
-            ipaddress.ip_address(v)
-        except ValueError:
-            raise ValueError(f"target_ip must be a bare IP address, got {v!r}") from None
-        return v
+        return _v4_bare_ip(v, allow_empty=False)
 
 
 class FirewallConfigUpdate(BaseModel):
@@ -581,11 +643,25 @@ class FirewallConfigUpdate(BaseModel):
     rules: Optional[list[FirewallRule]] = None
     allow_cidrs: Optional[list[str]] = None
     deny_cidrs: Optional[list[str]] = None
-    syn_flood: Optional[dict] = None
-    brute_force: Optional[dict] = None
-    scan_detect: Optional[dict] = None
+    syn_flood: Optional[FirewallSynFlood] = None
+    brute_force: Optional[FirewallBruteForce] = None
+    scan_detect: Optional[FirewallScanDetect] = None
     geo_block: Optional[bool] = None
     wan_confirmed: Optional[bool] = None
+
+    @field_validator("allow_cidrs", "deny_cidrs")
+    @classmethod
+    def _validate_cidr_list(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return v
+        return [_v4_ip_or_cidr(item) for item in v]
+
+    @field_validator("dmz", "probe_ip")
+    @classmethod
+    def _validate_bare_ip(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _v4_bare_ip(v)
 
 
 class FirewallBanRequest(BaseModel):
