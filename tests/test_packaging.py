@@ -125,6 +125,10 @@ def test_release_workflow_ships_runtime_payload_only():
     text = _read(REPO / "packaging" / "build_packages.sh")
     for needle in ("core quota api web scripts", "requirements-linux.txt"):
         assert needle in text
+    # gpgv cannot read the armored keyring: the build ships a binary copy
+    # next to it, and the updater verifies against that file.
+    for needle in ("release-keyring.gpg", "dearmor"):
+        assert needle in text, f"build_packages.sh must carry {needle!r}"
     assert ".git" not in text.replace(".github", ""), \
         ".git must not be staged into the package"
 
@@ -426,8 +430,12 @@ def test_packaging_smoke_workflow_installs_in_real_distro_containers():
     assert images.get("archlinux:latest") == "arch"
     assert images.get("debian:12") == "deb" and images.get("ubuntu:24.04") == "deb"
     smoke = _read(PACKAGING / "ci" / "smoke.sh")
-    for needle in (".install-kind", "reinstall", "qm_net_pkgs", "removed cleanly"):
+    for needle in (".install-kind", "reinstall", "qm_net_pkgs", "removed cleanly",
+                   "release-keyring.gpg"):
         assert needle in smoke
+    # the build dearmors the keyring, so the smoke job must install gpg too
+    assert "gnupg" in _read(REPO / ".github" / "workflows" / "packaging-smoke.yml"), \
+        "packaging-smoke.yml must install gnupg for build_packages.sh"
     # the build script must have no hidden runtime dependency on the release tag
     assert "GITHUB_REF" not in _read(PACKAGING / "build_packages.sh")
 

@@ -76,7 +76,9 @@ ASSET_KINDS: dict[str, tuple[str, str]] = {
 INSTALL_KIND_FILE = "/opt/quota-manager/.install-kind"
 
 # Trust only the keyring shipped with the currently installed application.
-RELEASE_KEYRING = Path(__file__).resolve().parent.parent / "quota-manager.gpg"
+# This is the BINARY keyring: gpgv cannot read the ASCII-armored
+# quota-manager.gpg (apt still reads that file from the repo root).
+RELEASE_KEYRING = Path(__file__).resolve().parent.parent / "release-keyring.gpg"
 CHECKSUMS_NAME = "SHA256SUMS"
 SIGNATURE_NAME = "SHA256SUMS.sig"
 

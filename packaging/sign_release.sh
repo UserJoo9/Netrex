@@ -25,6 +25,15 @@ sha256sum -- \
 gpg --homedir "$sign_home" --batch --import
 gpg --homedir "$sign_home" --batch --pinentry-mode loopback --passphrase '' \
     --digest-algo SHA256 --detach-sign "$sign_home/SHA256SUMS"
-gpgv --homedir "$sign_home" --keyring "$keyring" \
+# gpgv cannot read an ASCII-armored keyring ("Invalid packet"): convert to
+# binary first. The shipped keyring is armored for apt; test keyrings are
+# already binary, so only dearmor when the file is actually armored.
+binary_keyring="$sign_home/release-keyring.gpg"
+if head -c 100 "$keyring" | grep -q "BEGIN PGP PUBLIC KEY BLOCK"; then
+    gpg --homedir "$sign_home" --batch --yes --dearmor -o "$binary_keyring" "$keyring"
+else
+    cp -- "$keyring" "$binary_keyring"
+fi
+gpgv --homedir "$sign_home" --keyring "$binary_keyring" \
     --weak-digest SHA1 "$sign_home/SHA256SUMS.sig" "$sign_home/SHA256SUMS"
 mv -- "$sign_home/SHA256SUMS" "$sign_home/SHA256SUMS.sig" "$dist/"

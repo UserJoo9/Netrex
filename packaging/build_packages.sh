@@ -8,7 +8,7 @@
 # only its file is named netrex-*; see packaging/arch/PKGBUILD).
 # Used by BOTH the release workflow and the packaging smoke-test workflow, so
 # what gets tested is byte-for-byte what gets released.
-# Needs: dpkg-deb, tar, zstd, rpmbuild. Usage: packaging/build_packages.sh [workdir]
+# Needs: dpkg-deb, tar, zstd, rpmbuild, gpg. Usage: packaging/build_packages.sh [workdir]
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -20,6 +20,10 @@ mkdir -p dist "$STAGE/DEBIAN" "$STAGE/opt/quota-manager"
 
 # ---- payload (explicit allowlist) ----
 cp run.py requirements-linux.txt LICENSE quota-manager.gpg "$STAGE/opt/quota-manager/"
+# gpgv cannot read an ASCII-armored keyring: ship a binary copy next to the
+# armored one (apt keeps reading quota-manager.gpg from the repo root).
+gpg --batch --yes --dearmor -o "$STAGE/opt/quota-manager/release-keyring.gpg" \
+    "$STAGE/opt/quota-manager/quota-manager.gpg"
 cp -r core quota api web scripts "$STAGE/opt/quota-manager/"
 [ -d bin ] && cp -r bin "$STAGE/opt/quota-manager/" || true
 # Normalise modes explicitly: never inherit whatever the checkout/umask gave us.

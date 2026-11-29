@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -507,14 +509,30 @@ def _test_release_updater(assets, db=None, kind="deb"):
 
 
 @pytest.mark.parametrize("damage", ["unsigned", "bad signature", "untrusted signer", "changed manifest", "changed package"])
-def test_unverified_update_never_reaches_installer(signed_release, damage, monkeypatch):
+def test_unverified_update_never_reaches_installer(signed_release, damage, monkeypatch, other_signer, tmp_path):
     if damage == "unsigned":
         del signed_release["SHA256SUMS.sig"]
     elif damage == "bad signature":
         signed_release["SHA256SUMS.sig"] = b"invalid signature"
     elif damage == "untrusted signer":
-        production_keyring = Path(__file__).resolve().parents[1] / "quota-manager.gpg"
-        monkeypatch.setattr(updater, "RELEASE_KEYRING", production_keyring)
+        # A readable binary keyring for a DIFFERENT signer: the update must
+        # be refused because the signer is untrusted, not because gpgv
+        # cannot read the keyring (the old production-keyring case passed
+        # only because the armored keyring is unreadable to gpgv).
+        _, other_keyring = other_signer
+        monkeypatch.setattr(updater, "RELEASE_KEYRING", other_keyring)
+        # Prove the refusal is for the right reason: gpgv reads this keyring
+        # fine and fails only because the signer is not in it.
+        manifest = tmp_path / "SHA256SUMS"
+        signature = tmp_path / "SHA256SUMS.sig"
+        manifest.write_bytes(signed_release["SHA256SUMS"])
+        signature.write_bytes(signed_release["SHA256SUMS.sig"])
+        check = subprocess.run(
+            ["gpgv", "--homedir", str(tmp_path), "--keyring", str(other_keyring),
+             str(signature), str(manifest)], capture_output=True, text=True, timeout=20)
+        assert check.returncode != 0
+        assert "Invalid packet" not in check.stderr
+        assert "No public key" in check.stderr
     elif damage == "changed manifest":
         signed_release["SHA256SUMS"] += b"\n"
     else:
@@ -572,6 +590,51 @@ def test_release_script_signs_all_four_packages(tmp_path, release_signer):
     assert manifest.read_text(encoding="ascii").splitlines() == [
         f"{hashlib.sha256(name.encode()).hexdigest()}  {name}" for name in filenames
     ]
+
+
+def test_default_keyring_is_the_shipped_binary_keyring():
+    """The updater must verify against release-keyring.gpg: gpgv cannot read
+    the ASCII-armored quota-manager.gpg that apt uses."""
+    assert updater.RELEASE_KEYRING.name == "release-keyring.gpg"
+
+
+def test_committed_keyring_dearmors_to_a_binary_keyring_gpgv_can_read(tmp_path, release_signer):
+    """The committed key stays armored (apt needs it that way), but the binary
+    form — the same `gpg --dearmor` step build_packages.sh and
+    sign_release.sh run — must be a keyring gpgv can read, for the same key:
+    gpgv must get past the keyring itself and fail only when the signer is
+    not in it (never 'Invalid packet', which is what the armored file
+    produces)."""
+    if not shutil.which("gpg"):
+        pytest.skip("gpg unavailable")
+    gpg, _keyring = release_signer
+    armored = Path(__file__).resolve().parents[1] / "quota-manager.gpg"
+    binary = tmp_path / "release-keyring.gpg"
+    subprocess.run(["gpg", "--batch", "--yes", "--dearmor", "-o", str(binary),
+                    str(armored)], check=True, capture_output=True, timeout=20)
+    assert not binary.read_bytes().startswith(b"-----BEGIN"), \
+        "dearmored keyring must be binary, not armor"
+    show = subprocess.run(["gpg", "--show-keys", str(binary)], check=True,
+                          capture_output=True, text=True, timeout=20)
+    armored_show = subprocess.run(["gpg", "--show-keys", str(armored)], check=True,
+                                  capture_output=True, text=True, timeout=20)
+    fingerprint = next(
+        line.strip() for line in armored_show.stdout.splitlines()
+        if re.fullmatch(r"[0-9A-F]{40}", line.strip()))
+    assert fingerprint in show.stdout, \
+        "binary keyring must list the production key fingerprint"
+    # gpgv reads the dearmored keyring: a signature from the disposable test
+    # key fails only because that signer is not in the production keyring.
+    data = tmp_path / "data.txt"
+    data.write_text("test data", encoding="ascii")
+    subprocess.run([*gpg, "--detach-sign", str(data)], check=True,
+                   capture_output=True, timeout=20)
+    check = subprocess.run(
+        ["gpgv", "--homedir", str(tmp_path), "--keyring", str(binary),
+         str(data) + ".sig", str(data)], capture_output=True, text=True, timeout=20)
+    assert check.returncode != 0
+    assert "Invalid packet" not in check.stderr
+    assert "No public key" in check.stderr
 
 
 def test_installer_refuses_when_release_tag_changes_after_check(signed_release):

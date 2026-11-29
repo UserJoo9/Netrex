@@ -20,9 +20,8 @@ def _daemon_connection_init(self, *args, **kwargs):
 aiosqlite.core.Connection.__init__ = _daemon_connection_init
 
 
-@pytest.fixture(scope="session")
-def release_signer():
-    """Use real OpenPGP verification with an isolated, disposable key."""
+def _disposable_signer(uid):
+    """Generate a disposable signing key; yield (gpg argv, binary keyring)."""
     if not all(shutil.which(tool) for tool in ("gpg", "gpgv")):
         pytest.skip("GnuPG tools unavailable")
     # Keep the path short enough for GnuPG's Unix domain sockets on macOS.
@@ -30,7 +29,7 @@ def release_signer():
         home = Path(directory)
         gpg = ["gpg", "--homedir", str(home), "--batch", "--pinentry-mode", "loopback"]
         key = subprocess.run(
-            [*gpg, "--passphrase", "", "--quick-generate-key", "Test release signer",
+            [*gpg, "--passphrase", "", "--quick-generate-key", uid,
              "ed25519", "sign", "0"],
             capture_output=True, text=True, timeout=20,
         )
@@ -40,6 +39,23 @@ def release_signer():
         yield gpg, keyring
         subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"],
                        check=False, capture_output=True, timeout=20)
+
+
+@pytest.fixture(scope="session")
+def release_signer():
+    """Use real OpenPGP verification with an isolated, disposable key."""
+    yield from _disposable_signer("Test release signer")
+
+
+@pytest.fixture(scope="session")
+def other_signer():
+    """A second disposable key: a signer the release keyring does NOT trust.
+
+    The "untrusted signer" case must use a readable binary keyring for a
+    different key, so the update is refused because the signer is untrusted
+    — not because gpgv cannot read the keyring at all.
+    """
+    yield from _disposable_signer("Other test signer")
 
 
 @pytest.fixture
