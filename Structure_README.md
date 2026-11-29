@@ -1264,6 +1264,8 @@ automatically — the box provisions the bridge itself:
 
 **Limits, honestly:** IPv4 only. VPN share routes the IPv4 client subnet (`192.168.2.0/24`) through the tunnel; it does **not** route IPv6. A dual-stack client keeps its IPv6 path (`fd00:da7a:2::/64`, SLAAC/DHCPv6, NAT66 out the ISP/uplink) while the share is ON, so IPv6 traffic exits with the household's real ISP address and is not hidden by the VPN. IPv6 quota counting and `blocked6` cuts still apply (nftables forward chain); only the tunnel diversion is IPv4-only. The dashboard warns wherever the share is shown as ON. A full IPv6 twin is tracked as follow-up work, gated on a provider-IPv6 probe and a v6 lab. DoH/DoT is untouched (DNS stays on dnsmasq, and DNS-layer filtering still applies); if the tunnel drops, the rule is removed and the subnet falls back to the direct uplink — a dead tunnel never blackholes the household (`reconcile()` removes the rule and reports no-interface; without the rule the clients ride the direct uplink); while relaying, the box's own internet flows (and stays metered into the Gateway user) UNLESS you cut it — the whitelist only keeps the VPN-server endpoints reachable under that cut.
 
+**IPv6 decision (2026-11-29, option (b) — label the leak, owner-approved).** A full v6 twin was costed and rejected for this change: it needs a per-node provider-v6 probe (a v4-only provider + v6 twin = a v6 blackhole, strictly worse than today's direct bypass), a `v6gate` exemption for TUN-bound traffic (today `v6gate` rejects ALL client ULA→internet v6 in the forward chain, including policy-routed packets), a NAT66 interaction check (`quota_nat` may rewrite TUN-bound v6 before sing-box sees it), and per-device v6 bypass (SLAAC privacy addresses rotate; the DB tracks v4 `device.ip` only). So the share stays v4-only and the leak is labelled instead. The warning is shown at all five UI sites, in both languages (`web/js/i18n/en.js` + `ar.js`): the Network share card (`web/js/pages/network.js:156`, `n.share.v6warn` + `n.share.v6warn.d`), the Network live-status VPN line (`network.js:168`, `On (IPv4 only) · <iface>`), the VPN hero warnbox (`web/js/pages/vpn.js:101`, `vpn.v6warn`), the Internet v6 card (`web/js/pages/internet.js:121`, `i.v6.notunneled` — this page now loads share state, it previously loaded only v6 + Tailscale), and the Overview VPN tile (`web/js/pages/overview.js:158`, same `vpn.v6warn` key). The short form always carries BOTH halves ("IPv4 only" AND "IPv6 bypasses/exits directly") — a bare "IPv4 only" reads as jargon, not a leak. `config.yaml` carries the same note as a comment above `vpn_share:` ("IPv4 only — IPv6 is not routed"). Interim mitigation for users who need full hiding: disable IPv6 entirely (`dhcp.ipv6_enable: false`) — at the cost of all v6, including the instant-v4-fallback benefit of `v6gate`. The v4-only behaviour is pinned by a guard test so a future half-twin cannot land silently: `tests/test_vpnshare.py::test_share_on_programs_no_ipv6_rule` asserts `reconcile(True)` issues zero argv starting `["ip", "-6", …]` (scoped to `reconcile()` argv — the legitimate `ip -6` calls in `ipv6_probe.py` and `startup_health.py` must not trip it). The follow-up (option (a)) stays gated on (1) a per-node provider-v6 probe and (2) a netns v6 lab proving `ip -6 rule` + `v6gate` exemption + NAT66 + sing-box egress.
+
 ---
 
 ## Native VPN Subsystem (sing-box Core & Clash API)
@@ -1297,7 +1299,133 @@ desktop or mobile VPN clients on end-user devices.
     state and automatically spins up the tunnel in the background.
   - A background health check monitors `proc.returncode`. If the process unexpectedly
     exits (e.g., remote server crash or network drop), the daemon logs an error and
-    initiates an automatic reconnect backoff sequence.
+    initiates an automatic reconnect backoff sequence (see the verification
+    section below for the gating — reconnect only ever fires after a
+    *previously-verified* tunnel drops).
+
+#### Verification before "Connected" (P0-2/P0-3, 2026-11-29)
+
+Before this fix `connect()` set `STATE_CONNECTED` ~0.5 s after spawning
+sing-box, on process-alive alone (`quota/vpn_manager.py` pre-fix) — a node
+with wrong credentials, or a hostname that never resolved, still showed
+"Connected" while nothing loaded. Now `STATE_CONNECTED` is set only after a
+verification sequence passes, and the state stays `CONNECTING` through it
+(the UI already had a `connecting` label, `web/js/pages/vpn.js:62`).
+
+**The sequence (`VpnManager.connect()`, `quota/vpn_manager.py:622`; gates in
+`_verify_connection()`, `:531`).** One shared 30 s budget
+(`DEFAULT_VERIFY_BUDGET = 30.0`, tunable per manager via the `verify_budget`
+constructor argument, owner-confirmed) starts at `connect()` entry, so gate 0
+counts against it too — the UI promise "up to 30 s" covers the whole connect.
+Every gate is capped by both its own timeout AND the shared deadline, which
+always wins; a gate that would run past the deadline fails fast with the
+deadline named.
+
+- **Gate 0 — pinning, fail-fast, before spawn.** `pin_server_hostnames`
+  (`quota/vpn_parser.py:575`) resolves every non-direct outbound's server
+  hostname (kept injectable via `resolver=` for tests) and raises
+  `PinError` (`vpn_parser.py:557`) naming the unresolvable hostname; on
+  success the outbound's `server` becomes the IP while `tls.server_name`
+  and the WS/httpupgrade `Host` keep the original hostname. A `PinError`
+  (or a resolver timeout, capped at ~5 s inside the deadline) fails the
+  connect before sing-box is spawned — `mgr._proc is None`. This is the
+  P0-3 fix: the old code only `log.warning(...)` + `continue`d, and
+  `connect()` never checked, so the lookup later went through the TUN
+  (`auto_route: true` captures the box's own traffic, including that
+  lookup) and looped forever. The probe target itself is pre-resolved
+  before spawn too (`_probe_target_ip`, `:752`) for the same reason — the
+  verdict probe (gate 4) connects to the pre-resolved IP by design.
+- **Pre-spawn config check.** Between pinning and spawn, the generated
+  config is validated with `sing-box check` (bounded 10 s, inside the
+  shared deadline); a gate that would exceed the remaining budget fails
+  fast with the deadline named.
+- **Gate 1 — process alive (≤2 s).** The old immediate-exit check is kept
+  and extended: poll `returncode is None` for up to 2 s after spawn
+  (`PROCESS_ALIVE_TIMEOUT = 2.0`).
+- **Gate 2 — TUN interface exists and is UP (≤5 s).** Poll until
+  `/sys/class/net/quota-vpn/operstate` reads `up` AND `ip -o addr show dev
+  quota-vpn` contains `172.19.0.1/30` (`TUN_UP_TIMEOUT = 5.0`,
+  `TUN_ADDRESS = "172.19.0.1/30"`). This check was entirely absent before.
+- **Gate 3 — Clash control plane reachable (≤5 s).** Poll `GET
+  http://127.0.0.1:9090/connections` for HTTP 200 (`CLASH_UP_TIMEOUT =
+  5.0`). A gate, not the verdict — zero Clash traffic on an idle line is
+  normal and deliberately NOT a failure.
+- **Gate 4 — end-to-end TUN-bound HTTPS probe (the verdict, 10 s + one
+  retry).** `GET https://connectivitycheck.gstatic.com/generate_204`
+  (owner-confirmed target; purpose-built, empty 204, anycast, no auth).
+  Primary mechanism (`_probe_tunnel_sync()`, `:405`): a plain Python
+  socket bound to the TUN source address `172.19.0.1` — source-address
+  selection needs no privileges and the kernel routes the socket through
+  the TUN — TLS to the pre-resolved IP with SNI set to the real hostname;
+  success is an HTTP 204. Fallback: `curl --interface quota-vpn`
+  (`SO_BINDTODEVICE`; may need privileges on the box). One retry, each
+  attempt capped by the remaining budget. If the node's egress blocks the
+  target by policy the check false-negatives — that is the known cost of
+  a fixed probe target.
+- **Diagnostic split (not a gate).** On gate-4 failure, a second probe
+  runs via the mixed-in proxy (`127.0.0.1:2081`, `_probe_mixed_in()`,
+  `:496`) to the same target, budget permitting: mixed-in success + TUN
+  failure = "outbound works, TUN/routing broken"; both failing =
+  "outbound/handshake broken" (with the mixed-in detail appended).
+- **Gate 5 — DNS through the tunnel (≤10 s).** Runs AFTER the verdict
+  probe, so a passing transport verdict can still fail the connect when
+  post-TUN DNS is broken. `_probe_dns_through_tunnel()` (`:485`) fetches
+  `https://cp.cloudflare.com/generate_204` with `fresh_dns=True`: the
+  hostname is resolved NOW, through whatever DNS the TUN provides — the
+  pre-resolved verdict IP is ignored. The verdict probe proves TUN +
+  routing + handshake but NOT post-TUN DNS; this gate closes exactly that
+  hole (the P0-2/P0-3 failure class: DNS broken after the TUN comes up).
+  `cp.cloudflare.com` was chosen over `example.com` as the second target:
+  a purpose-built `generate_204` endpoint, so the two gates do not share
+  one hostname's fate.
+
+**Failure behaviour (`_fail_connect()`, `:315`).** On any gate failing:
+sing-box is killed, `state = STATE_ERROR`, `last_error` names the failed
+check + value + node (e.g. `VPN verification failed at tunnel-probe: no
+response from <target> in 10s (node 'main', server yax.ddns.net)`),
+`connect()` returns `(False, msg)`, and NOTHING is persisted —
+`vpn_share_enabled` / `vpn_share_interface` / `vpn_active_node_id` /
+`vpn_auto_connect` move to `_persist_share_settings()` (`:814`), which
+runs only after verification passes; a failed connect explicitly clears
+stale settings left by a previous good session
+(`_clear_persisted_share_settings()`), so a dead node is never
+auto-connected on the next boot. `POST /api/vpn/connect` already surfaces
+the `(False, msg)` as `HTTPException(400, msg)` (`api/app.py:3815-3824`) —
+no route change was needed. Surfacing needs no new UI component: the hero
+warnbox already renders `st.last_error` (`vpn.js:79`, polled every 3 s);
+new i18n strings are `vpn.verify_failed` / `vpn.pin_failed` (en + ar) plus
+a `vpn.verifying` sub-label while connecting.
+
+**Monitor demotion + reconnect gating (`:892-1010`).** The monitor
+(`_poll_monitor_loop()`) NEVER promotes `CONNECTING → CONNECTED` — that
+promotion (`:441-442` pre-fix) is removed; only `connect()`'s verification
+sequence sets `CONNECTED`. It demotes `CONNECTED → ERROR` (with
+`last_error`) when the process dies or Clash is unreachable for 3
+consecutive polls (6 s, `CLASH_MISS_LIMIT = 3`, 2 s poll interval) via
+`_handle_verified_drop()`, which kills the process and schedules a capped
+auto-reconnect. Auto-reconnect (`_schedule_reconnect()`) fires ONLY after
+a previously-verified tunnel drops (`was_verified` gate): backoff 3 s,
+doubling, max 60 s, cap 5 attempts; `_reconnect_attempts` is reset only by
+a verified connect, and the pending task re-checks the
+(cleared-on-failure) `vpn_auto_connect` setting before dialling — so a
+verification failure can never replay a broken node forever, and
+`vpn_auto_connect=1` does not resurrect it at boot. **Reconnect
+self-cancellation bug (found in review, fixed):** `connect()` cancels any
+pending `_reconnect_task` at its head, and `disconnect()` does the same —
+but an auto-reconnect `connect()` runs *inside* that very task, so a naive
+cancel kills itself. Both sites skip cancellation when the pending task
+IS the current task (`_reconnect_task is not asyncio.current_task()`), and
+the task clears its own reference in a `finally` only when it is still the
+current task. **httpx `NO_PROXY` crash (found in review, fixed):**
+`_fetch_clash()` builds its client with `trust_env=False` (`:366`) —
+httpx client construction itself raises `InvalidURL` on some `NO_PROXY`
+values (e.g. bracketed `[::1]`), which would otherwise fail every poll
+silently; the same pattern (`trust_env=False`) is applied in
+`_probe_mixed_in()` (`:506`). Note: the same unguarded pattern may exist
+in other httpx clients elsewhere in the repo — follow-up, not audited
+here. `ping_node` (TCP latency to the node's endpoint) is explicitly NOT
+verification — a reachable TCP port proves reachability, not a working
+tunnel (`tests/test_vpn.py::test_tcp_ping_is_not_verification`).
 
 ### Configuration Synthesis & Parser Engine (`quota/vpn_parser.py`)
 
@@ -2673,6 +2801,131 @@ Each item below was a real outage on a live gateway; the regression test is name
 - **Revert semantics**: `safe_apply` captures the config that was running *before* persisting the new one (falling back to `firewall_last_good`, then the sanitized new config when it is the very first apply since boot), and `revert_last_good` re-applies it **and persists it**, so a restart never resurrects the reverted rules. A second apply followed by Revert goes back exactly one step, not to the first apply since boot. [`tests/test_firewall.py`]
 - LAN mode: `fw_forward` accepts the local subnets before custom rules, so custom *deny* rules whose source is a local subnet cannot match (the UI says so on the rules card); `sanitize` also refuses client-subnet-wide denies and bans of protected IPs.
 - `reconcile` (every tick) re-applies when `nft list table inet quota_firewall` fails (external `flush ruleset`), and clears a sticky `available=False` after 60 s (not when nft is missing).
+
+**Validation boundary + atomic apply + quarantine (P0-1, 2026-11-29).** Before
+this fix an IPv6 value in any firewall field reached nft, where the first
+failing command aborted the script *after* the `flush table` had already run
+— the box sat fail-open (no rules, no bans, no WAN default-deny) until the
+next reconcile, and the poison was persisted first, so it re-poisoned on
+every boot. Three layers now stop that, in order:
+- **Gate 1 — API (Pydantic).** `api/schemas.py:544-574` validates every
+  firewall address field as IPv4-only (`_validate_ipv4_cidr` /
+  `_validate_ipv4_address`, `parsed.version != 4` raises); the typed
+  `SynFlood` / `BruteForce` / `ScanDetect` models replace the bare
+  `Optional[dict]`s, with bounds shared with `quota/firewall.py:133`
+  (`SYN_FLOOD_RATE_MIN/MAX`, …). A failure is an HTTP 422 with a
+  structured error (`{code: "ipv6_not_supported" | "bad_cidr" |
+  "bad_number", field, value}`), and the UI maps `code` → a translated
+  string (`web/js/pages/security.js`) instead of showing the raw Pydantic
+  message. Client-side v4 pre-validation in the dialogs is hardening only;
+  the server is the gate.
+- **Gate 2 — `validate_config()` (`quota/firewall.py:340`).** The pure
+  validator behind both the API and the manager: `_check_ip` flags any v6
+  value in `rules[].src/dst`, `services[].source`,
+  `port_forwards[].target_ip`, `allow_cidrs[]`, `deny_cidrs[]`, `dmz`,
+  `probe_ip` (reason `ipv6_not_supported`), and `_GUARD_BOUNDS` flags
+  out-of-range / non-numeric guard values (reason `bad_number`). Field
+  names use the `rules[0].src` / `allow_cidrs[1]` / `syn_flood.rate`
+  shape, so one message fits both surfaces. Garbage (non-v6) CIDRs are
+  NOT flagged here — `sanitize()` drops those with a warning (the
+  legacy-tolerant path for stored configs).
+- **Gate 3 — `safe_apply()` re-validation (`:1439`).** The manager
+  re-runs `validate_config()` before any persist or nft call, so direct
+  callers (reconcile, watchdog) hit the same gate as the API. `_cidr` /
+  `_as_ip` (`:102-130`) are the narrowest gate: they parse with
+  `ip_network` / `ip_address` and return `None` unless `.version == 4`,
+  so a v6 value is indistinguishable from garbage downstream and can
+  never be rendered into a rule. A v6 *deny* value used to crash
+  `sanitize()` with an uncaught `TypeError` → HTTP 500 (mixed-family
+  `subnet_of` raises `TypeError`, not `ValueError`); `is_protected()`
+  (`:1058`) now catches both, so it is a clean 422 like every other v6
+  field (AC1.6). `sanitize()` (`:1042`) returns a per-entry drop reason
+  for ALL lists — allow-drops were silent before (P1-9), so the dashboard
+  showed entries as enforced that the kernel never saw; the warnings ride
+  in `load_warnings` / `status()` / `GET /api/firewall`.
+- **Atomic apply (`apply()`, `:1340`).** The already-rendered command
+  list is serialized to ONE nft script — `add table` then `flush table`
+  (`render_commands`, `:457-458`) then all chains/rules/sets — written by
+  `_write_nft_script()` (`:1405`) as a temp file under the state dir,
+  created atomically with `os.open(O_CREAT | O_EXCL, 0o600)` (no 0644
+  window) and deleted after the apply (`finally` + `unlink`). The script
+  runs as `nft --check -f <file>` (dry run) then `nft -f <file>`; a
+  mid-script failure rolls the whole batch back — including the flush,
+  which is inside the transaction. The `--check` call goes through
+  `_run_command` directly, NOT `_run`: a validation failure is a config
+  error, not an nft outage, and must not mark the firewall unavailable.
+  `_run`'s `"File exists"` tolerance stays only for the one-off
+  `add element` / `delete element` ban paths. (Build-then-swap was
+  considered and NOT adopted — no swap primitive exists in the code.)
+- **Persist-after-success + `firewall_last_good` semantics
+  (`safe_apply()`, `:1439`).** Order is the fix: validate → sanitize →
+  snapshot the pre-apply ruleset → apply (in-memory config only) → on
+  success: `persist_config` (DB setting + mirror file + runtime master)
+  + write `firewall_last_good`. A failed apply leaves the DB setting, the
+  mirror, the in-memory master and `firewall_last_good` all on the
+  previous-good config. **One-apply lag (read this before reasoning about
+  revert):** `firewall_last_good` is written as the config that was
+  running *before* the apply that just succeeded — after apply N succeeds,
+  last-good is the config before apply N, i.e. the fallback is always one
+  successful apply behind the live rules, not the last applied good
+  config. The `enabled=False` branch now checks `apply()`'s return (it
+  used to ignore it and report success). `revert_last_good()` (`:1524`)
+  checks its apply result and persists only on success (it used to return
+  `{"ok": True, "applied": True}` unconditionally and persist even on
+  failure); the reverted rules become the stored config too, so a restart
+  never resurrects them. A second apply followed by Revert goes back
+  exactly one step, not to the first apply since boot. `ban_ip` /
+  `unban_ip` (`:1610-1660`) check `_run()`'s return and return `False` on
+  failure (P1-10) — kernel first, memory second, so a failed nft call
+  never records a ban the kernel never saw; the route returns 400/500 and
+  the UI does not toast `fw.banned`. (Side-effect this ends: a v6 value
+  recorded in `_bans` used to make every later apply's `_reseed_bans`
+  fail.) The watchdog re-verifies management reachability after
+  `watchdog_seconds` and auto-reverts to last-good on failure.
+- **Quarantine-on-load (`load_config()` / `_quarantine_poison()`,
+  `:863-1000`).** `load_config` is the single choke point for reconcile,
+  `GET /api/firewall` and `POST /api/firewall`. A stored config that fails
+  `validate_config` (IPv6 values, bad numeric guards — the poison the old
+  persist-before-apply bug wrote) is QUARANTINED, never applied. The
+  poison is renamed, never deleted, in BOTH stores: the DB setting becomes
+  `firewall_config_quarantined_<UTC ts>` (`%Y%m%d-%H%M%S`, gmtime) and
+  the mirror file becomes `firewall_config.json.quarantined-<ts>` — the
+  mirror rename happens only when the mirror's own content is poison too
+  (a good mirror is overwritten with the replacement, not renamed away);
+  quarantining only the DB would re-poison on the next boot via the
+  mirror-restore path. The box then runs `firewall_last_good` if present
+  and valid, else factory defaults (`FirewallConfig()`); the replacement
+  good config is written into both stores. Visibility: `log.warning` + a
+  DB event (`FW: quarantined invalid firewall config …; backup: …`),
+  `status()` gains `quarantined: {reason, fields, backup}` (`:1804`),
+  exposed via `GET /api/firewall`, and the Security page renders it with
+  the `fw.quarantined` / `fw.quarantined.defaults` /
+  `fw.quarantined.file` strings (`web/js/pages/security.js:167`).
+  Idempotence: quarantine happens once per process (`self._quarantine`
+  flag, `:777-778`) — a stored poison that survives (e.g. a failed
+  good-config write) is ignored, never re-flushed, and reconcile never
+  retries a quarantined config. Asymmetry to know: a v6 *deny* value
+  never persisted (the `TypeError` crash path), so there is nothing to
+  quarantine for it; quarantine targets are v6 allow / service / forward
+  / dmz / geo values and bad numeric dicts, which DID persist. A stored
+  config that merely carries garbage (invalid CIDRs, bad ports) is NOT
+  quarantined — it is sanitized on the display path with named warnings
+  and the stored JSON is left untouched (silently rewriting it would
+  destroy the admin's original data with no backup; the next save
+  sanitizes + stores a clean config anyway).
+- **KNOWN LIMITATION — set staleness (NOT fixed in this PR, follow-up).**
+  Removing an allow/deny entry from the config never removes it from the
+  kernel set: `flush table` clears rules but NOT set elements (proved in a
+  user namespace; `FakeNft` models this, `tests/test_firewall.py:323-325`),
+  and render emits `add element` for the current lists but no `delete
+  element` — the only `delete element` in the firewall path is the
+  one-off `unban_ip`. `add table` on an existing table is a no-op, and no
+  code path destroys the table, so a removed allow/deny entry stays
+  enforced in the kernel across re-applies and restarts while the
+  dashboard shows the stored (clean) config. Fixing it needs its own
+  design decision (emit explicit `delete element` for removed entries,
+  or destroy + recreate the table on apply) — it is tracked as follow-up
+  work, not fixed here; do not present it as fixed.
 
 ## Open when everyone is out of quota (on by default)
 
