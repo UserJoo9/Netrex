@@ -421,13 +421,315 @@ def test_server_hostname_is_pinned_to_ip_keeping_sni_and_host():
 
 
 def test_pinning_keeps_explicit_sni_ips_and_failed_lookups():
-    from quota.vpn_parser import pin_server_hostnames
+    # Behaviour change (P0-3, Phase 2): a failed lookup now RAISES instead of
+    # warn-and-continue, so the gone.example leg is asserted as a raise here
+    # (and in test_pin_server_hostnames_raises_on_unresolvable). The IP +
+    # explicit-SNI legs below are unchanged.
+    from quota.vpn_parser import PinError, pin_server_hostnames
     cfg = {"outbounds": [
         {"type": "vless", "server": "a.example", "tls": {"server_name": "front.example"}},
-        {"type": "vless", "server": "1.2.3.4"},
-        {"type": "vless", "server": "gone.example"}]}
+        {"type": "vless", "server": "1.2.3.4"}]}
     pin_server_hostnames(cfg, resolver=lambda h: "9.9.9.9" if h == "a.example" else None)
-    a, b, c = cfg["outbounds"]
+    a, b = cfg["outbounds"]
     assert a["server"] == "9.9.9.9" and a["tls"]["server_name"] == "front.example"
     assert b["server"] == "1.2.3.4"
-    assert c["server"] == "gone.example"
+    with pytest.raises(PinError, match="gone.example"):
+        pin_server_hostnames({"outbounds": [{"type": "vless", "server": "gone.example"}]},
+                             resolver=lambda h: None)
+
+# ---------------------------------------------------------------------------
+# Phase 2 (P0-2 + P0-3): "Connected" only after verification.
+# Red tests, written before the fix. They FAIL on the pre-fix head because
+# connect() reports CONNECTED on process-alive alone and pinning warns
+# instead of failing. Helpers follow the repo's fake-injection convention:
+# a stub sing-box script (monkeypatched find_sing_box_binary), a fake Clash
+# HTTP server on 127.0.0.1:9090, a fake /sys/class/net tree + fake `run`
+# for the TUN check, and stubbed probe methods on the manager instance.
+# ---------------------------------------------------------------------------
+
+import asyncio as _asyncio
+import socket as _socket
+import threading as _threading
+from http.server import BaseHTTPRequestHandler as _BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer as _ThreadingHTTPServer
+from types import SimpleNamespace as _SimpleNamespace
+
+from quota import db as _db2
+from quota.vpn_manager import VpnManager as _VpnManager
+import quota.vpn_manager as _vm
+from quota.vpn_parser import pin_server_hostnames as _orig_pin
+
+
+def _phase2_loop():
+    loop = _asyncio.new_event_loop()
+    _asyncio.set_event_loop(loop)
+    return loop
+
+
+def _phase2_stub_sing_box(tmp_path):
+    script = tmp_path / "sing-box"
+    script.write_text("#!/bin/sh\nif [ \"$1\" = \"check\" ]; then exit 0; fi\nexec sleep 120\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+def _phase2_make_node(loop, tmp_path, db_name, server, node_name="node"):
+    database = _db2.Database(tmp_path / db_name)
+    loop.run_until_complete(database.connect())
+    outbound = {
+        "type": "vless", "tag": "proxy-out", "server": server, "server_port": 443,
+        "uuid": "a58463c6-8d2c-446d-af7b-094c00f70e86",
+        "tls": {"enabled": True, "server_name": "example.com"},
+    }
+    node = loop.run_until_complete(
+        database.create_vpn_node(node_name, "vless", "", json.dumps(outbound)))
+    return database, node
+
+
+class _FakeClash:
+    """Minimal Clash control-plane stand-in on 127.0.0.1:9090."""
+
+    def __init__(self):
+        self.up = True
+        self.payload = {"downloadTotal": 0, "uploadTotal": 0, "connections": []}
+        self._srv = None
+        self._thread = None
+
+    def __enter__(self):
+        state = self
+
+        class Handler(_BaseHTTPRequestHandler):
+            def do_GET(self):
+                if not state.up:
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                body = json.dumps(state.payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self._srv = _ThreadingHTTPServer(("127.0.0.1", 9090), Handler)
+        self._thread = _threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._srv.shutdown()
+        self._srv.server_close()
+        return False
+
+
+def _phase2_fake_tun(mgr, tmp_path, up=True):
+    """Fake the TUN gate: sysfs operstate + `ip addr show` output."""
+    sysdir = tmp_path / "sys" / "quota-vpn"
+    sysdir.mkdir(parents=True, exist_ok=True)
+    (sysdir / "operstate").write_text("up" if up else "down")
+    addr_out = (
+        "2: quota-vpn: <POINTOPOINT,MULTICAST,UP,LOWER_UP> mtu 1400\n"
+        "    inet 172.19.0.1/30 scope global quota-vpn\n"
+    ) if up else ""
+    mgr._sysfs_root = str(tmp_path / "sys")
+    mgr._run = lambda argv, **kw: _SimpleNamespace(returncode=0, stdout=addr_out, stderr="")
+
+
+async def _phase2_probe_ok(target, timeout=10.0):
+    return True, "HTTP 204"
+
+
+async def _phase2_probe_fail(target, timeout=10.0):
+    return False, f"no response from {target} in {timeout}s"
+
+
+def _phase2_setup(loop, tmp_path, monkeypatch, server, db_name="p2.db"):
+    database, node = _phase2_make_node(loop, tmp_path, db_name, server)
+    mgr = _VpnManager(db=database)
+    monkeypatch.setattr(_vm, "find_sing_box_binary", lambda: _phase2_stub_sing_box(tmp_path))
+    _phase2_fake_tun(mgr, tmp_path, up=True)
+    return database, node, mgr
+
+
+def _phase2_cleanup(loop, mgr):
+    try:
+        loop.run_until_complete(mgr.disconnect())
+    except Exception:
+        pass
+    try:
+        for task in _asyncio.all_tasks(loop):
+            if not task.done():
+                task.cancel()
+        loop.run_until_complete(_asyncio.sleep(0))
+    except Exception:
+        pass
+
+
+def test_connect_wrong_credentials_never_shows_connected(tmp_path, monkeypatch):
+    """P0-2 reproduction: live stub sing-box + Clash 200 with zero traffic +
+    failing tunnel probe must NOT report Connected."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_fail
+    mgr._probe_mixed_in = _phase2_probe_fail
+    try:
+        with _FakeClash():
+            ok, msg = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert mgr.state == "error"
+            assert "tunnel-probe" in mgr.last_error
+            assert loop.run_until_complete(mgr.get_status()).state != "connected"
+            assert loop.run_until_complete(database.get_setting("vpn_share_enabled", "0")) == "0"
+            assert loop.run_until_complete(database.get_setting("vpn_auto_connect", "0")) == "0"
+            assert mgr._proc is None
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_connect_unresolvable_hostname_fails_before_spawn(tmp_path, monkeypatch):
+    """P0-3 reproduction: unresolvable server hostname fails before sing-box
+    is spawned, naming the hostname."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "gone.example")
+    monkeypatch.setattr(_vm, "pin_server_hostnames",
+                        lambda cfg: _orig_pin(cfg, resolver=lambda h: None))
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash():
+            ok, msg = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert "gone.example" in mgr.last_error
+            assert mgr._proc is None
+            assert mgr.state == "error"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_pin_server_hostnames_raises_on_unresolvable():
+    """Pinning raises a dedicated error naming the unresolvable hostname —
+    for ANY proxy outbound, not just proxy-out."""
+    from quota.vpn_parser import PinError, pin_server_hostnames
+    cfg = {"outbounds": [
+        {"type": "vless", "tag": "proxy-out", "server": "yax.ddns.net"},
+        {"type": "vless", "tag": "second-out", "server": "gone.example"}]}
+    with pytest.raises(PinError, match="gone.example"):
+        pin_server_hostnames(cfg, resolver=lambda h: "1.2.3.4" if h == "yax.ddns.net" else None)
+
+
+def test_connect_succeeds_when_probe_passes(tmp_path, monkeypatch):
+    """Happy-path guard: a verified tunnel reports Connected and persists
+    the share settings (guards against over-strict verification)."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash():
+            ok, msg = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is True
+            assert mgr.state == "connected"
+            assert loop.run_until_complete(mgr.get_status()).state == "connected"
+            assert loop.run_until_complete(database.get_setting("vpn_share_enabled", "0")) == "1"
+            assert loop.run_until_complete(database.get_setting("vpn_share_interface", "")) == "quota-vpn"
+            assert loop.run_until_complete(database.get_setting("vpn_active_node_id", "")) == str(node.id)
+            assert loop.run_until_complete(database.get_setting("vpn_auto_connect", "0")) == "1"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_monitor_demotes_connected_when_clash_api_down(tmp_path, monkeypatch):
+    """Regression for the CONNECTING->CONNECTED promotion: a verified tunnel
+    whose Clash control plane goes dark for 3 polls is demoted to ERROR."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash() as clash:
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is True
+            assert mgr.state == "connected"
+            clash.up = False
+            demoted = False
+            for _ in range(80):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                if mgr.state == "error":
+                    demoted = True
+                    break
+            assert demoted, "monitor did not demote CONNECTED after Clash went down"
+            assert mgr.last_error, "demotion must set last_error"
+            assert "Clash" in mgr.last_error
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_tcp_ping_is_not_verification(tmp_path, monkeypatch):
+    """A reachable TCP port (what the Ping button measures) is reachability,
+    not a working tunnel: probe failure still means not Connected."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_fail
+    mgr._probe_mixed_in = _phase2_probe_fail
+    listener = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    listener.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+    port = listener.getsockname()[1]
+    try:
+        with _FakeClash():
+            ping_ms = loop.run_until_complete(mgr.ping_node("127.0.0.1", port))
+            assert ping_ms > 0, "setup: the TCP port must be reachable for this test"
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert mgr.state == "error"
+            assert loop.run_until_complete(mgr.get_status()).state != "connected"
+    finally:
+        listener.close()
+        _phase2_cleanup(loop, mgr)
+
+
+def test_failed_connect_clears_stale_auto_connect(tmp_path, monkeypatch):
+    """A failed (re-)connect must not leave stale auto-connect/share settings
+    from a previous good session behind."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_fail
+    mgr._probe_mixed_in = _phase2_probe_fail
+    loop.run_until_complete(database.set_setting("vpn_share_enabled", "1"))
+    loop.run_until_complete(database.set_setting("vpn_share_interface", "quota-vpn"))
+    loop.run_until_complete(database.set_setting("vpn_active_node_id", str(node.id)))
+    loop.run_until_complete(database.set_setting("vpn_auto_connect", "1"))
+    try:
+        with _FakeClash():
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert loop.run_until_complete(database.get_setting("vpn_auto_connect", "0")) == "0"
+            assert loop.run_until_complete(database.get_setting("vpn_share_enabled", "0")) == "0"
+            assert loop.run_until_complete(database.get_setting("vpn_active_node_id", "")) == ""
+            assert loop.run_until_complete(database.get_setting("vpn_share_interface", "")) == ""
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_verification_failure_schedules_no_reconnect(tmp_path, monkeypatch):
+    """A verification failure must not schedule an auto-reconnect — otherwise
+    a broken node is replayed forever (and boot auto-restore replays it too)."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_fail
+    mgr._probe_mixed_in = _phase2_probe_fail
+    try:
+        with _FakeClash():
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert mgr.state == "error"
+            task = getattr(mgr, "_reconnect_task", None)
+            assert task is None or task.done()
+            loop.run_until_complete(_asyncio.sleep(4))
+            assert mgr.state == "error"
+    finally:
+        _phase2_cleanup(loop, mgr)
