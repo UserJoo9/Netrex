@@ -94,6 +94,11 @@ function hero(ctx, st) {
         h("div", {}, h("h2", {}, label),
           h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "13px" } }, sub))),
       h("button", { class: "btn " + (on ? "danger" : "primary"), disabled: busy === "hero", onclick: onClick }, busy === "hero" ? t("common.loading") : on ? t("vpn.disconnect") : t("vpn.connect"))),
+    // P0-4 (b): the tunnel is IPv4-only — warn under the Connected label
+    // with the same weight as the last_error warnbox, so the hero never
+    // reads as "everything goes through the VPN". Keep this here: if it is
+    // ever dropped, the "Via VPN" pills below become the lie again.
+    on ? h("div", { class: "warnbox" }, t("vpn.v6warn")) : null,
     st?.last_error ? h("div", { class: "warnbox" }, st.last_error) : null,
     h("div", { class: "grid g-6", style: { "margin-block-start": "16px" } },
       mini(t("vpn.down"), fmtBytes((st?.speed_down_bps || 0) / 8) + t("unit.ps")), mini(t("vpn.up"), fmtBytes((st?.speed_up_bps || 0) / 8) + t("unit.ps")),

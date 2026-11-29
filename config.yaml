@@ -183,6 +183,7 @@ shaping:
 #   download_url: ""       # empty = auto-built from the pinned release+arch
 #   download_sha256: ""    # empty = built-in per-arch pin; a binary without
 #                          # a pinned checksum is never installed
+# VPN share is IPv4 only — IPv6 is not routed (see Structure_README → VPN share limits).
 vpn_share:
   enabled: true
   interface: ""

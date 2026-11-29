@@ -1360,12 +1360,7 @@ automatically — the box provisions the bridge itself:
   silently retrying. `vpn_share.tun2socks: false` skips the manager entirely
   (only needed when a userspace client is ALSO a kernel-TUN client).
 
-**Limits, honestly:** IPv4 only (a provider's IPv6 TUN is not routed); DoH/DoT
-is untouched (DNS stays on dnsmasq, and DNS-layer filtering still applies); if
-the tunnel drops, the subnet is blackholed on purpose — never silently
-re-routed around the quota; while relaying, the box's own internet flows (and
-stays metered into the Gateway user) UNLESS you cut it — the whitelist only
-keeps the VPN-server endpoints reachable under that cut.
+**Limits, honestly:** IPv4 only. VPN share routes the IPv4 client subnet (`192.168.2.0/24`) through the tunnel; it does **not** route IPv6. A dual-stack client keeps its IPv6 path (`fd00:da7a:2::/64`, SLAAC/DHCPv6, NAT66 out the ISP/uplink) while the share is ON, so IPv6 traffic exits with the household's real ISP address and is not hidden by the VPN. IPv6 quota counting and `blocked6` cuts still apply (nftables forward chain); only the tunnel diversion is IPv4-only. The dashboard warns wherever the share is shown as ON. A full IPv6 twin is tracked as follow-up work, gated on a provider-IPv6 probe and a v6 lab. DoH/DoT is untouched (DNS stays on dnsmasq, and DNS-layer filtering still applies); if the tunnel drops, the rule is removed and the subnet falls back to the direct uplink — a dead tunnel never blackholes the household (`reconcile()` removes the rule and reports no-interface; without the rule the clients ride the direct uplink); while relaying, the box's own internet flows (and stays metered into the Gateway user) UNLESS you cut it — the whitelist only keeps the VPN-server endpoints reachable under that cut.
 
 ---
 
@@ -1419,9 +1414,12 @@ desktop or mobile VPN clients on end-user devices.
     and interface address allocations.
 - **Inbound TUN Configuration (`quota-vpn`)**:
   - Type: `tun`, Interface name: `quota-vpn`.
-  - **Stack: `gvisor`**: The network stack is explicitly configured to `gvisor` with MTU `1500`.
-    This userspace TCP/IP stack eliminates kernel TUN fragmentation bugs, MTU clipping,
-    and connection freezes on high-bandwidth links.
+  - **Stack: `system` on POSIX (`gvisor` only elsewhere); MTU `1400`**: the
+    generated config sets `stack: "system" if os.name == "posix" else "gvisor"`
+    with `mtu: 1400` (`quota/vpn_parser.py`) — on the Linux gateway the TUN
+    uses the kernel stack, not gvisor; gvisor is only the non-POSIX fallback.
+    The 1400 MTU avoids outer VLESS/TLS/TCP packet fragmentation on physical
+    WAN interfaces.
   - `auto_route: true`, `strict_route: false`.
     Enabling `auto_route: true` ensures that local sockets originating on the gateway box itself are routed through the VPN tunnel, while `strict_route: false` prevents restrictive reverse path filtering from clipping forwarded packets. Outbound tunnel sockets are marked via sing-box's routing mark to bypass recursive routing loops.
 - **Preventing Network Blackholing & Route Loops**:
@@ -1971,6 +1969,10 @@ breaking-change baseline.
   tab. (Before the fix, a deleted GUEST kept its lease with no device row and
   no counter rule until it disconnected; a deleted NORMAL user's device
   re-registered every 15 s tick.)
+- **VPN share is IPv4-only — IPv6 bypasses the tunnel while the share is ON**
+  (see VPN share limits). The dashboard warns wherever the share is shown as
+  ON, and a full IPv6 twin is tracked as follow-up work, gated on a
+  provider-IPv6 probe and a v6 lab.
 
 **Performance (no timing telemetry exists — drift/stall is unquantifiable):**
 - **On-loop subprocess storms.** `shaper.update_state` rebuilds the tc tree via
@@ -2015,6 +2017,9 @@ breaking-change baseline.
   under forwarded routing topologies. Standardizing on `gvisor` user-space TCP/IP
   stack with MTU 1500 resolved packet loss and allowed concurrent LAN-to-VPN
   routing without kernel interface lockups.
+  (Correction 2026-11-29: the generated config has since moved on — it now
+  sets `stack: "system"` on POSIX with MTU 1400, `gvisor` surviving only as
+  the non-POSIX fallback; see "Inbound TUN Configuration" above.)
 - **Forwarded Packet Process-Search Log Flood**:
   Gateway routing forwards packets from `192.168.2.0/24` that lack local Linux socket
   owners. Sing-box's default router emitted repeated `router: failed to search process:

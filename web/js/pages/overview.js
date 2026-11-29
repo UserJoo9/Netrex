@@ -153,7 +153,9 @@ function tiles(d, devices) {
   return h("section", { class: "c12 tiles" },
     tile("internet", net === false ? "bad" : net ? "" : "off", t("ov.tile.internet"), net === false ? t("ov.tile.offline") : net ? t("ov.tile.online") : t("ov.internet.unknown"), "", net === false ? "danger" : net ? "ok" : ""),
     tile("network", "", t("ov.tile.devices"), `${num(online, 0)} ${t("ov.of")} ${num(devices.length, 0)}`, `${num(d.blocked_count || 0, 0)} ${t("ov.tile.blocked")}`, online ? "ok" : ""),
-    tile("vpn", vOn ? "" : "off", t("ov.tile.vpn"), vOn ? t("vpn.connected") : t("ov.tile.vpn_off"), vOn ? (vpn.active_node_name || "") : "", vOn ? "ok" : ""),
+    // P0-4 (b): never a bare "Connected" — the tunnel is IPv4-only, so the
+    // same hero warning qualifies the tile sub-line (node name + warning).
+    tile("vpn", vOn ? "" : "off", t("ov.tile.vpn"), vOn ? t("vpn.connected") : t("ov.tile.vpn_off"), vOn ? [vpn.active_node_name || "", t("vpn.v6warn")].filter(Boolean).join(" · ") : "", vOn ? "ok" : ""),
     tile("security", attack > 5 ? "warn" : "", t("ov.tile.security"), attack > 5 ? t("ov.tile.sec_attack") : t("ov.tile.sec_ok"), `${num(sec.failed_logins_1h || 0, 0)} / ${num(sec.waf_blocks_1h || 0, 0)} · ${t("ov.tile.sec_sub")}`, attack > 5 ? "warn" : "ok"));
 }
 

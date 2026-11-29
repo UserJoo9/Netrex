@@ -378,3 +378,49 @@ def test_firewall_ipv6_error_mapping_and_quarantine_notice():
                 "fw.quarantined", "fw.quarantined.defaults",
                 "fw.quarantined.file"):
         assert f'"{key}"' in en and f'"{key}"' in ar, key
+
+
+def test_vpn_share_ipv6_warning_keys_exist():
+    """P0-4 (b): the IPv6-leak warning keys exist in BOTH languages (the
+    AR<->EN parity test below also enforces this, but this names the keys)."""
+    for key in ("n.share.v6warn", "n.share.v6warn.d", "vpn.v6warn",
+                "i.v6.notunneled"):
+        assert key in _keys("en"), key
+        assert key in _keys("ar"), key
+
+
+def test_network_share_row_shows_ipv6_warning():
+    """P0-4 (b): the Network page renders the IPv6 warning in the VPN-share
+    card / status card render path (static check — the live render is a
+    Phase 5 live-box item)."""
+    page = (UI / "js" / "pages" / "network.js").read_text(encoding="utf-8")
+    assert 't("n.share.v6warn")' in page
+    assert 't("n.share.v6warn.d")' in page
+    # the share-card warning shows whenever the share switch is on …
+    assert "vs.enabled" in page
+    # … and the status line is never a bare "On" while the tunnel is up.
+    assert "vpnOn" in page
+
+
+def test_vpn_hero_shows_ipv6_warning_when_connected():
+    """P0-4 (b): the VPN hero() renders the IPv6 warning while connected —
+    the hero is what the household reads as "the VPN is on"."""
+    js = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
+    hero = js[js.index("function hero("):js.index("function nodes(")]
+    assert 't("vpn.v6warn")' in hero
+    assert "on ?" in hero  # gated on the connected state
+
+
+def test_internet_v6_card_shows_not_via_vpn():
+    """P0-4 (b): the Internet v6 card says "Not via VPN" while the share is
+    on (static check — the page wires share state in for this)."""
+    page = (UI / "js" / "pages" / "internet.js").read_text(encoding="utf-8")
+    assert 't("i.v6.notunneled")' in page
+    assert "vpn_share" in page
+
+
+def test_overview_vpn_tile_shows_ipv6_warning():
+    """P0-4 (b): the Overview VPN tile never shows a bare "Connected" — the
+    same hero warning key qualifies it."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    assert 't("vpn.v6warn")' in page
