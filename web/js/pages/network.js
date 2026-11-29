@@ -42,7 +42,7 @@ export default function network(ctx) {
   const st = (live.status && live.status.state) || "";
   const sp = d?.shaping, rebuilding = !!(sp && sp.available && !sp.applied), vpnOn = st === "on" || st === "connected" || st === "active";
   const capped = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name }))).filter((x) => x.limit_down_mbps || x.limit_up_mbps);
-  const stChip = st ? chip(st === "connected" || st === "active" ? "ok" : st === "error" ? "danger" : "", st) : null;
+  const stChip = st ? chip(st === "connected" || st === "active" ? "ok" : st === "error" ? "danger" : "", vpnOn ? `${st} · ${t("n.share.v6chip")}` : st) : null;
 
   function leaseDialog() {
     const devs = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name })));

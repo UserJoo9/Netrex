@@ -383,8 +383,8 @@ def test_firewall_ipv6_error_mapping_and_quarantine_notice():
 def test_vpn_share_ipv6_warning_keys_exist():
     """P0-4 (b): the IPv6-leak warning keys exist in BOTH languages (the
     AR<->EN parity test below also enforces this, but this names the keys)."""
-    for key in ("n.share.v6warn", "n.share.v6warn.d", "vpn.v6warn",
-                "i.v6.notunneled"):
+    for key in ("n.share.v6warn", "n.share.v6warn.d", "n.share.v6chip",
+                "vpn.v6warn", "i.v6.notunneled"):
         assert key in _keys("en"), key
         assert key in _keys("ar"), key
 
@@ -400,6 +400,16 @@ def test_network_share_row_shows_ipv6_warning():
     assert "vs.enabled" in page
     # … and the status line is never a bare "On" while the tunnel is up.
     assert "vpnOn" in page
+
+
+def test_network_share_chip_qualifies_ipv6_when_on():
+    """P0-4 (b) / AC4.1: the Network VPN-card header chip never shows a bare
+    ON — when the share is on it carries the short IPv4-only qualifier
+    (static check — the live render is a Phase 5 live-box item)."""
+    page = (UI / "js" / "pages" / "network.js").read_text(encoding="utf-8")
+    (chip_line,) = [ln for ln in page.splitlines() if "stChip" in ln and "chip(" in ln]
+    assert "vpnOn" in chip_line  # qualified only while the share is on
+    assert 't("n.share.v6chip")' in chip_line
 
 
 def test_vpn_hero_shows_ipv6_warning_when_connected():
