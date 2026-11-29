@@ -246,6 +246,7 @@ export default {
   "n.share.iface": "Interface",
   "n.share.v6warn": "IPv4 only — IPv6 bypasses the tunnel and exits directly.",
   "n.share.v6warn.d": "Devices with IPv6 keep their real ISP address while the share is on.",
+  "n.share.v6chip": "IPv4 only",
   "n.rand": "Refuse random MAC addresses",
   "n.rand.d": "New devices with a randomized MAC are registered but blocked.",
   "n.rand.old": "Also block devices that already joined with a random MAC",

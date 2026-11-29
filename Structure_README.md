@@ -1310,13 +1310,16 @@ sing-box, on process-alive alone (`quota/vpn_manager.py` pre-fix) — a node
 with wrong credentials, or a hostname that never resolved, still showed
 "Connected" while nothing loaded. Now `STATE_CONNECTED` is set only after a
 verification sequence passes, and the state stays `CONNECTING` through it
-(the UI already had a `connecting` label, `web/js/pages/vpn.js:62`).
+(the UI already had a `connecting` label, `web/js/pages/vpn.js:76`).
 
 **The sequence (`VpnManager.connect()`, `quota/vpn_manager.py:622`; gates in
 `_verify_connection()`, `:531`).** One shared 30 s budget
 (`DEFAULT_VERIFY_BUDGET = 30.0`, tunable per manager via the `verify_budget`
 constructor argument, owner-confirmed) starts at `connect()` entry, so gate 0
-counts against it too — the UI promise "up to 30 s" covers the whole connect.
+counts against it too — verification itself is capped at 30 s, but the
+teardown after a failed connect (`_stop_process()`: terminate-wait 2 s,
+kill-wait 2 s, stale-process sweep 2 s) runs outside the budget, so the
+whole connect call can take up to ~36 s.
 Every gate is capped by both its own timeout AND the shared deadline, which
 always wins; a gate that would run past the deadline fails fast with the
 deadline named.
@@ -1385,14 +1388,14 @@ check + value + node (e.g. `VPN verification failed at tunnel-probe: no
 response from <target> in 10s (node 'main', server yax.ddns.net)`),
 `connect()` returns `(False, msg)`, and NOTHING is persisted —
 `vpn_share_enabled` / `vpn_share_interface` / `vpn_active_node_id` /
-`vpn_auto_connect` move to `_persist_share_settings()` (`:814`), which
+`vpn_auto_connect` move to `_persist_share_settings()` (`:306`), which
 runs only after verification passes; a failed connect explicitly clears
 stale settings left by a previous good session
 (`_clear_persisted_share_settings()`), so a dead node is never
 auto-connected on the next boot. `POST /api/vpn/connect` already surfaces
 the `(False, msg)` as `HTTPException(400, msg)` (`api/app.py:3815-3824`) —
 no route change was needed. Surfacing needs no new UI component: the hero
-warnbox already renders `st.last_error` (`vpn.js:79`, polled every 3 s);
+warnbox already renders `st.last_error` (`vpn.js:102`, polled every 3 s);
 new i18n strings are `vpn.verify_failed` / `vpn.pin_failed` (en + ar) plus
 a `vpn.verifying` sub-label while connecting.
 
@@ -1401,7 +1404,8 @@ a `vpn.verifying` sub-label while connecting.
 promotion (`:441-442` pre-fix) is removed; only `connect()`'s verification
 sequence sets `CONNECTED`. It demotes `CONNECTED → ERROR` (with
 `last_error`) when the process dies or Clash is unreachable for 3
-consecutive polls (6 s, `CLASH_MISS_LIMIT = 3`, 2 s poll interval) via
+consecutive polls (6 s nominal, up to ~12 s if the endpoint hangs — each
+miss can cost a 2 s fetch timeout plus the 2 s sleep, `CLASH_MISS_LIMIT = 3`, 2 s poll interval) via
 `_handle_verified_drop()`, which kills the process and schedules a capped
 auto-reconnect. Auto-reconnect (`_schedule_reconnect()`) fires ONLY after
 a previously-verified tunnel drops (`was_verified` gate): backoff 3 s,
@@ -2809,8 +2813,8 @@ failing command aborted the script *after* the `flush table` had already run
 next reconcile, and the poison was persisted first, so it re-poisoned on
 every boot. Three layers now stop that, in order:
 - **Gate 1 — API (Pydantic).** `api/schemas.py:544-574` validates every
-  firewall address field as IPv4-only (`_validate_ipv4_cidr` /
-  `_validate_ipv4_address`, `parsed.version != 4` raises); the typed
+  firewall address field as IPv4-only (`_v4_ip_or_cidr` /
+  `_v4_bare_ip`, `parsed.version != 4` raises); the typed
   `SynFlood` / `BruteForce` / `ScanDetect` models replace the bare
   `Optional[dict]`s, with bounds shared with `quota/firewall.py:133`
   (`SYN_FLOOD_RATE_MIN/MAX`, …). A failure is an HTTP 422 with a
