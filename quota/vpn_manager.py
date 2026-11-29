@@ -52,6 +52,14 @@ STATE_ERROR = "error"
 # P0-2 verification (Phase 2): end-to-end probe target (owner-confirmed) and
 # the TUN address the sing-box config assigns (quota/vpn_parser.py).
 PROBE_TARGET = "https://connectivitycheck.gstatic.com/generate_204"
+# DNS-through-tunnel check target (gate 5): a generate_204 endpoint on a
+# SECOND hostname, resolved only after the TUN is up (never pre-resolved).
+# cp.cloudflare.com was chosen over example.com: it is a purpose-built
+# connectivity check with the same empty-204 semantics as the verdict
+# target (so the same probe code path applies), on a different provider's
+# anycast — so a Google-specific egress block cannot false-negative the
+# DNS check, and the check needs no separate 200/body handling.
+DNS_CHECK_TARGET = "https://cp.cloudflare.com/generate_204"
 TUN_ADDRESS = "172.19.0.1/30"
 TUN_SOURCE_IP = "172.19.0.1"
 # Total verification budget in seconds (owner-confirmed 30 s); tunable per
@@ -181,7 +189,18 @@ class VpnManager:
         now_str = _dt.datetime.now().strftime("%H:%M:%S")
         self._logs.append({"time": now_str, "text": clean})
         if "FATAL" in clean or "panic" in clean.lower():
-            self.last_error = clean
+            # Store the message WITHOUT its log-level prefix. Callers such
+            # as _handle_verified_drop log "[FATAL] <reason>" — last_error
+            # must hold <reason> itself, not the log line (the old code
+            # overwrote an explicitly set last_error with the prefixed
+            # line). The explicit assignment in _handle_verified_drop is
+            # kept as well; this makes the log side-effect safe generally.
+            text = clean
+            for prefix in ("[FATAL] ", "[ERROR] ", "[WARN] ", "[INFO] "):
+                if text.startswith(prefix):
+                    text = text[len(prefix):]
+                    break
+            self.last_error = text
 
     async def ping_node(self, host: str, port: int, timeout: float = 3.0) -> float:
         """Measure TCP connect latency to host:port in milliseconds."""
@@ -383,21 +402,30 @@ class VpnManager:
                 return False
             await asyncio.sleep(interval)
 
-    def _probe_tunnel_sync(self, target: str, timeout: float) -> tuple[bool, str]:
+    def _probe_tunnel_sync(self, target: str, timeout: float,
+                           fresh_dns: bool = False) -> tuple[bool, str]:
         """TUN-bound HTTPS GET to the probe target (blocking; run in a thread).
 
         Primary mechanism: a plain Python socket bound to the TUN source
         address 172.19.0.1 — source-address selection needs no privileges
         and the kernel routes the socket through the TUN. Fallback: curl
         --interface quota-vpn (SO_BINDTODEVICE; may need privileges on the
-        box). Returns (ok, detail)."""
+        box). Returns (ok, detail).
+
+        With fresh_dns=True the hostname is resolved NOW, through whatever
+        DNS the TUN provides — the pre-resolved verdict IP is ignored.
+        That is the DNS-through-tunnel check (gate 5): post-TUN DNS must
+        work, not just the transport to a pre-resolved address."""
         parsed = urlparse(target)
         host = parsed.hostname or ""
         port = parsed.port or 443
         path = parsed.path or "/generate_204"
         if not host:
             return False, f"bad probe target {target!r}"
-        target_ip = self._probe_target_ip or _resolve_ipv4_host(host)
+        if fresh_dns:
+            target_ip = _resolve_ipv4_host(host)
+        else:
+            target_ip = self._probe_target_ip or _resolve_ipv4_host(host)
         if not target_ip:
             return False, f"DNS resolution failed for {host}: no IPv4 address"
         try:
@@ -425,7 +453,7 @@ class VpnManager:
             # try curl --interface as a fallback before giving up.
             curl = shutil.which("curl")
             if not curl:
-                return False, f"TUN-bound probe failed: {e} (no curl fallback available)"
+                return False, f"TUN-bound probe to {target} failed: {e} (no curl fallback available)"
             try:
                 proc = self._run(
                     [curl, "-s", "-o", "/dev/null", "-w", "%{http_code}",
@@ -435,21 +463,35 @@ class VpnManager:
                 code = (getattr(proc, "stdout", "") or "").strip()
                 if code == "204":
                     return True, "HTTP 204 (via curl --interface)"
-                return False, (f"TUN-bound probe failed: {e}; "
+                return False, (f"TUN-bound probe to {target} failed: {e}; "
                                f"curl --interface returned HTTP {code or 'n/a'}")
             except Exception as e2:
-                return False, f"TUN-bound probe failed: {e}; curl fallback failed: {e2}"
+                return False, f"TUN-bound probe to {target} failed: {e}; curl fallback failed: {e2}"
 
     async def _probe_tunnel(self, target: str = PROBE_TARGET,
-                            timeout: float = PROBE_TIMEOUT) -> tuple[bool, str]:
+                            timeout: float = PROBE_TIMEOUT,
+                            fresh_dns: bool = False) -> tuple[bool, str]:
         """Gate 4 (the verdict): TUN-bound HTTPS probe. Injectable seam —
-        tests replace this method on the instance with a stub."""
+        tests replace this method on the instance with a stub. With
+        fresh_dns=True the hostname is resolved after the TUN is up (see
+        _probe_tunnel_sync); that is the DNS-through-tunnel check."""
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._probe_tunnel_sync, target, timeout),
+                asyncio.to_thread(self._probe_tunnel_sync, target, timeout, fresh_dns),
                 timeout=timeout + 5.0)
         except (asyncio.TimeoutError, TimeoutError):
             return False, f"no response from {target} in {timeout}s"
+
+    async def _probe_dns_through_tunnel(self, timeout: float = PROBE_TIMEOUT,
+                                        ) -> tuple[bool, str]:
+        """Gate 5: DNS through the tunnel. A TUN-bound fetch to a second
+        hostname (DNS_CHECK_TARGET) that is resolved ONLY after the TUN is
+        up — never pre-resolved. The verdict probe (gate 4) uses a
+        pre-resolved IP by design, so it proves TUN + routing + handshake
+        but NOT post-TUN DNS; this gate closes exactly that hole (the
+        P0-2/P0-3 failure class: DNS broken after the TUN comes up)."""
+        return await self._probe_tunnel(DNS_CHECK_TARGET, timeout=timeout,
+                                        fresh_dns=True)
 
     async def _probe_mixed_in(self, target: str = PROBE_TARGET,
                               timeout: float = PROBE_TIMEOUT) -> tuple[bool, str]:
@@ -486,10 +528,13 @@ class VpnManager:
         except Exception as e:
             return False, f"mixed-in probe failed: {e}"
 
-    async def _verify_connection(self, node: VpnNode, config_dict: dict[str, Any],
-                                 deadline: float) -> tuple[bool, str, str]:
-        """Gates 1-4 (§2.3). Returns (ok, failed_check, detail). On gate-4
-        failure, `detail` carries the diagnostic split."""
+    async def _verify_connection(self, deadline: float) -> tuple[bool, str, str]:
+        """Gates 1-5 (§2.3). Returns (ok, failed_check, detail). Every gate
+        is capped both by its own per-gate timeout AND by the shared
+        verification deadline (which starts at connect() entry, so gate 0
+        counts too): a probe/diagnostic that would run past the deadline
+        is cut short with the deadline named. On gate-4 failure, `detail`
+        carries the diagnostic split."""
         # Gate 1: process alive — poll returncode for up to 2 s.
         async def _alive() -> bool:
             return self._proc is not None and self._proc.returncode is None
@@ -510,23 +555,68 @@ class VpnManager:
                 "did not answer HTTP 200")
         # Gate 4: end-to-end TUN-bound probe (the verdict), 10 s + one retry.
         remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "tunnel-probe", (
+                f"verification deadline of {self.verify_budget:g}s expired "
+                "before tunnel probe")
         probe_timeout = max(1.0, min(PROBE_TIMEOUT, remaining))
-        ok, detail = await self._probe_tunnel(PROBE_TARGET, timeout=probe_timeout)
+        try:
+            ok, detail = await asyncio.wait_for(
+                self._probe_tunnel(PROBE_TARGET, timeout=probe_timeout),
+                timeout=max(0.1, deadline - time.monotonic()))
+        except (asyncio.TimeoutError, TimeoutError):
+            return False, "tunnel-probe", (
+                f"no response from {PROBE_TARGET} in {probe_timeout:g}s "
+                f"(verification deadline {self.verify_budget:g}s)")
         if not ok and (deadline - time.monotonic()) > 1.0:
             retry_timeout = max(1.0, min(PROBE_TIMEOUT, deadline - time.monotonic()))
-            ok, detail = await self._probe_tunnel(PROBE_TARGET, timeout=retry_timeout)
+            try:
+                ok, detail = await asyncio.wait_for(
+                    self._probe_tunnel(PROBE_TARGET, timeout=retry_timeout),
+                    timeout=max(0.1, deadline - time.monotonic()))
+            except (asyncio.TimeoutError, TimeoutError):
+                ok, detail = False, (
+                    f"no response from {PROBE_TARGET} in {retry_timeout:g}s "
+                    f"(verification deadline {self.verify_budget:g}s)")
         if not ok:
             # Diagnostic split (not a gate): mixed-in probe names the failure.
             if deadline - time.monotonic() > 0.5:
                 diag_timeout = max(1.0, min(PROBE_TIMEOUT, deadline - time.monotonic()))
-                mixed_ok, mixed_detail = await self._probe_mixed_in(
-                    PROBE_TARGET, timeout=diag_timeout)
+                try:
+                    mixed_ok, mixed_detail = await asyncio.wait_for(
+                        self._probe_mixed_in(PROBE_TARGET, timeout=diag_timeout),
+                        timeout=max(0.1, deadline - time.monotonic()))
+                except (asyncio.TimeoutError, TimeoutError):
+                    mixed_ok, mixed_detail = False, (
+                        "mixed-in probe timed out "
+                        f"(verification deadline {self.verify_budget:g}s)")
                 if mixed_ok:
                     detail += " (diagnosis: outbound works, TUN/routing broken)"
                 else:
                     detail += (" (diagnosis: outbound/handshake broken — "
                                f"mixed-in probe also failed: {mixed_detail})")
             return False, "tunnel-probe", detail
+        # Gate 5: DNS through the tunnel (see _probe_dns_through_tunnel).
+        # Runs AFTER the verdict probe, so a passing transport verdict can
+        # still fail the connect when post-TUN DNS is broken.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "dns-through-tunnel", (
+                f"verification deadline of {self.verify_budget:g}s expired "
+                "before DNS-through-tunnel check")
+        dns_timeout = max(1.0, min(PROBE_TIMEOUT, remaining))
+        try:
+            dns_ok, dns_detail = await asyncio.wait_for(
+                self._probe_dns_through_tunnel(timeout=dns_timeout),
+                timeout=max(0.1, deadline - time.monotonic()))
+        except (asyncio.TimeoutError, TimeoutError):
+            return False, "dns-through-tunnel", (
+                f"DNS-through-tunnel check to {DNS_CHECK_TARGET} timed out "
+                f"after {dns_timeout:g}s "
+                f"(verification deadline {self.verify_budget:g}s)")
+        if not dns_ok:
+            return False, "dns-through-tunnel", (
+                f"DNS-through-tunnel check failed: {dns_detail}")
         return True, "", ""
 
     async def connect(self, node_id: int) -> tuple[bool, str]:
@@ -534,11 +624,25 @@ class VpnManager:
 
         STATE_CONNECTED is set only after the verification sequence passes
         (P0-2 §2.3): pinning, process alive, TUN up, Clash reachable,
-        TUN-bound end-to-end probe. Any failure kills sing-box, sets
-        STATE_ERROR + last_error naming the check, clears stale share
-        settings and returns (False, msg)."""
-        # A manual connect supersedes any pending auto-reconnect.
-        if self._reconnect_task and not self._reconnect_task.done():
+        TUN-bound end-to-end probe, DNS through the tunnel. Any failure
+        kills sing-box, sets STATE_ERROR + last_error naming the check,
+        clears stale share settings and returns (False, msg).
+
+        The verification deadline starts HERE, at connect() entry, so
+        gate 0 (pinning), config validation and probe-target pre-resolve
+        share the same 30 s total wall-clock as the later gates — the UI
+        promise "up to 30 s" covers the whole connect, not just the part
+        after spawn."""
+        # The shared verification deadline starts at connect() entry (T3).
+        deadline = time.monotonic() + self.verify_budget
+        # A manual connect supersedes any pending auto-reconnect — unless
+        # this connect IS the auto-reconnect task itself (T1): cancelling
+        # self._reconnect_task when it is the current task cancels the
+        # very connect() now running, and the CancelledError then clobbers
+        # the ERROR state into DISCONNECTED. disconnect() below has the
+        # same skip-self guard for the same reason.
+        if (self._reconnect_task and not self._reconnect_task.done()
+                and self._reconnect_task is not asyncio.current_task()):
             self._reconnect_task.cancel()
             self._reconnect_task = None
         await self.disconnect(user_initiated=False)
@@ -548,17 +652,23 @@ class VpnManager:
         if not node:
             return False, f"VPN Node #{node_id} not found"
 
+        # STATE_CONNECTING from here on, including gate 0 (T6): the UI
+        # must show "Connecting" through pinning/validation/pre-resolve
+        # (up to ~20 s), not "Disconnected".
+        self.state = STATE_CONNECTING
+        self.active_node = node
+        self.last_error = ""
+        self._verified = False
+        self._clash_miss_count = 0
+
         self._append_log("──────────────────────────────────────────────────")
         self._append_log(f"[INFO] Preparing connection to '{node.name}' ({node.protocol.upper()})...")
 
         bin_path = find_sing_box_binary()
         if not bin_path:
-            msg = "sing-box binary not found. Please verify bin/sing-box or bin/sing-box.exe."
-            self.state = STATE_ERROR
-            self.last_error = msg
-            self._append_log(f"[ERROR] {msg}")
-            await self._clear_persisted_share_settings()
-            return False, msg
+            return await self._fail_connect(
+                node, "sing-box-binary",
+                "sing-box binary not found. Please verify bin/sing-box or bin/sing-box.exe.")
 
         # Parse / assemble config
         try:
@@ -588,23 +698,50 @@ class VpnManager:
                     ip_address(host)
                 except ValueError:
                     hostnames.append(host)
+            pin_timeout = max(0.1, min(5.0, deadline - time.monotonic()))
+            if deadline - time.monotonic() <= 0:
+                return await self._fail_connect(
+                    node, "pinning",
+                    f"verification deadline of {self.verify_budget:g}s expired before pinning")
             try:
                 config_dict = await asyncio.wait_for(
                     asyncio.to_thread(pin_server_hostnames, config_dict),
-                    timeout=5.0)
+                    timeout=pin_timeout)
             except (asyncio.TimeoutError, TimeoutError):
                 raise PinError(
-                    "VPN server hostname resolution timed out (>5s): "
-                    + (", ".join(hostnames) or "unknown host"))
+                    "could not resolve VPN server hostname "
+                    + (", ".join(f"'{h}'" for h in hostnames) or "unknown host")
+                    + f" (resolution timed out after {pin_timeout:g}s)")
+        except asyncio.CancelledError:
+            raise
         except PinError as e:
             return await self._fail_connect(node, "pinning", str(e))
         except Exception as e:
             return await self._fail_connect(
                 node, "config", f"Failed to assemble sing-box config: {e}")
 
-        # Validate config with sing-box check
+        # Validate config with sing-box check (bounded 10 s, inside the
+        # shared deadline: a gate that would exceed the remaining budget
+        # fails fast with the deadline named).
         self._append_log("[INFO] Validating configuration with sing-box core check...")
-        valid, val_err = validate_sing_box_config(config_dict, bin_path)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return await self._fail_connect(
+                node, "config",
+                f"verification deadline of {self.verify_budget:g}s expired "
+                "before sing-box configuration validation")
+        validate_timeout = max(0.1, min(10.0, remaining))
+        try:
+            valid, val_err = await asyncio.wait_for(
+                asyncio.to_thread(validate_sing_box_config, config_dict, bin_path),
+                timeout=validate_timeout)
+        except asyncio.CancelledError:
+            raise
+        except (asyncio.TimeoutError, TimeoutError):
+            return await self._fail_connect(
+                node, "config",
+                f"sing-box configuration validation timed out after {validate_timeout:g}s "
+                f"(verification deadline {self.verify_budget:g}s)")
         if not valid:
             return await self._fail_connect(
                 node, "config", f"sing-box configuration validation failed: {val_err}")
@@ -615,9 +752,11 @@ class VpnManager:
             self._probe_target_ip = await asyncio.wait_for(
                 asyncio.to_thread(
                     _resolve_ipv4_host, urlparse(PROBE_TARGET).hostname or ""),
-                timeout=5.0)
+                timeout=max(0.1, min(5.0, deadline - time.monotonic())))
         except (asyncio.TimeoutError, TimeoutError):
             self._probe_target_ip = None
+        except asyncio.CancelledError:
+            raise
 
         self._append_log("[INFO] Configuration validated successfully. Spawning core process...")
 
@@ -626,13 +765,6 @@ class VpnManager:
         json.dump(config_dict, tf, indent=2)
         tf.close()
         self._config_file = tf.name
-
-        self.state = STATE_CONNECTING
-        self.active_node = node
-        self.last_error = ""
-        self._verified = False
-        self._clash_miss_count = 0
-        deadline = time.monotonic() + self.verify_budget
 
         # Ensure execution permission
         if os.name == "posix" and not os.access(bin_path, os.X_OK):
@@ -674,7 +806,7 @@ class VpnManager:
             # Verification sequence (§2.3): CONNECTED only after the last
             # gate passes. Zero Clash traffic on an idle line is deliberately
             # NOT a gate.
-            ok, check, detail = await self._verify_connection(node, config_dict, deadline)
+            ok, check, detail = await self._verify_connection(deadline)
             if not ok:
                 return await self._fail_connect(node, check, detail)
 
@@ -694,6 +826,12 @@ class VpnManager:
 
             return True, "Connected successfully"
 
+        except asyncio.CancelledError:
+            # A user disconnect cancelling this connect (e.g. cancelling
+            # the auto-reconnect task mid-connect) must stay a cancel —
+            # converting it to a "spawn" failure would set STATE_ERROR
+            # over the DISCONNECTED the disconnect just set.
+            raise
         except Exception as e:
             return await self._fail_connect(node, "spawn", f"Launch failed: {e}")
 
@@ -708,7 +846,11 @@ class VpnManager:
         self._active_connections_count = 0
         self._cached_clients = []
 
-        if self._reconnect_task and not self._reconnect_task.done():
+        # Skip cancelling when the caller IS the reconnect task (T1):
+        # disconnect() is called at the head of connect(), and an
+        # auto-reconnect connect() runs inside that very task.
+        if (self._reconnect_task and not self._reconnect_task.done()
+                and self._reconnect_task is not asyncio.current_task()):
             self._reconnect_task.cancel()
             self._reconnect_task = None
 
@@ -781,6 +923,15 @@ class VpnManager:
                 pass
             except Exception as ex:
                 log.debug("VPN auto-reconnect error: %s", ex)
+            finally:
+                # Clear only our own reference, and only once finished.
+                # Clearing before the connect() call would clobber the
+                # reference connect()/disconnect() need to cancel a
+                # pending reconnect; leaving a done task referenced is
+                # harmless (all checks test .done()), but clearing here
+                # keeps _schedule_reconnect's guard honest.
+                if self._reconnect_task is asyncio.current_task():
+                    self._reconnect_task = None
 
         self._reconnect_task = asyncio.create_task(_do())
 
@@ -789,8 +940,12 @@ class VpnManager:
         process, set last_error, and schedule a capped auto-reconnect."""
         was_verified = self._verified
         self._verified = False
-        self.last_error = reason
         self._append_log(f"[FATAL] {reason}")
+        # Set last_error AFTER the log call: _append_log's FATAL side-effect
+        # used to overwrite it with the prefixed log line (T7c); the
+        # _append_log fix strips the prefix, and this explicit assignment
+        # makes the stored value exactly the demotion reason either way.
+        self.last_error = reason
         await self._stop_process(cancel_monitor=False)
         self.state = STATE_ERROR
         self._schedule_reconnect(was_verified=was_verified)

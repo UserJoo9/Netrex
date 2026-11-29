@@ -538,11 +538,11 @@ def _phase2_fake_tun(mgr, tmp_path, up=True):
     mgr._run = lambda argv, **kw: _SimpleNamespace(returncode=0, stdout=addr_out, stderr="")
 
 
-async def _phase2_probe_ok(target, timeout=10.0):
+async def _phase2_probe_ok(target, timeout=10.0, **kwargs):
     return True, "HTTP 204"
 
 
-async def _phase2_probe_fail(target, timeout=10.0):
+async def _phase2_probe_fail(target, timeout=10.0, **kwargs):
     return False, f"no response from {target} in {timeout}s"
 
 
@@ -731,5 +731,525 @@ def test_verification_failure_schedules_no_reconnect(tmp_path, monkeypatch):
             assert task is None or task.done()
             loop.run_until_complete(_asyncio.sleep(4))
             assert mgr.state == "error"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+# ---------------------------------------------------------------------------
+# Phase 2 fix pass (review findings T1-T7): red tests first. Each test below
+# FAILS on the pre-fix head 8a198cf and passes after the fix.
+# ---------------------------------------------------------------------------
+
+import inspect as _inspect
+import ssl as _ssl
+import time as _time
+
+
+async def _fix_probe_dns_fail(target, timeout=10.0, **kwargs):
+    """Transport probe passes, DNS-through-tunnel check fails (T2)."""
+    if kwargs.get("fresh_dns") or target == _vm.DNS_CHECK_TARGET:
+        return False, "DNS resolution failed for cp.cloudflare.com: no IPv4 address"
+    return True, "HTTP 204"
+
+
+def test_dns_through_tunnel_failure_fails_connect(tmp_path, monkeypatch):
+    """T2: TUN up + transport probe passing but DNS resolution failing must
+    fail connect() with state error and a last_error naming the DNS check."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _fix_probe_dns_fail
+    try:
+        with _FakeClash():
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert mgr.state == "error"
+            assert "dns-through-tunnel" in mgr.last_error
+            assert "DNS" in mgr.last_error
+            assert loop.run_until_complete(database.get_setting("vpn_share_enabled", "0")) == "0"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_auto_reconnect_recovers_after_verified_drop(tmp_path, monkeypatch):
+    """T1(a): verified connect -> Clash down -> demoted to ERROR with a
+    reconnect scheduled -> Clash back -> connected again within ~15 s.
+    (Pre-fix: connect() cancels its own reconnect task, so the state stays
+    disconnected/error and attempts stick at 1.)"""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash() as clash:
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is True
+            assert mgr.state == "connected"
+            clash.up = False
+            demoted = False
+            for _ in range(60):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                if mgr.state == "error":
+                    demoted = True
+                    break
+            assert demoted, "monitor did not demote CONNECTED after Clash went down"
+            assert mgr._reconnect_attempts >= 1, "no reconnect was scheduled after demotion"
+            clash.up = True
+            recovered = False
+            for _ in range(60):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                if mgr.state == "connected":
+                    recovered = True
+                    break
+            assert recovered, "auto-reconnect did not restore connected within ~15 s"
+            assert mgr._verified is True
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_failed_reconnect_leaves_error_state(tmp_path, monkeypatch):
+    """T1(b): a reconnect attempt that fails verification must leave state
+    error (not disconnected) — the CancelledError must not clobber the
+    error signal."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash() as clash:
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is True
+            clash.up = False
+            demoted = False
+            for _ in range(60):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                if mgr.state == "error":
+                    demoted = True
+                    break
+            assert demoted, "monitor did not demote CONNECTED after Clash went down"
+            # The tunnel is back up for gates 1-3, but the probe now fails.
+            clash.up = True
+            mgr._probe_tunnel = _phase2_probe_fail
+            mgr._probe_mixed_in = _phase2_probe_fail
+            attempted = False
+            for _ in range(60):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                task = getattr(mgr, "_reconnect_task", None)
+                if task is None or task.done():
+                    attempted = True
+                    break
+            assert attempted, "reconnect task never ran/finished within ~15 s"
+            assert mgr.state == "error", f"failed reconnect left state {mgr.state!r}, expected 'error'"
+            assert "tunnel-probe" in mgr.last_error
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_connect_total_wall_clock_within_shared_budget(tmp_path, monkeypatch):
+    """T3: the 30 s budget must start at connect() entry. With a 5 s budget
+    and pinning eating 4.5 s, a TUN gate that would take 5 s on its own must
+    fail at the shared deadline (~5 s total), not at 4.5 + 5 = 9.5 s."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "slow.example")
+    mgr.verify_budget = 5.0
+    _phase2_fake_tun(mgr, tmp_path, up=False)
+
+    def _slow_pin(cfg):
+        _time.sleep(4.5)
+        return _orig_pin(cfg, resolver=lambda h: "1.2.3.4")
+
+    monkeypatch.setattr(_vm, "pin_server_hostnames", _slow_pin)
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash():
+            start = _time.monotonic()
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            elapsed = _time.monotonic() - start
+            assert ok is False
+            assert mgr.state == "error"
+            assert "tun-interface" in mgr.last_error
+            assert 4.5 <= elapsed < 7.5, f"connect took {elapsed:.2f}s, expected ~5s shared deadline"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_state_connecting_during_gate0_pinning(tmp_path, monkeypatch):
+    """T6: STATE_CONNECTING (with last_error cleared) must already hold
+    during gate 0 (pinning), not only just before spawn."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "slow.example")
+    mgr.last_error = "stale previous error"
+
+    def _slow_pin(cfg):
+        _time.sleep(2.0)
+        return _orig_pin(cfg, resolver=lambda h: "1.2.3.4")
+
+    monkeypatch.setattr(_vm, "pin_server_hostnames", _slow_pin)
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash():
+            seen = {}
+
+            async def _drive():
+                task = _asyncio.create_task(mgr.connect(node.id))
+                await _asyncio.sleep(0.7)
+                seen["state"] = mgr.state
+                seen["last_error"] = mgr.last_error
+                seen["active_node"] = mgr.active_node
+                return await task
+
+            ok, _ = loop.run_until_complete(_drive())
+            assert seen["state"] == "connecting", f"state during gate 0 was {seen['state']!r}"
+            assert seen["last_error"] == "", "last_error was not cleared at connect() entry"
+            assert seen["active_node"] is not None
+            assert ok is True
+            assert mgr.state == "connected"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_monitor_demotes_connected_when_process_dies(tmp_path, monkeypatch):
+    """T5 (AC2.4 second leg): a verified-connected manager whose sing-box
+    process dies is demoted to ERROR with last_error set (and no '[FATAL] '
+    prefix — T7c)."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash():
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is True
+            assert mgr.state == "connected"
+            assert mgr._proc is not None
+            mgr._proc.kill()
+            loop.run_until_complete(mgr._proc.wait())
+            demoted = False
+            for _ in range(40):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                if mgr.state == "error":
+                    demoted = True
+                    break
+            assert demoted, "monitor did not demote CONNECTED after the process died"
+            assert mgr.last_error.startswith("sing-box stopped unexpectedly"), mgr.last_error
+            assert not mgr.last_error.startswith("[FATAL]"), mgr.last_error
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_sing_box_not_found_uses_fail_connect_format(tmp_path, monkeypatch):
+    """T7(a): the sing-box-not-found path must use the _fail_connect format
+    (check + value + node prefix), not a plain message."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    monkeypatch.setattr(_vm, "find_sing_box_binary", lambda: None)
+    loop.run_until_complete(database.set_setting("vpn_auto_connect", "1"))
+    try:
+        with _FakeClash():
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert mgr.state == "error"
+            assert mgr.last_error.startswith("VPN verification failed at sing-box-binary:"), mgr.last_error
+            assert "node 'node'" in mgr.last_error
+            assert loop.run_until_complete(database.get_setting("vpn_auto_connect", "0")) == "0"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_pin_timeout_names_hostname(tmp_path, monkeypatch):
+    """T7(e): a pinning timeout must name the hostname in the same
+    `hostname '<host>'` form as PinError, so fail() can use the pin_failed
+    toast — and must fail in ~5 s, not hang for the full resolver sleep."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "slow.example")
+
+    def _hung_pin(cfg):
+        _time.sleep(10.0)
+        return _orig_pin(cfg, resolver=lambda h: "1.2.3.4")
+
+    monkeypatch.setattr(_vm, "pin_server_hostnames", _hung_pin)
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash():
+            start = _time.monotonic()
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            elapsed = _time.monotonic() - start
+            assert ok is False
+            assert mgr.state == "error"
+            assert "hostname 'slow.example'" in mgr.last_error, mgr.last_error
+            assert mgr._proc is None
+            assert 4.0 <= elapsed < 8.0, f"pin timeout took {elapsed:.2f}s, expected ~5s"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_verify_connection_has_no_dead_params():
+    """T7(d): _verify_connection takes only (self, deadline) — the unused
+    node/config_dict params are gone."""
+    params = list(_inspect.signature(_VpnManager._verify_connection).parameters)
+    assert params == ["self", "deadline"], params
+
+
+def test_diagnostic_split_names_tun_vs_outbound(tmp_path, monkeypatch):
+    """T4 (diagnostic split): probe failure + mixed-in success names
+    TUN/routing; both failing names outbound/handshake."""
+    for mixed_ok, phrase in (
+        (True, "outbound works, TUN/routing broken"),
+        (False, "outbound/handshake broken"),
+    ):
+        loop = _phase2_loop()
+        database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+        mgr._probe_tunnel = _phase2_probe_fail
+        mgr._probe_mixed_in = _phase2_probe_ok if mixed_ok else _phase2_probe_fail
+        try:
+            with _FakeClash():
+                ok, _ = loop.run_until_complete(mgr.connect(node.id))
+                assert ok is False
+                assert "tunnel-probe" in mgr.last_error
+                assert phrase in mgr.last_error, mgr.last_error
+        finally:
+            _phase2_cleanup(loop, mgr)
+
+
+# --- T4: unit tests for the real probe code (no TUN required) ---------------
+
+def _fix_local_tls_server(tmp_path, status=204):
+    """Local TLS server on 127.0.0.1 answering `status` for /generate_204.
+
+    The leaf cert is signed by a test CA (created here) and carries SAN
+    localhost / 127.0.0.1. Returns (server, port, ca_cert_file): tests point
+    SSL_CERT_FILE at the CA file so the client's default context trusts
+    the chain — certificate verification stays ON throughout (nothing is
+    disabled to make the test pass)."""
+    import datetime as _dt
+    import ipaddress as _ip
+    from cryptography import x509 as _x509
+    from cryptography.hazmat.primitives import hashes as _hashes
+    from cryptography.hazmat.primitives.asymmetric import rsa as _rsa
+    from cryptography.x509.oid import NameOID as _NameOID
+
+    from cryptography.hazmat.primitives import serialization as _ser
+
+    def _write_cert(path, cert):
+        path.write_bytes(cert.public_bytes(_ser.Encoding.PEM))
+
+    def _write_key(path, key):
+        path.write_bytes(key.private_bytes(
+            _ser.Encoding.PEM, _ser.PrivateFormat.TraditionalOpenSSL, _ser.NoEncryption()))
+
+    now = _dt.datetime.now(_dt.timezone.utc)
+    ca_key = _rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = _x509.Name([_x509.NameAttribute(_NameOID.COMMON_NAME, "Test CA")])
+    ca_cert = (
+        _x509.CertificateBuilder()
+        .subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
+        .serial_number(_x509.random_serial_number())
+        .not_valid_before(now - _dt.timedelta(minutes=5))
+        .not_valid_after(now + _dt.timedelta(days=1))
+        .add_extension(_x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(_x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+        .sign(ca_key, _hashes.SHA256())
+    )
+    ca_file = tmp_path / "ca.pem"
+    _write_cert(ca_file, ca_cert)
+
+    leaf_key = _rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf_name = _x509.Name([_x509.NameAttribute(_NameOID.COMMON_NAME, "localhost")])
+    leaf_cert = (
+        _x509.CertificateBuilder()
+        .subject_name(leaf_name).issuer_name(ca_name).public_key(leaf_key.public_key())
+        .serial_number(_x509.random_serial_number())
+        .not_valid_before(now - _dt.timedelta(minutes=5))
+        .not_valid_after(now + _dt.timedelta(days=1))
+        .add_extension(
+            _x509.SubjectAlternativeName(
+                [_x509.DNSName("localhost"), _x509.IPAddress(_ip.IPv4Address("127.0.0.1"))]),
+            critical=False)
+        .add_extension(_x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+        .sign(ca_key, _hashes.SHA256())
+    )
+    cert_file = tmp_path / "cert.pem"
+    key_file = tmp_path / "key.pem"
+    _write_cert(cert_file, leaf_cert)
+    _write_key(key_file, leaf_key)
+
+    class Handler(_BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status if self.path == "/generate_204" else 404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert_file), str(key_file))
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    thread = _threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, srv.server_address[1], ca_file
+
+
+def test_probe_tunnel_socket_against_local_tls_server(tmp_path, monkeypatch):
+    """T4: the real socket probe path (bind + TLS + 204 check) against a
+    local TLS server. TUN_SOURCE_IP is pointed at loopback so the bind can
+    succeed without a real TUN; cert verification stays on (CA-signed leaf
+    with the right SAN, test CA trusted via SSL_CERT_FILE — no verification
+    disabled)."""
+    loop = _phase2_loop()
+    database = _db2.Database(tmp_path / "tls.db")
+    loop.run_until_complete(database.connect())
+    mgr = _VpnManager(db=database)
+    monkeypatch.setattr(_vm, "TUN_SOURCE_IP", "127.0.0.1")
+    srv, port, ca_file = _fix_local_tls_server(tmp_path, status=204)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    try:
+        ok, detail = mgr._probe_tunnel_sync(f"https://localhost:{port}/generate_204", 5.0)
+        assert ok is True, detail
+        assert detail == "HTTP 204"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        _phase2_cleanup(loop, mgr)
+
+
+def test_probe_tunnel_socket_rejects_wrong_status(tmp_path, monkeypatch):
+    """T4: the real socket probe path reports a non-204 status as failure."""
+    loop = _phase2_loop()
+    database = _db2.Database(tmp_path / "tls200.db")
+    loop.run_until_complete(database.connect())
+    mgr = _VpnManager(db=database)
+    monkeypatch.setattr(_vm, "TUN_SOURCE_IP", "127.0.0.1")
+    srv, port, ca_file = _fix_local_tls_server(tmp_path, status=200)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    try:
+        ok, detail = mgr._probe_tunnel_sync(f"https://localhost:{port}/generate_204", 5.0)
+        assert ok is False
+        assert "unexpected HTTP status" in detail
+        assert f"https://localhost:{port}/generate_204" in detail
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        _phase2_cleanup(loop, mgr)
+
+
+def test_probe_tunnel_curl_fallback(tmp_path, monkeypatch):
+    """T4: with no TUN address to bind, the real code falls through to the
+    curl --interface fallback (stubbed _run seam): 204 succeeds, a non-204
+    fails with the target URL named (T7b)."""
+    loop = _phase2_loop()
+    database = _db2.Database(tmp_path / "curl.db")
+    loop.run_until_complete(database.connect())
+    mgr = _VpnManager(db=database)
+    monkeypatch.setattr(_vm.shutil, "which", lambda _: "/usr/bin/curl")
+    target = "https://connectivitycheck.gstatic.com/generate_204"
+    try:
+        mgr._run = lambda argv, **kw: _SimpleNamespace(returncode=0, stdout="204", stderr="")
+        ok, detail = mgr._probe_tunnel_sync(target, 5.0)
+        assert ok is True, detail
+        assert "curl --interface" in detail
+        mgr._run = lambda argv, **kw: _SimpleNamespace(returncode=0, stdout="500", stderr="")
+        ok, detail = mgr._probe_tunnel_sync(target, 5.0)
+        assert ok is False
+        assert target in detail, detail
+        monkeypatch.setattr(_vm.shutil, "which", lambda _: None)
+        ok, detail = mgr._probe_tunnel_sync(target, 5.0)
+        assert ok is False
+        assert target in detail, detail
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def _fix_local_http_server(status=204):
+    """Plain-HTTP server on 127.0.0.1 answering `status` for /generate_204."""
+
+    class Handler(_BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status if self.path == "/generate_204" else 404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = _threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, srv.server_address[1]
+
+
+def _fix_proxy_server():
+    """Minimal absolute-URI HTTP proxy on 127.0.0.1 (for _probe_mixed_in)."""
+
+    class Handler(_BaseHTTPRequestHandler):
+        def do_GET(self):
+            import urllib.request as _urlreq
+            try:
+                with _urlreq.urlopen(self.path, timeout=5) as resp:
+                    body = resp.read()
+                    self.send_response(resp.status)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+            except Exception:
+                self.send_response(502)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = _threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, srv.server_address[1]
+
+
+def test_probe_mixed_in_against_local_http_server(tmp_path, monkeypatch):
+    """T4: the real mixed-in probe (httpx path, then the urllib fallback
+    with httpx disabled) through a local proxy to a local HTTP server."""
+    loop = _phase2_loop()
+    database = _db2.Database(tmp_path / "mixed.db")
+    loop.run_until_complete(database.connect())
+    mgr = _VpnManager(db=database)
+    target_srv, target_port = _fix_local_http_server(status=204)
+    proxy_srv, proxy_port = _fix_proxy_server()
+    mgr.mixed_port = proxy_port
+    target = f"http://127.0.0.1:{target_port}/generate_204"
+    try:
+        ok, detail = loop.run_until_complete(mgr._probe_mixed_in(target, timeout=5.0))
+        assert ok is True, detail
+        monkeypatch.setattr(_vm, "httpx", None)
+        ok, detail = loop.run_until_complete(mgr._probe_mixed_in(target, timeout=5.0))
+        assert ok is True, detail
+    finally:
+        target_srv.shutdown()
+        target_srv.server_close()
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+        _phase2_cleanup(loop, mgr)
+
+
+def test_probe_tunnel_sync_fresh_dns_ignores_pre_resolved_ip(tmp_path, monkeypatch):
+    """T4/T2: with fresh_dns=True the sync probe resolves the hostname now
+    (ignoring a pre-resolved IP); a failed resolution is a named DNS
+    failure. With fresh_dns=False the pre-resolved IP is used."""
+    loop = _phase2_loop()
+    database = _db2.Database(tmp_path / "dns.db")
+    loop.run_until_complete(database.connect())
+    mgr = _VpnManager(db=database)
+    mgr._probe_target_ip = "1.2.3.4"
+    monkeypatch.setattr(_vm, "_resolve_ipv4_host", lambda host: None)
+    monkeypatch.setattr(_vm.shutil, "which", lambda _: "/usr/bin/curl")
+    target = "https://cp.cloudflare.com/generate_204"
+    try:
+        ok, detail = mgr._probe_tunnel_sync(target, 5.0, fresh_dns=True)
+        assert ok is False
+        assert "DNS resolution failed for cp.cloudflare.com" in detail, detail
+        mgr._run = lambda argv, **kw: _SimpleNamespace(returncode=0, stdout="204", stderr="")
+        ok, detail = mgr._probe_tunnel_sync(target, 5.0, fresh_dns=False)
+        assert ok is True, detail
     finally:
         _phase2_cleanup(loop, mgr)
