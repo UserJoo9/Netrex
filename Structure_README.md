@@ -1480,7 +1480,7 @@ deadline named.
   a purpose-built `generate_204` endpoint, so the two gates do not share
   one hostname's fate.
 
-**Failure behaviour (`_fail_connect()`, `:315`).** On any gate failing:
+**Failure behaviour (`_fail_connect()`, `:313`).** On any gate failing:
 sing-box is killed, `state = STATE_ERROR`, `last_error` names the failed
 check + value + node (e.g. `VPN verification failed at tunnel-probe: no
 response from <target> in 10s (node 'main', server yax.ddns.net)`),
