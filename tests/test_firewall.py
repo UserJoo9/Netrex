@@ -1300,6 +1300,8 @@ def test_poisoned_config_on_boot_is_quarantined(env, tmp_path):
 def test_reconcile_does_not_reflush_poisoned_config(env, tmp_path):
     _seed_poisoned(env, tmp_path)
     _run(env.fw.reconcile())
+    assert env.fw.quarantine_info is not None, \
+        "reconcile must quarantine the poison, not just drop it silently"
     n = len(_flush_calls(env.fake))
     assert n >= 1, "the last-good apply flushes once"
     env.fw._fail_mono -= 61  # force the retry window open (base retries poison)

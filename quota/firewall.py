@@ -51,7 +51,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Any, Callable
@@ -99,19 +99,47 @@ def _default_run_command(argv: list[str]) -> tuple[int, str]:
 
 
 def _cidr(value: str) -> str | None:
-    """Normalize an IPv4 CIDR string (``192.168.2.0/24``); None when invalid."""
+    """Normalize an IPv4 CIDR string (``192.168.2.0/24``); None when invalid.
+
+    IPv6 is NOT valid here — the firewall path is v4-only by design (P0-1):
+    a v6 value returns None exactly like garbage, and the validation layer
+    above rejects it with the field + value named instead of letting it
+    reach nft, where it would flush the table fail-open.
+    """
     try:
-        return str(ip_network(value, strict=False))
+        net = ip_network(value, strict=False)
+        return str(net) if net.version == 4 else None
     except ValueError:
         return None
 
 
 def _as_ip(value: str) -> str | None:
-    """Normalize a bare IPv4 address; None when invalid."""
+    """Normalize a bare IPv4 address; None when invalid (incl. IPv6)."""
     try:
-        return str(ip_address(value))
+        addr = ip_address(value)
+        return str(addr) if addr.version == 4 else None
     except ValueError:
         return None
+
+
+def _is_v6(value: Any) -> bool:
+    """True when ``value`` parses as an IPv6 address or CIDR."""
+    try:
+        return ip_network(str(value), strict=False).version == 6
+    except ValueError:
+        try:
+            return ip_address(str(value)).version == 6
+        except ValueError:
+            return False
+
+
+#: Bounds for the numeric guard dicts — the single source of truth, shared
+#: with the Pydantic models in api/schemas.py (same numbers, same meaning).
+SYN_FLOOD_RATE_MIN, SYN_FLOOD_RATE_MAX = 1, 1000
+SYN_FLOOD_BURST_MIN, SYN_FLOOD_BURST_MAX = 1, 10000
+BRUTE_FORCE_THRESHOLD_MIN, BRUTE_FORCE_THRESHOLD_MAX = 1, 1000
+BAN_SECONDS_MIN, BAN_SECONDS_MAX = 60, 604800
+SCAN_THRESHOLD_MIN, SCAN_THRESHOLD_MAX = 1, 100000
 
 
 def _net_containing(networks: list[str], host: str) -> str | None:
@@ -288,6 +316,87 @@ def _merge_keep_private(data: dict[str, Any]) -> dict[str, Any]:
     merged = _merge_defaults(data)
     merged.update(extras)
     return merged
+
+
+#: Numeric-guard shapes validated by :func:`validate_config`:
+#: key -> {field: (min, max)}.
+_GUARD_BOUNDS: dict[str, dict[str, tuple[int, int]]] = {
+    "syn_flood": {"rate": (SYN_FLOOD_RATE_MIN, SYN_FLOOD_RATE_MAX),
+                  "burst": (SYN_FLOOD_BURST_MIN, SYN_FLOOD_BURST_MAX)},
+    "brute_force": {"threshold": (BRUTE_FORCE_THRESHOLD_MIN,
+                                  BRUTE_FORCE_THRESHOLD_MAX),
+                    "ban_seconds": (BAN_SECONDS_MIN, BAN_SECONDS_MAX)},
+    "scan_detect": {"syn_threshold": (SCAN_THRESHOLD_MIN, SCAN_THRESHOLD_MAX),
+                    "ban_seconds": (BAN_SECONDS_MIN, BAN_SECONDS_MAX)},
+}
+
+
+def validate_config(data: dict[str, Any]) -> list[dict[str, str]]:
+    """Find poison in a firewall config WITHOUT mutating it.
+
+    Flags only what the kernel cannot run or what would corrupt state: any
+    IPv6 value in an IP/CIDR field, and numeric guard values that are not
+    numbers or are out of bounds. Garbage (non-v6) CIDR strings are NOT
+    flagged here — :meth:`FirewallManager.sanitize` drops them with a
+    warning, which is the legacy-tolerant path for stored configs.
+    Returns ``[{field, value, reason}]`` with reason ``ipv6_not_supported``
+    or ``bad_number``; ``[]`` when clean. Field names use the
+    ``rules[0].src`` / ``allow_cidrs[1]`` / ``syn_flood.rate`` shape the API
+    also reports, so one message fits both surfaces.
+    """
+    errors: list[dict[str, str]] = []
+
+    def _check_ip(field: str, value: Any) -> None:
+        if value is None:
+            return
+        v = str(value).strip()
+        if not v:
+            return
+        if _is_v6(v):
+            errors.append({"field": field, "value": v,
+                           "reason": "ipv6_not_supported"})
+
+    for i, r in enumerate(data.get("rules", []) or []):
+        if isinstance(r, dict):
+            _check_ip(f"rules[{i}].src", r.get("src"))
+            _check_ip(f"rules[{i}].dst", r.get("dst"))
+    for i, s in enumerate(data.get("services", []) or []):
+        if isinstance(s, dict):
+            _check_ip(f"services[{i}].source", s.get("source"))
+    for i, f in enumerate(data.get("port_forwards", []) or []):
+        if isinstance(f, dict):
+            _check_ip(f"port_forwards[{i}].target_ip", f.get("target_ip"))
+    for i, c in enumerate(data.get("allow_cidrs", []) or []):
+        _check_ip(f"allow_cidrs[{i}]", c)
+    for i, c in enumerate(data.get("deny_cidrs", []) or []):
+        _check_ip(f"deny_cidrs[{i}]", c)
+    _check_ip("dmz", data.get("dmz"))
+    _check_ip("probe_ip", data.get("probe_ip"))
+
+    for key, fields in _GUARD_BOUNDS.items():
+        val = data.get(key)
+        if val is None:
+            continue
+        if is_dataclass(val) and not isinstance(val, type):
+            val = asdict(val)
+        if not isinstance(val, dict):
+            errors.append({"field": key, "value": str(val),
+                           "reason": "bad_number"})
+            continue
+        for fname, (lo, hi) in fields.items():
+            if fname not in val or val[fname] is None:
+                continue
+            raw = val[fname]
+            try:
+                n = int(raw)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                errors.append({"field": f"{key}.{fname}", "value": str(raw),
+                               "reason": "bad_number"})
+                continue
+            if isinstance(raw, bool) or not lo <= n <= hi:
+                errors.append({"field": f"{key}.{fname}", "value": str(raw),
+                               "reason": "bad_number"})
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -814,27 +923,53 @@ class FirewallManager:
                         if ip_network(net, strict=False).subnet_of(ip_network(pn, strict=False)) \
                                 or ip_network(pn, strict=False).subnet_of(ip_network(net, strict=False)):
                             return True
-                    except ValueError:
+                    except (ValueError, TypeError):
+                        # Mixed address families (a v6 value against a v4
+                        # protected net) raise TypeError, not ValueError —
+                        # a v6 deny used to crash sanitize() with an
+                        # uncaught TypeError -> HTTP 500 (AC1.6).
                         continue
                 for p in protected:
-                    if _as_ip(p) and ip_address(p) in ip_network(net, strict=False):
-                        return True
+                    try:
+                        if _as_ip(p) and ip_address(p) in ip_network(net, strict=False):
+                            return True
+                    except (ValueError, TypeError):
+                        continue
                 return False
             ip = _as_ip(ip_or_cidr)
             return ip is not None and ip in protected
 
         data = dict(data or {})
-        # allow_cidrs / deny_cidrs — drop protected overlaps from DENY only.
+        # allow_cidrs / deny_cidrs — every dropped entry is warned about BY
+        # NAME (P1-9): a silently-dropped entry used to look enforced in the
+        # UI while the kernel never saw it.
+        def _drop_reason(value: str) -> str | None:
+            """Why ``value`` is not a usable v4 CIDR, or None when it is."""
+            if _is_v6(value):
+                return f"{value!r} is IPv6, which the firewall does not support"
+            if _cidr(value) is None:
+                return f"{value!r} is not a valid IPv4 address/CIDR"
+            return None
+
         deny = []
         for c in data.get("deny_cidrs", []) or []:
+            reason = _drop_reason(str(c))
+            if reason is not None:
+                warnings.append(f"deny_cidr {c}: {reason} — ignored")
+                continue
             if is_protected(str(c)):
                 warnings.append(f"deny_cidr {c} covers a protected IP — ignored")
                 continue
             deny.append(str(c))
         data["deny_cidrs"] = deny
-        data["allow_cidrs"] = [
-            str(_cidr(str(c))) for c in data.get("allow_cidrs", []) or []
-            if _cidr(str(c))]
+        allow = []
+        for c in data.get("allow_cidrs", []) or []:
+            reason = _drop_reason(str(c))
+            if reason is not None:
+                warnings.append(f"allow_cidr {c}: {reason} — ignored")
+                continue
+            allow.append(str(_cidr(str(c))))
+        data["allow_cidrs"] = allow
 
         def clean_rule(r: dict[str, Any], kind: str) -> dict[str, Any] | None:
             r = dict(r or {})
@@ -920,10 +1055,18 @@ class FirewallManager:
                 port = 0
             if port and 1 <= port <= 65535 and \
                     str(s.get("protocol", "tcp")).lower() in ("tcp", "udp"):
+                src = str(s.get("source", "0.0.0.0/0") or "0.0.0.0/0")
+                if _cidr(src) is None:
+                    warnings.append(
+                        f"service {s.get('name', '?')}: source {src!r} is "
+                        f"not a valid IPv4 address/CIDR — using 0.0.0.0/0")
+                    src = "0.0.0.0/0"
                 services.append({"name": str(s.get("name", "") or ""),
                                  "protocol": str(s.get("protocol", "tcp")).lower(),
                                  "port": port,
-                                 "source": str(s.get("source", "0.0.0.0/0"))})
+                                 "source": src})
+            else:
+                warnings.append(f"service {s.get('name', '?')}: bad port/protocol — ignored")
         data["services"] = services
 
         forwards = []
@@ -943,7 +1086,51 @@ class FirewallManager:
                                  "source_port": sp,
                                  "target_ip": tip,
                                  "target_port": tp})
+            else:
+                warnings.append(
+                    f"port forward {f.get('name', '?')}: bad target "
+                    f"{f.get('target_ip')!r} / ports — ignored")
         data["port_forwards"] = forwards
+
+        # Numeric guards were bare Optional[dict]s — a bad value (a string,
+        # a negative rate, a 0 threshold) used to sail through sanitize and
+        # either crash render or persist as poison. Validate each field
+        # against the shared bounds; out-of-range/non-numeric falls back to
+        # the default WITH a warning naming the value.
+        _guard_defaults: dict[str, dict[str, Any]] = {
+            "syn_flood": {"rate": 10, "burst": 20},
+            "brute_force": {"threshold": 10, "ban_seconds": 1800},
+            "scan_detect": {"enabled": True, "syn_threshold": 200,
+                            "ban_seconds": 3600},
+        }
+        for key, fields in _GUARD_BOUNDS.items():
+            defaults = _guard_defaults[key]
+            raw = data.get(key)
+            if is_dataclass(raw) and not isinstance(raw, type):
+                raw = asdict(raw)
+            out = dict(defaults)
+            if isinstance(raw, dict):
+                if key == "scan_detect":
+                    out["enabled"] = bool(raw.get("enabled", True))
+                for fname, (lo, hi) in fields.items():
+                    if fname not in raw or raw[fname] is None:
+                        continue
+                    try:
+                        n = int(raw[fname])  # type: ignore[arg-type]
+                    except (TypeError, ValueError):
+                        warnings.append(
+                            f"{key}.{fname} {raw[fname]!r} is not a number — "
+                            f"using {defaults[fname]}")
+                        continue
+                    if isinstance(raw[fname], bool) or not lo <= n <= hi:
+                        warnings.append(
+                            f"{key}.{fname} {raw[fname]!r} out of range "
+                            f"({lo}-{hi}) — using {defaults[fname]}")
+                        continue
+                    out[fname] = n
+            elif raw is not None:
+                warnings.append(f"{key} is not an object — using defaults")
+            data[key] = out
 
         dmz = _as_ip(str(data.get("dmz", "") or ""))
         data["dmz"] = dmz or ""
@@ -1057,6 +1244,22 @@ class FirewallManager:
         A watchdog task re-verifies reachability after ``watchdog_seconds`` and
         auto-reverts to the last-good config on failure.
         """
+        # Validation is the gate: an IPv6 value or a bad numeric guard is
+        # rejected BEFORE anything is persisted or any nft call runs (P0-1).
+        # The API's Pydantic layer rejects the same inputs with a 422; this
+        # is the second gate for direct callers (reconcile, watchdog).
+        errors = validate_config(data)
+        if errors:
+            first = errors[0]
+            if first["reason"] == "ipv6_not_supported":
+                detail = (f"{first['field']}: '{first['value']}' is not an "
+                          f"IPv4 address/CIDR")
+            else:
+                detail = (f"{first['field']}: invalid value "
+                          f"{first['value']!r}")
+            return {"ok": False, "applied": False, "error": detail,
+                    "code": first["reason"], "field": first["field"],
+                    "value": first["value"], "errors": errors}
         # The config in force BEFORE this apply is the rollback target. It must
         # be read before persist_config(), which makes the new config the
         # runtime master (reading it afterwards made the very first apply since
