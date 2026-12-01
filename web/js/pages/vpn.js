@@ -13,7 +13,7 @@ function ensurePolling(ctx) {
   if (timer) return;
   timer = setInterval(async () => {
     if (!mine()) { clearInterval(timer); timer = null; return; }
-    await Promise.allSettled([loadStatus(), loadLogs()]);
+    await Promise.allSettled([loadStatus(), loadRouting(), loadLogs()]);
     ctx.touch();
   }, 3000);
 }
@@ -21,7 +21,7 @@ const fail = (e) => toast(`${t("vpn.failed")}: ${e.message}`, "bad");
 async function act(ctx, key, fn, ok) {
   busy = key; ctx.touch();
   try { await fn(); if (ok) toast(ok, "ok"); } catch (e) { fail(e); }
-  finally { busy = null; await Promise.allSettled([loadStatus(), loadNodes(), loadLogs()]); ctx.touch(); }
+  finally { busy = null; await Promise.allSettled([loadStatus(), loadNodes(), loadRouting(), loadLogs()]); ctx.touch(); }
 }
 
 function nodeDialog(ctx, node) {

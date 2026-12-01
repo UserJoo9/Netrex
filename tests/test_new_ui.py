@@ -273,3 +273,26 @@ def test_routing_pill_keys_exist():
     assert "route_vpn_effective" in page
     assert 't("vpn.routing.note.off")' in page
     assert 't("vpn.routing.note.shareoff")' in page
+
+
+def test_vpn_poll_and_act_refresh_routing():
+    """8a follow-up: the 3 s poll AND the connect/disconnect handler both
+    reload routing, so the pills + note track a VPN state change while the
+    page is open. Before this fix the poll refreshed only status + logs and
+    act() refreshed only status + nodes + logs, so after a disconnect the
+    hero said "disconnected" while the pills still said "Via VPN"."""
+    page = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
+    poll = re.search(
+        r"function ensurePolling.*?Promise\.allSettled\(\[(.*?)\]\)", page, re.S
+    )
+    assert poll, "ensurePolling refresh not found in vpn.js"
+    assert "loadRouting" in poll.group(1), (
+        "ensurePolling must reload routing so pills refresh within one poll"
+    )
+    act = re.search(
+        r"async function act.*?Promise\.allSettled\(\[(.*?)\]\)", page, re.S
+    )
+    assert act, "act() refresh not found in vpn.js"
+    assert "loadRouting" in act.group(1), (
+        "act() must reload routing so hero connect/disconnect flips pills at once"
+    )
