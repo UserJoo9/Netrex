@@ -366,6 +366,32 @@ class Gateway:
             if cfg.updates.enabled else None)
         #: last DNS-history TTL prune's clock, for the hourly gate
         self._last_dns_prune = time.monotonic()
+        #: DNS-history writer health (9a — makes a silently dead writer
+        #: observable instead of silent). The exact live root cause of a
+        #: writer stop is UNKNOWN without live checks; these fields only
+        #: record what this process saw.
+        #: events drained from the tailer but not yet written (upsert
+        #: failure keeps them for the next tick, like _write_usage keeps
+        #: unsaved bytes — never silently dropped)
+        self._unsaved_dns_events: list[object] = []
+        #: cap on the kept list: a persistently-down DB must not grow it
+        #: without bound (oldest events are dropped with a warning past it)
+        self._dns_unsaved_max = 20000
+        #: wall-clock ISO time of the last successful dns_history write —
+        #: updated ONLY when rows were actually written, never on an empty
+        #: drain (an empty drain is not a write)
+        self._dns_last_write_at: str | None = None
+        #: monotonic clock of that write, for the staleness watchdog
+        self._dns_last_write_mono: float | None = None
+        #: last DNS-history write failure, as "Type: message" (None = the
+        #: last write succeeded or none was attempted yet)
+        self._dns_last_error: str | None = None
+        #: monotonic clock of the last watchdog warning (rate-limit: 15 min)
+        self._dns_last_warn_at = 0.0
+        #: monotonic clock of gateway construction — the watchdog only
+        #: calls a never-wrote writer stale once this age passes (a fresh
+        #: boot with no traffic yet is not a failure)
+        self._dns_started_mono = time.monotonic()
         #: last apt-source check (quota.apt_source): re-run every few hours
         #: until nothing names the legacy apt address any more
         self._last_apt_source_check = 0.0
@@ -1681,41 +1707,128 @@ class Gateway:
         a device once, and batch-upserts the per-minute/domain counts. Runs on
         every tick while the tailer is alive. No ``asyncio.to_thread`` needed —
         there is no blocking call left in this path.
+
+        A failed write (DB locked, disk full) must not lose the drained
+        events or stop the tick: they are kept for the next tick (same
+        pattern as ``_write_usage``'s ``self._unsaved_usage``), the failure
+        is recorded for the health payload, and the prune gate still runs.
         """
-        events = self.dnslog.drain_events()
+        events = list(self._unsaved_dns_events) + self.dnslog.drain_events()
+        self._unsaved_dns_events = []
         if not events:
             return
-        # Resolve each distinct requestor IP to a device once per drain.
-        device_by_ip: dict[str, int | None] = {}
-        for ev in events:
-            if ev.ip not in device_by_ip:
-                mac6 = self._ipv6_neigh.get(ev.ip.lower()) if ":" in ev.ip else None
-                if mac6:
-                    dev = await self.database.get_device(mac=mac6)
-                else:
-                    dev = await self.database.get_device_by_ip(ev.ip)
-                device_by_ip[ev.ip] = dev.id if dev else None
-        # Aggregate into (device_id, minute, domain) -> count buckets; an IP
-        # with no device (rogue / lease gap at drain time) is skipped — the
-        # same attribution rule the byte counters use.
+        write_ok = True
         buckets: dict[tuple[int, str, str], int] = {}
-        for ev in events:
-            dev_id = device_by_ip.get(ev.ip)
-            if dev_id is None:
-                continue
-            key = (dev_id, ev.minute, ev.domain)
-            buckets[key] = buckets.get(key, 0) + 1
-        if buckets:
-            await self.database.batch_add_dns_history(
-                [(k[0], k[1], k[2], v) for k, v in buckets.items()])
-        # Persist the read cursor so a restart resumes without re-reading.
-        await self.database.set_setting(
-            "dnslog_state", json.dumps(self.dnslog.state_snapshot()))
+        try:
+            # Resolve each distinct requestor IP to a device once per drain.
+            device_by_ip: dict[str, int | None] = {}
+            for ev in events:
+                if ev.ip not in device_by_ip:
+                    mac6 = self._ipv6_neigh.get(ev.ip.lower()) if ":" in ev.ip else None
+                    if mac6:
+                        dev = await self.database.get_device(mac=mac6)
+                    else:
+                        dev = await self.database.get_device_by_ip(ev.ip)
+                    device_by_ip[ev.ip] = dev.id if dev else None
+            # Aggregate into (device_id, minute, domain) -> count buckets; an IP
+            # with no device (rogue / lease gap at drain time) is skipped — the
+            # same attribution rule the byte counters use.
+            for ev in events:
+                dev_id = device_by_ip.get(ev.ip)
+                if dev_id is None:
+                    continue
+                key = (dev_id, ev.minute, ev.domain)
+                buckets[key] = buckets.get(key, 0) + 1
+            if buckets:
+                await self.database.batch_add_dns_history(
+                    [(k[0], k[1], k[2], v) for k, v in buckets.items()])
+            # Persist the read cursor so a restart resumes without re-reading.
+            await self.database.set_setting(
+                "dnslog_state", json.dumps(self.dnslog.state_snapshot()))
+        except Exception as exc:  # noqa: BLE001 - keep the events, keep going
+            write_ok = False
+            self._unsaved_dns_events = events
+            if len(self._unsaved_dns_events) > self._dns_unsaved_max:
+                dropped = len(self._unsaved_dns_events) - self._dns_unsaved_max
+                log.warning("dns history: dropping %d oldest unsaved events "
+                            "(DB down, kept list capped at %d)",
+                            dropped, self._dns_unsaved_max)
+                self._unsaved_dns_events = \
+                    self._unsaved_dns_events[-self._dns_unsaved_max:]
+            self._dns_last_error = f"{type(exc).__name__}: {exc}"
+            log.exception("dns history write failed; keeping %d events for "
+                          "the next tick", len(events))
+        if write_ok and buckets:
+            # Rows actually landed: this is the last successful write. An
+            # empty drain (no buckets) is not a write and must not move it.
+            self._dns_last_write_at = _dt.datetime.now().astimezone().isoformat()
+            self._dns_last_write_mono = time.monotonic()
+            self._dns_last_error = None
         # Hourly TTL gate: prune each user's history at THEIR retention.
         now = time.monotonic()
         if now - self._last_dns_prune >= self.DNS_PRUNE_INTERVAL:
             self._last_dns_prune = now
             await self._prune_dns_history()
+
+    #: a DNS-history writer with no successful write for longer than this is
+    #: stale (dashboard banner + watchdog warning threshold)
+    DNS_STALE_AFTER_SEC = 300.0
+    #: the watchdog warning repeats at most this often (no log spam every tick)
+    DNS_WARN_INTERVAL_SEC = 900.0
+
+    def _dnslog_health(self) -> dict[str, object]:
+        """In-memory DNS-history writer health for the dashboard payload.
+
+        No DB/IO — the 5 s snapshot path calls this on every push, so it
+        only reads fields the tick and the tailer already maintain.
+        """
+        enabled = bool(getattr(self.cfg, "history", None) is not None
+                       and self.cfg.history.enabled)
+        tailer = self.dnslog.health() if self.dnslog is not None else None
+        last_error = self._dns_last_error
+        if last_error is None and tailer is not None:
+            last_error = tailer["last_error"]  # type: ignore[assignment]
+        return {"enabled": enabled,
+                "running": bool(tailer is not None and tailer["running"]),
+                "last_write_at": self._dns_last_write_at,
+                "last_error": last_error,
+                "error_count": int(tailer["error_count"]) if tailer else 0,
+                "queue_depth": int(tailer["queue_depth"]) if tailer else 0}
+
+    def _dns_watchdog_tick(self) -> None:
+        """Warn (rate-limited) when history is enabled but the writer is
+        stale or dead — the server-side half of the Insights banner.
+
+        Stale = tailer missing / not running / no successful write for over
+        5 min. A writer that never wrote is only called stale once the
+        gateway is older than 5 min (a fresh boot with no traffic yet is
+        not a failure). Never raises: the watchdog must not break the tick.
+        """
+        try:
+            if not (getattr(self.cfg, "history", None) is not None
+                    and self.cfg.history.enabled):
+                return
+            now = time.monotonic()
+            if now - self._dns_last_warn_at < self.DNS_WARN_INTERVAL_SEC:
+                return
+            stale = False
+            reason = ""
+            if self.dnslog is None:
+                stale, reason = True, "tailer not built"
+            elif not self.dnslog.running:
+                stale, reason = True, "tailer not running"
+            elif self._dns_last_write_mono is None:
+                if now - self._dns_started_mono > self.DNS_STALE_AFTER_SEC:
+                    stale, reason = True, "no successful write yet"
+            elif now - self._dns_last_write_mono > self.DNS_STALE_AFTER_SEC:
+                stale, reason = True, "no successful write for over 5 min"
+            if stale:
+                self._dns_last_warn_at = now
+                log.warning("dns history writer stale: %s (last_write_at=%s, "
+                            "last_error=%s)", reason, self._dns_last_write_at,
+                            self._dns_last_error)
+        except Exception:  # noqa: BLE001 - the watchdog never breaks the tick
+            log.exception("dns history watchdog failed")
 
     async def _prune_dns_history(self) -> None:
         """Delete DNS-history rows older than each user's retention cutoff.
@@ -1808,7 +1921,15 @@ class Gateway:
 
     async def _maintenance_tick(self) -> None:
         # 1. Roll the quota period if stale (covers month boundary).
-        await self.service.ensure_period()
+        # Every step below is guarded on its own: one failing step used to
+        # abort the whole tick (the loop only catches at whole-tick level),
+        # so a persistently-raising step before 1d silently starved the
+        # DNS-history writer for hours. A failure is still loud
+        # (log.exception) — the guard changes starvation, not silence.
+        try:
+            await self.service.ensure_period()
+        except Exception:  # noqa: BLE001 - a failed period roll must not starve the tick
+            log.exception("quota period roll failed")
         # A previous derived allowance write can fail after a voucher claim
         # committed. Retry it before evaluating device blocks this tick.
         try:
@@ -1817,21 +1938,33 @@ class Gateway:
             log.exception("guest voucher allowance recovery deferred")
 
         # 1b. Learn device bindings from dnsmasq's lease file.
-        await self._timed("_sync_dnsmasq_leases", self._sync_dnsmasq_leases())
+        try:
+            await self._timed("_sync_dnsmasq_leases", self._sync_dnsmasq_leases())
+        except Exception:  # noqa: BLE001 - never let a lease sync stall a tick
+            log.exception("dnsmasq lease sync failed")
 
         # 1b2. Learn each device's source NIC (NIC tag) from the kernel
         #      neighbor table. Only updates when a fresh value is seen, so an
         #      offline device keeps its last-known interface.
-        await self._timed("_collect_neigh_active", self._collect_neigh_active())
+        try:
+            await self._timed("_collect_neigh_active", self._collect_neigh_active())
+        except Exception:  # noqa: BLE001 - never let a neigh scan stall a tick
+            log.exception("neighbor collection failed")
 
         # 1b3. Passive WiFi probe: collects monitor-mode snapshots for the
         #      yield check in _maybe_latency_tick (when the monitor probe is
         #      available, the ARP-RTT probe yields).
-        await self._timed("_wifi_probe_tick", self._wifi_probe_tick())
+        try:
+            await self._timed("_wifi_probe_tick", self._wifi_probe_tick())
+        except Exception:  # noqa: BLE001 - never let a wifi probe stall a tick
+            log.exception("wifi probe tick failed")
 
         # 1b4. ARP-RTT probe (any hardware). Slow cadence,
         #      off the event loop (raw sockets + sleeps in a worker thread).
-        await self._timed("_maybe_latency_tick", self._maybe_latency_tick())
+        try:
+            await self._timed("_maybe_latency_tick", self._maybe_latency_tick())
+        except Exception:  # noqa: BLE001 - never let a latency probe stall a tick
+            log.exception("latency tick failed")
 
         # 1c. Rogue/unmanaged-host scan on a slow cadence (60 s): static-IP
         #     devices are not in the lease file, so they never show in the
@@ -1839,12 +1972,21 @@ class Gateway:
         now = time.monotonic()
         if now - self._last_rogue_scan >= self.ROGUE_SCAN_INTERVAL:
             self._last_rogue_scan = now
-            await self._scan_rogues()
+            try:
+                await self._scan_rogues()
+            except Exception:  # noqa: BLE001 - never let a rogue scan stall a tick
+                log.exception("rogue scan failed")
 
         # 1d. Drain dnsmasq's query log into per-device DNS history (the
         #     tailer thread did the file I/O; this only drains its queue).
         if self.dnslog is not None and self.dnslog.running:
-            await self._dns_history_tick()
+            try:
+                await self._dns_history_tick()
+            except Exception:  # noqa: BLE001 - a failed history drain must not stall a tick
+                log.exception("dns history tick failed")
+        # 1d2. Watchdog: history enabled but the writer stale/dead — warn
+        # (rate-limited), so the failure is visible in the log too.
+        self._dns_watchdog_tick()
 
         # 1e. Prune the audit trail (events table) on an hourly gate — the
         #     only real disk-growth risk on a months-long gateway.
@@ -3131,6 +3273,7 @@ def main() -> None:
                          schedule_sites_apply=gateway._apply_schedule_sites_now,
                          vpn_apply=gateway._apply_vpn_now,
                          vpn_status_getter=gateway._vpn_status,
+                         dnslog_health_getter=gateway._dnslog_health,
                          wan_renew=gateway._renew_wan_ip,
                          lan_binding_repair=lambda: gateway._reconcile_lan_bindings("manual"),
                          shaping_state_getter=gateway._shaping_state,

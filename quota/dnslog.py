@@ -136,12 +136,48 @@ class DnslogTailer:
         #: True while the poll loop is alive (so the tick skips a stopped
         #: or never-started tailer)
         self.running = False
+        #: last non-OSError the tailer survived (or that killed a pass),
+        #: as "Type: message" — the dashboard health payload surfaces it.
+        #: The exact live root cause of a writer stop is UNKNOWN without
+        #: live checks; these counters only make the failure observable.
+        self._last_error: str | None = None
+        #: count of survived non-OSError failures (per-line + per-pass)
+        self._error_count = 0
+        #: wall-clock ISO time of the last completed read pass (success or
+        #: handled error) — the dashboard uses it to spot a stalled tailer.
+        self._last_pass_at: str | None = None
+
+    def health(self) -> dict[str, object]:
+        """Observable tailer state for the dashboard health payload.
+
+        In-memory reads only — no file/DB I/O, so the 5 s snapshot path can
+        call it on every push.
+        """
+        return {"running": self.running,
+                "last_error": self._last_error,
+                "last_pass_at": self._last_pass_at,
+                "error_count": self._error_count,
+                "queue_depth": self.q.qsize()}
+
+    def _note_error(self, exc: BaseException) -> None:
+        self._error_count += 1
+        self._last_error = f"{type(exc).__name__}: {exc}"
+
+    def _stamp_pass(self) -> None:
+        now = self._now_fn() if self._now_fn else _dt.datetime.now().astimezone()
+        self._last_pass_at = now.isoformat()
 
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> None:
-        if self._thread is not None:
+        # A thread that died on its own (an exception the old _loop did not
+        # catch) leaves self._thread set but not alive — the old early-return
+        # made such a tailer unrestartable forever. Clear a dead thread (and
+        # the stop event a stop() left set) and start a fresh one.
+        if self._thread is not None and self._thread.is_alive():
             return
+        self._thread = None
+        self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="dnslog-tailer",
                                         daemon=True)
         self._thread.start()
@@ -168,6 +204,15 @@ class DnslogTailer:
                     if self._inode is not None:
                         log.warning("dnslog tail: cannot read %s: %s",
                                     self.path, exc)
+                except Exception as exc:  # noqa: BLE001 - never let a bad
+                    # pass kill the thread: a non-OSError (a bug in the parse
+                    # step, a broken queue) used to end the loop silently and
+                    # the writer went dead with no signal anywhere. Log it,
+                    # count it, and keep polling.
+                    self._note_error(exc)
+                    log.exception("dnslog tail: unexpected error reading %s; "
+                                  "continuing to poll", self.path)
+                self._stamp_pass()
                 self._stop.wait(self.POLL_INTERVAL)
         finally:
             self.running = False
@@ -227,16 +272,21 @@ class DnslogTailer:
         lines = self._partial.split("\n")
         self._partial = lines.pop()  # trailing partial line, kept for next pass
         for line in lines:
-            record_dns_reply(line)   # IP -> name cache for the Live-traffic destinations
-            ev = parse_dnslog_line(line, self._now_fn)
-            if ev is None:
-                continue
             try:
+                record_dns_reply(line)   # IP -> name cache for the Live-traffic destinations
+                ev = parse_dnslog_line(line, self._now_fn)
+                if ev is None:
+                    continue
                 self.q.put_nowait(ev)
             except queue.Full:
                 log.warning("dnslog tail: queue full — dropping DNS history "
                             "events (bounded loss, DNS unaffected)")
                 return
+            except Exception as exc:  # noqa: BLE001 - one bad line must
+                # never kill the pass: log it (domain/IP only — DNS lines
+                # carry no secrets), count it, and keep reading the rest.
+                self._note_error(exc)
+                log.exception("dnslog tail: skipping bad line %r", line[:120])
 
     # -- consumption --------------------------------------------------------
 

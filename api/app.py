@@ -321,6 +321,7 @@ def create_app(
     dns_apply: Optional[Callable[[], object]] = None,
     vpn_apply: Optional[Callable[[], object]] = None,
     vpn_status_getter: Optional[Callable[[], dict]] = None,
+    dnslog_health_getter: Optional[Callable[[], dict]] = None,
     wan_renew: Optional[Callable[[], object]] = None,
     shaping_state_getter: Optional[Callable[[], dict]] = None,
     active_ips_getter: Optional[Callable[[], Optional[set[str]]]] = None,
@@ -666,6 +667,22 @@ def create_app(
                 cfg["status"] = {"state": "error", "message": "status probe failed"}
         return cfg
 
+    def _dnslog_health_payload() -> dict[str, Any] | None:
+        """DNS-history writer health for the WS snapshot (gateway section).
+
+        In-memory reads only (the getter does no DB/IO) — a failing probe
+        must never 500 the dashboard. None when no getter is wired (tests /
+        degraded boot): the UI treats that as 'unknown', not 'stale'.
+        """
+        if dnslog_health_getter is None:
+            return None
+        try:
+            return dnslog_health_getter()
+        except Exception:  # noqa: BLE001 — a health probe must never 500 the panel
+            return {"enabled": False, "running": False, "last_write_at": None,
+                    "last_error": "health probe failed", "error_count": 0,
+                    "queue_depth": 0}
+
     def _daily_user_view(u: _db.User, dst: dict[str, Any] | None,
                          feature_on: bool) -> dict[str, Any]:
         """The person's daily plan (settings) + today's live numbers."""
@@ -877,6 +894,11 @@ def create_app(
                     getattr(live, "engine_available", True)),
                 "engine_sync_error": str(
                     getattr(live, "engine_sync_error", "") or ""),
+                # DNS-history writer health (9a): the writer used to go
+                # silently dead for hours with no signal anywhere. The exact
+                # live root cause of a stop is UNKNOWN without live checks;
+                # this only exposes what this process saw.
+                "dnslog": _dnslog_health_payload(),
             },
             "wan": live.wan_status,
             # The VPN-share switch + live kernel state ride the WS snapshot so
