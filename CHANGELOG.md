@@ -17,6 +17,9 @@ Fixed:
 - Signing in on a second device, signing out or changing the password now ends the older dashboard session right away. Before, the older screen kept showing live data until you refreshed it, even though it was no longer signed in; now it returns to the sign-in page by itself.
 - The DNS & ad blocking tab no longer tries to show thousands of domain rules at once — long rule lists are now split into pages of 50, so the tab stays fast even with very large imported blocklists.
 - Moving the cable to a different gateway network card could stop new devices from getting an address, even while DNS and internet still seemed to work. The gateway now detects the active card and reconnects DHCP and speed limits to it automatically, including after a restart, so devices can join and renew without manual network-file edits.
+- If the browsing-history recorder stopped working, the Insights page showed an empty history with no hint that anything was wrong. It now keeps recording through one-off errors, and if it does stop, the page says so with a warning and the time of the last record instead of showing an empty history.
+- The VPN page could show "Via VPN" next to people and devices whose traffic was actually going direct, because the VPN was off or VPN sharing was off. The label now shows where traffic really goes, and the page says why when it is direct.
+- The Overview page showed two different usage totals — one for the current bundle period, one for the last 30 days — without saying which was which, so they looked contradictory. Each number now states the period it covers, and the daily averages say whether they are for this period or the last 30 days.
 
 ## [0.6.0] — 2026-11-27
 

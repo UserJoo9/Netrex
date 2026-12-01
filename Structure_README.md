@@ -282,6 +282,84 @@ at *their* `history_days` (NULL = the global `history.retention_days`). See
 the [REST API](#rest-api) `/api/history/{device_id}` row and the
 [Configuration](#configuration) `history:` block.
 
+**DNS-history writer hardening (9a)** — the writer used to go silently dead
+for hours (seen live 2026-11-29: no new `dns_history` rows from ~13:08, no
+signal anywhere) while the Insights page showed the empty history as if it
+were truth. Three starvation modes were closed, and the failure is now
+observable instead of silent:
+
+- **Tailer death (`quota/dnslog.py`).** `_loop` caught only `OSError`, so a
+  non-`OSError` inside `_read_pass` — a bad line, `record_dns_reply` raising,
+  a decode/queue failure — ended the thread and `finally: running = False`
+  left it dead with nothing in the log. Now `_read_pass` wraps each line
+  (parse + `record_dns_reply` + `put_nowait`) in its own try/except: one
+  poison line is logged (first 120 chars only — DNS lines carry domains/IPs,
+  no secrets), counted, and skipped; the pass continues. `_loop`'s catch is
+  broadened the same way: a non-`OSError` is `log.exception` + counted
+  (`error_count`) + recorded (`last_error`) and polling continues. `start()`
+  is restartable — a dead thread (set but not alive) is cleared together
+  with the stop event a `stop()` left set, and a fresh thread is started
+  (the old early-return made a dead tailer unrestartable forever).
+  `health()` exposes `{running, last_error, last_pass_at, error_count,
+  queue_depth}`; `last_pass_at` is stamped on every completed pass (success
+  or handled error). In-memory reads only — no file/DB I/O, so the 5 s
+  snapshot path can call it on every push.
+- **Tick starvation (`run.py` `_maintenance_tick`).** Every step used to be a
+  bare await and the loop catches only at whole-tick level, so one
+  persistently-raising step before 1d (e.g. `ensure_period()`, the lease
+  sync, the neighbour scan) aborted the whole tick and the 1d
+  `_dns_history_tick()` never ran — the writer starved even though the
+  tailer was alive. Each step is now wrapped in its own try/except with
+  `log.exception` (`ensure_period`, lease sync, neighbour collection, Wi-Fi
+  probe, latency tick, rogue scan, the 1d history drain, WAN renew), the same
+  shape as the pre-existing `recover_guest_voucher_allowances` guard. The
+  guard changes starvation, not silence: failures stay loud in the log.
+  `_timed` itself is untouched (it times only; swallowing there would hide
+  failures in its other callers) and the whole-tick catch stays as the last
+  resort.
+- **Failed drain (`_dns_history_tick`).** A DB failure (locked, disk full)
+  used to drop the drained events and abort the tick's later steps. The
+  drained events are now kept in `self._unsaved_dns_events` for the next
+  tick — the same pattern as `_write_usage`'s `self._unsaved_usage` —
+  capped at 20,000 (oldest dropped with a warning when the DB stays down).
+  One exception, by design: if the batch landed but persisting the read
+  cursor then failed, the events are NOT kept — re-upserting them would
+  double every affected count (`batch_add_dns_history` adds to the stored
+  count). The cursor is marked dirty (`_dns_cursor_dirty`) and retried at
+  the start of the next tick; the rows stay counted once. The prune gate
+  still runs after a failed write.
+- **Health exposure + watchdog.** `Gateway._dnslog_health()` (in-memory
+  only) is exposed in the dashboard payload's `gateway` section
+  (`api/app.py`, next to `engine_available` / `engine_sync_error`) as
+  `dnslog: {enabled, running, last_write_at, last_error, error_count,
+  queue_depth}`. `last_write_at` moves only when rows actually landed — an
+  empty drain is not a write — and a successful write clears `last_error`
+  (the tailer's own `last_error` is only surfaced while no write has ever
+  landed, so an old tailer error cannot keep resurfacing after recovery).
+  `_dns_watchdog_tick` runs after 1d on every tick: if history is enabled
+  and the tailer is missing / not running / no successful write for over
+  5 min (`DNS_STALE_AFTER_SEC = 300`), it logs a warning, rate-limited to
+  at most once per 15 min (`DNS_WARN_INTERVAL_SEC = 900`). A writer that
+  never wrote is only called stale once the gateway is older than 5 min —
+  a fresh boot with no traffic yet is not a failure. The watchdog never
+  raises.
+- **Insights banner (`web/js/pages/insights.js`).** The history view renders
+  a warn banner (existing `.warnbox` class) when `d.gateway.dnslog` says the
+  writer is stale (> 5 min without a write) or dead (not running while
+  enabled), with the age since the last write (`ins.dns.stale`, `{x}` filled
+  from `ins.dns.never` / the age) and the last-write clock time
+  (`ins.dns.lastwrite`) as a `.sub` line. Never on the healthy path:
+  unknown (no `dnslog` in the payload), disabled, running with a fresh
+  write, or running with no write yet and no error (fresh boot) all render
+  nothing.
+- **Honest limit.** The exact live root cause of the 2026-11-29 ~13:08 stop
+  is UNKNOWN without live checks on the owner's gateway box (service status
+  and journal, disk/mount, dnsmasq status + query log + the
+  `quota-dnslog.conf` fragment, process start time, clock, a 10-minute
+  watch for new `dns_history` rows). This change closes the starvation
+  modes above and makes a future stop observable; it does NOT claim the
+  root cause is fixed.
+
 **Domain filtering + per-client DNS servers** (when `cfg.dns_filter.enabled`,
 default on): `_sync_dns_rules` reads `domain_rules`, every user's/device's
 `dns_server`, and the device list fresh each tick, renders them into two
@@ -1373,6 +1451,37 @@ desktop or mobile VPN clients on end-user devices.
   while unassigned devices fall through to the default gateway (WAN/uplink), providing
   frictionless split-tunneling across the household.
 
+**"Via VPN" shows the effective state, not the intent (8a).** The routing
+page used to render the pill from the stored intent alone (`route_vpn`):
+with the VPN disconnected, or VPN sharing off, every intent-true row still
+read "Via VPN" while its traffic went direct. The pill now renders the
+*effective* state, computed server-side in `GET /api/vpn/routing` (single
+source of truth — the predicate must never be re-derived in JS, or the pill
+lies again the next time the rule changes):
+
+- Per row: `route_vpn_effective = route_vpn AND manager.state ==
+  STATE_CONNECTED AND share.enabled` — the same predicate the kernel
+  enforcement uses (`quota/vpn_manager.py` reconcile: `is_on = state ==
+  STATE_CONNECTED`). `route_vpn` (intent) is unchanged in the payload and
+  the toggle stays bound to it (optimistic flip + POST + reload, unchanged);
+  the POST route, `vpnshare.py`, and the enforcement path are untouched.
+- The response also carries top-level `vpn: {connected, share_enabled}` so
+  the page can explain why. If the manager status probe raises, it is
+  treated as not-connected (debug log only) — a status probe must never
+  500 the routing panel.
+- When intent is true but effective is false, the routing card shows a
+  one-line note under its head (existing `.sub` style, new i18n keys
+  `vpn.routing.note.off` / `vpn.routing.note.shareoff`, EN + AR): the
+  disconnected note wins if both apply, and no note appears on the healthy
+  path.
+- Staleness: the page's 3 s poll (`ensurePolling`) used to refresh only
+  status and logs, never routing, so after a disconnect the hero said
+  "disconnected" while the pills still said "Via VPN" — indefinitely, since
+  navigating away and back does not reload routing either. `loadRouting()`
+  now runs in the poll refresh and in `act()`'s `finally`, so the pills and
+  the note track a state change within one poll cycle. The poll interval is
+  unchanged.
+
 ---
 
 ## Ultra Ad-Blocker & History Analytics Engine
@@ -1666,6 +1775,27 @@ The one and only dashboard, served at `/` (the former `/ui/` address and any old
 - **Redraw rule** (`drawChanged`): a live snapshot rebuilds the page **except while an `input/select/textarea` has focus** (typing is never wiped). Consequence: after an Enter-submit that leaves the field focused, call `ctx.rerender()` and re-focus (see Share → text), otherwise the list stays stale until blur.
 - **Confirm convention**: destructive buttons are *armed* on the first tap (`.armed`, label "Tap again to confirm", auto-disarm after 4 s) and act on the second: kick/blacklist, enable/remove HTTPS, MAC allow/deny entries, Share "clear" / "delete all", firewall apply/revert, VPN node delete, 2FA off.
 - **Pages** (`js/pages/`): overview, people, quota, network, internet (+`internetWan`), security (+`securityDns`), vpn, insights, share (+`shareLive`), system (+`systemTabs`). DNS preset names/descriptions are translated client-side by preset id (`dns.cat.<id>.n|d`, falling back to the server text for unknown ids).
+- **Overview window labelling (1a)** — the hero and the "Usage by day" chart
+  both read the same `usage_daily` table and only the window differs: the
+  hero's used number is the bundle period (`get_period_usage_total`, since
+  `period_start`), the chart total is the trailing 30 days
+  (`/api/usage/daily?days=30`, `get_usage_daily_totals`). The page showed
+  0.7 GB in the hero and ~148 GB in the chart with nothing stating either
+  window, and both "Daily average" labels were identically worded with
+  different denominators (period used / elapsed days vs 30-day total / 30).
+  The fix is labelling only — the windows were deliberately NOT aligned
+  (the 30-day chart is a stable comparison window; changing it would
+  silently redefine a habit, and the honest fix is stating both windows):
+  the hero gauge sub now reads "Used this period · since \<period_start\>"
+  (the `ov.used` key existed in both locales but was rendered nowhere —
+  it is now wired, with `b.period_start` already in the payload); the hero
+  average is relabelled `ov.avg.period` ("Daily average · this period")
+  and the chart average `ov.chart.avg30` ("Daily average · last 30 days"),
+  both rendered with 2 decimals (`num(x, 2)` — the old 1-decimal default
+  rounded small averages to "0 GB"); the chart sumrow names the series it
+  totals by reusing `ov.net.wan` / `ov.net.lan` behind the existing
+  `netView` switch. No endpoint change, no `overviewData.js` change, no
+  number changed value — only the labels.
 - **Live transfer client** (`core/live.js`): one WebSocket to `/api/share/live/ws` opened at sign-in so an incoming request pops up on any page; protocol identical to the classic dashboard and `/share` (JSON control + 16-byte transfer-id framed binary).
 - **Public pages** (`/share`, `/milestone`, `/report`, guest portal, `spoof.html`) share `web/assets/pub.css` + `pub-theme.js` and follow the dashboard's light/dark choice.
 - **Limits**: no speedometer gauge (bundle ring + system themes replace it). The anti-DevTools script (`assets/detector.js`) closes headless browsers — abort that request in browser tests. There is a single admin session (`session_token`): signing in elsewhere, or changing the password, invalidates the others.
