@@ -47,6 +47,8 @@ export default {
   "vpn.down": "سرعة التحميل", "vpn.up": "سرعة الرفع", "vpn.sess_down": "تحميل الجلسة", "vpn.sess_up": "رفع الجلسة",
   "vpn.conns": "اتصالات نشطة", "vpn.uptime": "مدة التشغيل",
   "vpn.routing": "مين بيعدي من الـ VPN", "vpn.routing.d": "اختار الأشخاص والأجهزة اللي تستخدم النفق.",
+  "vpn.routing.note.off": "الـ VPN مقفول — الترافيك بيعدّي مباشرة حتى للأجهزة المتظبطة على Via VPN.",
+  "vpn.routing.note.shareoff": "مشاركة الـ VPN مقفولة — الترافيك بيعدّي مباشرة حتى للأجهزة المتظبطة على Via VPN.",
   "vpn.route_all": "الكل عبر VPN", "vpn.direct_all": "الكل مباشر", "vpn.tab.users": "الأشخاص", "vpn.tab.devices": "الأجهزة",
   "vpn.search": "ابحث بالاسم أو MAC…", "vpn.via_vpn": "عبر VPN", "vpn.direct": "مباشر",
   "vpn.nodes": "عقد VPN", "vpn.add": "إضافة عقدة", "vpn.nonodes": "لا توجد عقد بعد. أضف واحدة بلصق رابط.",

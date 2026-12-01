@@ -260,3 +260,16 @@ def test_insights_page_renders_dns_stale_banner():
     assert 'class: "warnbox"' in page
     assert ".warnbox{" in (UI / "css" / "components.css").read_text(
         encoding="utf-8")
+
+
+def test_routing_pill_keys_exist():
+    """8a: the routing-card note keys exist in both locales and vpn.js
+    renders the pill from the server-side effective field."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("vpn.routing.note.off", "vpn.routing.note.shareoff"):
+        assert key in en, f"missing in en: {key}"
+        assert key in ar, f"missing in ar: {key}"
+    page = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
+    assert "route_vpn_effective" in page
+    assert 't("vpn.routing.note.off")' in page
+    assert 't("vpn.routing.note.shareoff")' in page

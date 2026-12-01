@@ -93,7 +93,7 @@ from quota.local_share import (
 from quota.service import GB, QuotaService
 from quota.vendor import vendor_for
 from quota.version import __version__
-from quota.vpn_manager import VpnManager
+from quota.vpn_manager import STATE_CONNECTED, VpnManager
 from quota.vpn_parser import generate_sing_box_config, parse_vpn_link, validate_sing_box_config
 
 log = logging.getLogger("quota.api")
@@ -4067,6 +4067,19 @@ def create_app(
 
     @app.get("/api/vpn/routing", dependencies=[Depends(_require_auth)])
     async def get_vpn_routing() -> dict[str, Any]:
+        # Effective routing is computed server-side (single source of truth):
+        # "Via VPN" only when the row's intent is true AND the VPN is
+        # connected AND the share is enabled — the same predicate the
+        # kernel enforcement uses (state == STATE_CONNECTED). The pill
+        # must never re-derive this in JS, or it lies again the next
+        # time the rule changes.
+        try:
+            connected = (await _vpn_manager.get_status()).state == STATE_CONNECTED
+        except Exception as ex:  # noqa: BLE001 — a status probe must never 500 the panel
+            logging.getLogger("api").debug(
+                "VPN routing: status probe failed, treating as disconnected: %s", ex)
+            connected = False
+        share_enabled = (await service.get_vpn_config())["enabled"]
         users = await database.list_users()
         devices = await database.list_devices()
         rules = await database.get_vpn_routing_rules()
@@ -4079,6 +4092,7 @@ def create_app(
                 "id": u.id,
                 "name": u.name or f"User #{u.id}",
                 "route_vpn": route_vpn,
+                "route_vpn_effective": route_vpn and connected and share_enabled,
             })
 
         devices_list = []
@@ -4090,11 +4104,13 @@ def create_app(
                 "mac": d.mac,
                 "user_id": d.user_id,
                 "route_vpn": route_vpn,
+                "route_vpn_effective": route_vpn and connected and share_enabled,
             })
 
         return {
             "users": users_list,
             "devices": devices_list,
+            "vpn": {"connected": connected, "share_enabled": share_enabled},
         }
 
     @app.post("/api/vpn/routing", dependencies=[Depends(_require_auth)])

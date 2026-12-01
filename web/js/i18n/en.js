@@ -48,6 +48,8 @@ export default {
   "vpn.down": "Download speed", "vpn.up": "Upload speed", "vpn.sess_down": "Session download", "vpn.sess_up": "Session upload",
   "vpn.conns": "Active connections", "vpn.uptime": "Uptime",
   "vpn.routing": "Who goes through the VPN", "vpn.routing.d": "Choose which people and devices use the tunnel.",
+  "vpn.routing.note.off": "VPN is off — traffic goes direct even for devices set to Via VPN.",
+  "vpn.routing.note.shareoff": "VPN share is off — traffic goes direct even for devices set to Via VPN.",
   "vpn.route_all": "Route all", "vpn.direct_all": "Direct all", "vpn.tab.users": "People", "vpn.tab.devices": "Devices",
   "vpn.search": "Search name or MAC…", "vpn.via_vpn": "Via VPN", "vpn.direct": "Direct",
   "vpn.nodes": "VPN nodes", "vpn.add": "Add node", "vpn.nonodes": "No nodes yet. Add one by pasting a link.",

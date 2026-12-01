@@ -130,12 +130,19 @@ function routing(ctx) {
   requestAnimationFrame(() => { list.scrollTop = routeTop; });
   const fill = () => { const items = visible(); list.replaceChildren(...(items.length ? items.map((x) => h("div", { class: "route-row" },
       h("div", { class: "grow" }, h("div", { class: "name" }, x.name), x.mac ? h("div", { class: "sub mono" }, iso(x.mac)) : null),
-      h("span", { class: "pill " + (x.route_vpn ? "ok" : "") }, x.route_vpn ? t("vpn.via_vpn") : t("vpn.direct")),
+      h("span", { class: "pill " + (x.route_vpn_effective ? "ok" : "") }, x.route_vpn_effective ? t("vpn.via_vpn") : t("vpn.direct")),
       toggle(x.route_vpn, x.name, () => set([x], !x.route_vpn)))) : [h("div", { class: "empty" }, t("ov.nousers"))])); };
   fill();
+  // Why the pills read Direct even for Via-VPN rows: the server reports
+  // the effective state; when the VPN is off it wins over a share-off
+  // state (one line, never on the healthy path).
+  const vpnState = vpn.routing.vpn || {};
+  const note = vpnState.connected === false ? t("vpn.routing.note.off")
+    : vpnState.share_enabled === false ? t("vpn.routing.note.shareoff") : null;
   return h("div", { class: "card" },
     h("div", { class: "card-head" }, h("div", {}, h("h2", { style: { margin: "0" } }, t("vpn.routing")), h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "12.5px" } }, t("vpn.routing.d"))), h("div", { class: "grow" }),
       h("button", { class: "btn sm", onclick: all(true) }, t("vpn.route_all")), h("button", { class: "btn sm", onclick: all(false) }, t("vpn.direct_all"))),
+    note ? h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "12.5px", "margin-block-end": "12px" } }, note) : null,
     h("div", { style: { display: "flex", gap: "8px", "margin-block-end": "12px", "flex-wrap": "wrap" } },
       h("div", { class: "seg" }, ["users", "devices"].map((k) => h("button", { "aria-pressed": String(tab === k), onclick: () => { tab = k; ctx.touch(); } }, t("vpn.tab." + k)))),
       h("input", { class: "input", style: { flex: "1", "min-width": "140px" }, placeholder: t("vpn.search"), value: query, "aria-label": t("vpn.search"), oninput: (e) => { query = e.target.value; fill(); } })),
