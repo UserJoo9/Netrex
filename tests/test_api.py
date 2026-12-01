@@ -3542,3 +3542,36 @@ def test_dns_health_defaults_to_none_without_getter(client):
     r = c.get("/api/dashboard")
     assert r.status_code == 200, r.text
     assert r.json()["gateway"]["dnslog"] is None
+
+
+def test_dns_health_probe_failure_returns_none(tmp_path):
+    """A raising dnslog health probe must surface as None ('unknown'), not
+    as {"enabled": False, ...} — the UI treats enabled=False as 'disabled'
+    and renders NO banner, so a failed probe was reported as
+    healthy-by-configuration. (RED: the except returned the disabled dict.)"""
+    from quota.service import QuotaService
+
+    database = _db.Database(tmp_path / "dns-health-probe.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0,
+                                                  tzinfo=TZ))
+    holder = SnapshotHolder()
+
+    def _boom():
+        raise RuntimeError("health probe exploded")
+
+    async def _init():
+        await database.connect()
+
+    _get_loop().run_until_complete(_init())
+    app = create_app(database, service, holder,
+                     dnslog_health_getter=_boom)
+    try:
+        with TestClient(app) as c:
+            _login(c)
+            r = c.get("/api/dashboard")
+            assert r.status_code == 200, r.text
+            assert r.json()["gateway"]["dnslog"] is None, \
+                "a failed probe must read as unknown (None), not disabled"
+    finally:
+        _get_loop().run_until_complete(database.close())

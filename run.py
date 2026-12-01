@@ -386,6 +386,11 @@ class Gateway:
         #: last DNS-history write failure, as "Type: message" (None = the
         #: last write succeeded or none was attempted yet)
         self._dns_last_error: str | None = None
+        #: True when a cursor persist failed AFTER a batch landed (the rows
+        #: are already counted; only the cursor still needs saving). Retried
+        #: at the start of the next _dns_history_tick — never by re-queueing
+        #: the landed events (that would double their counts).
+        self._dns_cursor_dirty: bool = False
         #: monotonic clock of the last watchdog warning (rate-limit: 15 min)
         self._dns_last_warn_at = 0.0
         #: monotonic clock of gateway construction — the watchdog only
@@ -1712,12 +1717,33 @@ class Gateway:
         events or stop the tick: they are kept for the next tick (same
         pattern as ``_write_usage``'s ``self._unsaved_usage``), the failure
         is recorded for the health payload, and the prune gate still runs.
+
+        One exception: if the batch landed but persisting the read cursor
+        then fails, the events are NOT kept — re-upserting them would double
+        every affected count (``batch_add_dns_history`` adds to the stored
+        count). The cursor is marked dirty (``_dns_cursor_dirty``) and
+        retried at the start of the next tick; the rows stay counted once.
         """
+        # Retry a cursor persist that failed after a landed batch. The rows
+        # are already counted; only the cursor still needs saving. This runs
+        # even on an empty drain, or a restart would re-read the log.
+        if self._dns_cursor_dirty:
+            try:
+                await self.database.set_setting(
+                    "dnslog_state", json.dumps(self.dnslog.state_snapshot()))
+            except Exception as exc:  # noqa: BLE001 - keep dirty, keep ticking
+                self._dns_last_error = f"{type(exc).__name__}: {exc}"
+                log.exception("dns history cursor retry failed; will retry "
+                              "on the next tick")
+            else:
+                self._dns_cursor_dirty = False
+                self._dns_last_error = None
         events = list(self._unsaved_dns_events) + self.dnslog.drain_events()
         self._unsaved_dns_events = []
         if not events:
             return
-        write_ok = True
+        batch_landed = False
+        cursor_failed = False
         buckets: dict[tuple[int, str, str], int] = {}
         try:
             # Resolve each distinct requestor IP to a device once per drain.
@@ -1742,28 +1768,44 @@ class Gateway:
             if buckets:
                 await self.database.batch_add_dns_history(
                     [(k[0], k[1], k[2], v) for k, v in buckets.items()])
+                batch_landed = True
             # Persist the read cursor so a restart resumes without re-reading.
             await self.database.set_setting(
                 "dnslog_state", json.dumps(self.dnslog.state_snapshot()))
         except Exception as exc:  # noqa: BLE001 - keep the events, keep going
-            write_ok = False
-            self._unsaved_dns_events = events
-            if len(self._unsaved_dns_events) > self._dns_unsaved_max:
-                dropped = len(self._unsaved_dns_events) - self._dns_unsaved_max
-                log.warning("dns history: dropping %d oldest unsaved events "
-                            "(DB down, kept list capped at %d)",
-                            dropped, self._dns_unsaved_max)
-                self._unsaved_dns_events = \
-                    self._unsaved_dns_events[-self._dns_unsaved_max:]
-            self._dns_last_error = f"{type(exc).__name__}: {exc}"
-            log.exception("dns history write failed; keeping %d events for "
-                          "the next tick", len(events))
-        if write_ok and buckets:
-            # Rows actually landed: this is the last successful write. An
-            # empty drain (no buckets) is not a write and must not move it.
+            if batch_landed:
+                # The rows are already counted; keeping the events would
+                # re-upsert them next tick and double every affected count.
+                # Drop them, record the cursor failure, and retry only the
+                # cursor persist on the next tick.
+                cursor_failed = True
+                self._dns_cursor_dirty = True
+                self._dns_last_error = f"{type(exc).__name__}: {exc}"
+                log.exception("dns history cursor persist failed after the "
+                              "batch landed; dropping %d events (already "
+                              "counted), will retry the cursor on the next "
+                              "tick", len(events))
+            else:
+                self._unsaved_dns_events = events
+                if len(self._unsaved_dns_events) > self._dns_unsaved_max:
+                    dropped = len(self._unsaved_dns_events) - self._dns_unsaved_max
+                    log.warning("dns history: dropping %d oldest unsaved events "
+                                "(DB down, kept list capped at %d)",
+                                dropped, self._dns_unsaved_max)
+                    self._unsaved_dns_events = \
+                        self._unsaved_dns_events[-self._dns_unsaved_max:]
+                self._dns_last_error = f"{type(exc).__name__}: {exc}"
+                log.exception("dns history write failed; keeping %d events for "
+                              "the next tick", len(events))
+        if batch_landed:
+            # Rows actually landed: this is the last successful write, even
+            # when the cursor persist after it failed (the failure is still
+            # recorded in _dns_last_error above). An empty drain (no buckets)
+            # is not a write and must not move it.
             self._dns_last_write_at = _dt.datetime.now().astimezone().isoformat()
             self._dns_last_write_mono = time.monotonic()
-            self._dns_last_error = None
+            if not cursor_failed:
+                self._dns_last_error = None
         # Hourly TTL gate: prune each user's history at THEIR retention.
         now = time.monotonic()
         if now - self._last_dns_prune >= self.DNS_PRUNE_INTERVAL:
@@ -1786,7 +1828,12 @@ class Gateway:
                        and self.cfg.history.enabled)
         tailer = self.dnslog.health() if self.dnslog is not None else None
         last_error = self._dns_last_error
-        if last_error is None and tailer is not None:
+        # The tailer never clears its own last_error, so fall back to it
+        # only while no successful write has landed yet — otherwise an old
+        # tailer error would keep resurfacing after the writer recovered
+        # (a successful write clears _dns_last_error above).
+        if (last_error is None and tailer is not None
+                and self._dns_last_write_at is None):
             last_error = tailer["last_error"]  # type: ignore[assignment]
         return {"enabled": enabled,
                 "running": bool(tailer is not None and tailer["running"]),
@@ -2006,7 +2053,13 @@ class Gateway:
         # 1f. WAN public-IP auto-renew on schedule (the dashboard WAN tab).
         #     Only in WAN mode with ppp0 UP — a down dial means the internet
         #     isn't working, and renewing into a dead line is pointless.
-        await self._timed("_wan_ip_renew_tick", self._wan_ip_renew_tick())
+        #     Guarded like 1b-1d: detect_ppp (via asyncio.to_thread) is
+        #     unwrapped inside _wan_ip_renew_tick, so a raise there must not
+        #     abort the tick before step 2 (engine flush).
+        try:
+            await self._timed("_wan_ip_renew_tick", self._wan_ip_renew_tick())
+        except Exception:  # noqa: BLE001 - never let a WAN renew stall a tick
+            log.exception("wan ip renew tick failed")
 
         # 1h. GitHub self-update check (24 h gate lives inside the updater —
         #     maybe_check is a no-op until the interval elapses). A failure is

@@ -672,16 +672,17 @@ def create_app(
 
         In-memory reads only (the getter does no DB/IO) — a failing probe
         must never 500 the dashboard. None when no getter is wired (tests /
-        degraded boot): the UI treats that as 'unknown', not 'stale'.
+        degraded boot) AND when the probe itself raises: the UI treats that
+        as 'unknown', not 'stale' — and, crucially, not as 'disabled' (an
+        {"enabled": False, ...} payload would hide the banner entirely and
+        report a failed probe as healthy-by-configuration).
         """
         if dnslog_health_getter is None:
             return None
         try:
             return dnslog_health_getter()
         except Exception:  # noqa: BLE001 — a health probe must never 500 the panel
-            return {"enabled": False, "running": False, "last_write_at": None,
-                    "last_error": "health probe failed", "error_count": 0,
-                    "queue_depth": 0}
+            return None
 
     def _daily_user_view(u: _db.User, dst: dict[str, Any] | None,
                          feature_on: bool) -> dict[str, Any]:

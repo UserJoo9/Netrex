@@ -3372,3 +3372,139 @@ def test_dns_history_tick_keeps_events_on_upsert_failure(tmp_path,
     finally:
         loop.run_until_complete(gw.shutdown())
         loop.close()
+
+
+# ---------------------------------------------------------------------------
+# P1-9a review fixes (independent review of Phase 1).
+# ---------------------------------------------------------------------------
+
+def test_dns_history_tick_drops_landed_events_on_cursor_persist_failure(
+        tmp_path, monkeypatch):
+    """Batch lands but the cursor persist raises: the landed rows must NOT
+    be re-queued — batch_add_dns_history is `count = count + excluded.count`,
+    so a retry tick would double every affected (device, minute, domain)
+    count. The events are dropped, the cursor error is recorded, the
+    last-write time still advances (rows landed), and the next tick retries
+    the cursor persist (even with no new events) without re-upserting."""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        dev_id = _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+        orig_set = gw.database.set_setting
+        calls: list[str] = []
+
+        async def _flaky_cursor(key, value):
+            calls.append(key)
+            if len(calls) == 1:
+                raise RuntimeError("cursor persist down")
+            return await orig_set(key, value)
+
+        monkeypatch.setattr(gw.database, "set_setting", _flaky_cursor)
+        loop.run_until_complete(gw._dns_history_tick())
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] == 1, \
+            f"batch must land exactly once, got total={hist['total']}"
+        assert not getattr(gw, "_unsaved_dns_events", []), \
+            "landed events were re-queued after a cursor-persist failure"
+        assert gw._dns_last_error is not None, \
+            "the cursor-persist failure must be recorded"
+        assert gw._dns_last_write_at is not None, \
+            "rows landed, so the last-write time must advance"
+        assert getattr(gw, "_dns_cursor_dirty", False), \
+            "a failed cursor persist after a landed batch must be retried"
+        # next tick, cursor healthy again, no new events: the cursor is
+        # retried (persisted) and the count is NOT doubled
+        monkeypatch.setattr(gw.database, "set_setting", orig_set)
+        loop.run_until_complete(gw._dns_history_tick())
+        assert not getattr(gw, "_dns_cursor_dirty", False), \
+            "the cursor retry must clear the dirty flag"
+        state = loop.run_until_complete(
+            gw.database.get_setting("dnslog_state", "{}"))
+        assert state != "{}", "the cursor retry must persist the state"
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] == 1, \
+            f"retry tick doubled the count: total={hist['total']}"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_maintenance_tick_continues_past_failing_wan_ip_renew_step(
+        tmp_path, monkeypatch):
+    """Step 1f (_wan_ip_renew_tick) raising — e.g. detect_ppp blowing up —
+    must not abort the tick: 1d already ran and the step-2 engine flush
+    still runs. (RED: the 1f await was bare, so the raise escaped the tick
+    before the flush.)"""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+
+        class _FakeEngine:
+            def __init__(self):
+                self.flushes: list[bool] = []
+
+            def flush(self) -> EngineSnapshot:
+                self.flushes.append(True)
+                return EngineSnapshot(by_ip={}, ip_to_mac={}, blocked={})
+
+            def update_state(self, *args):
+                pass
+
+            def set_gateway_blocked(self, blocked):
+                pass
+
+            def stop(self):
+                pass
+
+        engine = _FakeEngine()
+        gw.engine = engine  # type: ignore[assignment]
+
+        async def _boom():
+            raise RuntimeError("detect_ppp exploded")
+
+        monkeypatch.setattr(gw, "_wan_ip_renew_tick", _boom)
+        dns_calls: list[bool] = []
+        orig_tick = gw._dns_history_tick
+
+        async def _spy():
+            dns_calls.append(True)
+            await orig_tick()
+
+        monkeypatch.setattr(gw, "_dns_history_tick", _spy)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert dns_calls == [True], "1d (_dns_history_tick) never ran"
+        assert engine.flushes, \
+            "the step-2 engine flush never ran after the 1f failure"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_dnslog_health_drops_stale_tailer_error_after_recovery(tmp_path):
+    """The tailer never clears its own _last_error, so once the writer has
+    landed a successful write the health payload must stop surfacing that
+    old tailer error — otherwise a recovered writer keeps looking broken.
+    Before any successful write the tailer error still surfaces (it is the
+    only signal available)."""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        assert gw.dnslog is not None
+        gw.dnslog._last_error = "ValueError: poison line"
+        assert gw._dnslog_health()["last_error"] == "ValueError: poison line", \
+            "with no successful write yet, the tailer error must surface"
+        _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+        loop.run_until_complete(gw._dns_history_tick())
+        assert gw._dns_last_write_at is not None
+        assert gw._dns_last_error is None
+        # the tailer still holds its old error (it never clears it) — the
+        # payload must not resurrect it now that a write has landed
+        gw.dnslog._last_error = "ValueError: poison line"
+        assert gw._dnslog_health()["last_error"] is None, \
+            "stale tailer error resurfaced after the writer recovered"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
