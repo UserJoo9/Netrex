@@ -72,7 +72,7 @@ function hero(d, ctx) {
     h("div", { class: "hero-body" },
       h("div", { class: "gauge" }, gauge(pct, fPct), h("div", { class: "g-center" },
         h("div", { class: "g-num" }, num(b.used_gb)),
-        h("div", { class: "g-sub" }, `${t("ov.used")} · ${t("ov.since")} ${iso(b.period_start || "—")}`))),
+        h("div", { class: "g-sub" }, `${t("common.gb")} ${t("ov.of")} ${num(b.total_gb)} ${t("common.gb")} · ${t("ov.used")} · ${t("ov.since")} ${iso(b.period_start || "—")}`))),
       h("div", { class: "hero-stats" },
         h("div", {}, h("span", { class: "lbl" }, t("ov.remaining")), h("div", { class: "kpi-big" }, num(Math.max(0, b.remaining_gb)), h("small", {}, t("common.gb")))),
         h("div", { class: "kpi-grid" },

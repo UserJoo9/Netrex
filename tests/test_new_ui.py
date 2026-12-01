@@ -324,6 +324,11 @@ def test_overview_hero_used_number_carries_its_window():
     gsub = next(line for line in hero.splitlines() if '"g-sub"' in line)
     assert 't("ov.used")' in gsub, "g-sub must label the used number's window"
     assert "b.period_start" in gsub, "g-sub must carry the period start date"
+    # F1 (reviewer NO-GO fix): the old "X of Y" total segment is the only
+    # explicit bundle-total statement on Overview — it must survive
+    # alongside the window, so the total cannot silently disappear again.
+    assert 't("ov.of")' in gsub, "g-sub must keep the bundle total ('X of Y')"
+    assert "b.total_gb" in gsub, "g-sub must render the bundle total"
 
 
 def test_overview_hero_average_is_period_labelled_two_decimals():
