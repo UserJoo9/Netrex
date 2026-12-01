@@ -296,3 +296,53 @@ def test_vpn_poll_and_act_refresh_routing():
     assert "loadRouting" in act.group(1), (
         "act() must reload routing so hero connect/disconnect flips pills at once"
     )
+
+
+def test_overview_disambiguated_average_keys_exist():
+    """1a AC1.2: the two "Daily average" labels no longer share identical
+    words — each carries its own window qualifier, in BOTH locales."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("ov.avg.period", "ov.chart.avg30"):
+        assert key in en, f"missing in en: {key}"
+        assert key in ar, f"missing in ar: {key}"
+    en_txt = (UI / "js" / "i18n" / "en.js").read_text(encoding="utf-8")
+    ar_txt = (UI / "js" / "i18n" / "ar.js").read_text(encoding="utf-8")
+    assert "Daily average · this period" in en_txt
+    assert "Daily average · last 30 days" in en_txt
+    assert "المتوسط اليومي · هذه الفترة" in ar_txt
+    assert "المتوسط اليومي · آخر 30 يوم" in ar_txt
+
+
+def test_overview_hero_used_number_carries_its_window():
+    """1a AC1.1: the hero gauge sub wires the existing-but-unused ov.used
+    key + the period start date, so the used number states its window.
+    The chip (resets/since) is untouched — this checks the g-sub line."""
+    en, ar = _keys("en"), _keys("ar")
+    assert "ov.used" in en and "ov.used" in ar
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    hero = page[page.index("function hero"):page.index("function yLabels")]
+    gsub = next(line for line in hero.splitlines() if '"g-sub"' in line)
+    assert 't("ov.used")' in gsub, "g-sub must label the used number's window"
+    assert "b.period_start" in gsub, "g-sub must carry the period start date"
+
+
+def test_overview_hero_average_is_period_labelled_two_decimals():
+    """1a AC1.2/AC1.3 (hero): the hero average uses the disambiguated
+    period key and renders with 2 decimals."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    hero = page[page.index("function hero"):page.index("function yLabels")]
+    assert 't("ov.avg.period")' in hero
+    assert "num(avg, 2)" in hero
+
+
+def test_overview_chart_sumrow_names_series_and_avg_two_decimals():
+    """1a AC1.3/AC1.4/AC1.5 (chart): the days-tab sumrow keeps the
+    "Last 30 days" total, relabels the average with the 30-day key at
+    2 decimals, and names the WAN/LAN series it totals."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    days = page[page.index('chartTab === "days"'):]
+    sumrow = days[days.index('"sumrow"'):days.index('class: "chart"')]
+    assert 't("ov.chart.total30")' in sumrow, "total keeps its Last 30 days label"
+    assert 't("ov.chart.avg30")' in sumrow
+    assert "num(total / dd.length, 2)" in sumrow
+    assert '"ov.net.wan"' in sumrow and '"ov.net.lan"' in sumrow
