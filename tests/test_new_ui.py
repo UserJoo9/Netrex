@@ -239,3 +239,24 @@ def test_passkey_ui_is_wired_and_degrades_without_the_server_feature():
     assert "signInWithPasskey" in main and "hasLocalPasskey()" in main
     # a rejected passkey is a failed login, not an expired session
     assert '!path.startsWith("/api/passkeys/login")' in (web / "core" / "api.js").read_text(encoding="utf-8")
+
+
+def test_insights_dns_stale_banner_keys_exist():
+    """The Insights stale-writer banner keys exist in BOTH locales (the
+    banner text names the problem + the last-write time via {x})."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("ins.dns.stale", "ins.dns.never", "ins.dns.lastwrite"):
+        assert key in en, f"{key} missing in en"
+        assert key in ar, f"{key} missing in ar"
+    assert "{x}" in (UI / "js" / "i18n" / "en.js").read_text(encoding="utf-8")
+
+
+def test_insights_page_renders_dns_stale_banner():
+    """insights.js reads the dashboard gateway.dnslog health and renders a
+    warn banner (existing .warnbox class only) on the history page."""
+    page = (UI / "js" / "pages" / "insights.js").read_text(encoding="utf-8")
+    assert "gateway" in page and "dnslog" in page
+    assert 't("ins.dns.stale")' in page
+    assert 'class: "warnbox"' in page
+    assert ".warnbox{" in (UI / "css" / "components.css").read_text(
+        encoding="utf-8")

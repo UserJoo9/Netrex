@@ -3495,3 +3495,50 @@ def test_signing_in_again_on_the_same_browser_is_not_a_takeover(client):
     first = _new_session(c)
     assert c.post("/api/login", json={"password": "admin"}).status_code == 200  # cookie kept
     assert "replaced_by" not in _me_state(c, first)
+
+# ---------------------------------------------------------------------------
+# 9a: DNS-history writer health is observable in the dashboard payload.
+# (RED: on the base create_app takes no dnslog_health_getter and the gateway
+# section carries no "dnslog" key at all.)
+# ---------------------------------------------------------------------------
+
+def test_dns_health_exposed_when_writer_stale(tmp_path):
+    """A stale/dead writer surfaces in GET /api/dashboard's gateway section —
+    the payload the Insights banner reads."""
+    from quota.service import QuotaService
+
+    database = _db.Database(tmp_path / "dns-health.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0,
+                                                  tzinfo=TZ))
+    holder = SnapshotHolder()
+    stale = {"enabled": True, "running": False,
+             "last_write_at": "2026-11-29T13:08:00+03:00",
+             "last_error": "database locked", "error_count": 3,
+             "queue_depth": 0}
+
+    async def _init():
+        await database.connect()
+
+    _get_loop().run_until_complete(_init())
+    app = create_app(database, service, holder,
+                     dnslog_health_getter=lambda: dict(stale))
+    try:
+        with TestClient(app) as c:
+            _login(c)
+            r = c.get("/api/dashboard")
+            assert r.status_code == 200, r.text
+            assert r.json()["gateway"]["dnslog"] == stale
+    finally:
+        _get_loop().run_until_complete(database.close())
+
+
+def test_dns_health_defaults_to_none_without_getter(client):
+    """Without a health getter (tests / degraded boot) the gateway section
+    still carries the key — as None — so the UI can tell 'unknown' from
+    'stale' instead of guessing."""
+    c, _, _ = client
+    _login(c)
+    r = c.get("/api/dashboard")
+    assert r.status_code == 200, r.text
+    assert r.json()["gateway"]["dnslog"] is None

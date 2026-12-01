@@ -3253,3 +3253,122 @@ def test_upnp_in_lan_mode_never_touches_the_firewall(tmp_path):
         assert ("clear",) in gw.upnp.calls
     finally:
         loop.run_until_complete(gw.database.close())
+
+
+# ---------------------------------------------------------------------------
+# 9a: tick guards — one failing step must not starve the rest of the tick,
+# and a failed DNS upsert must keep its events for the next tick.
+# (RED: on the base the tick aborts at the first bare raise, and the drained
+# events are dropped.)
+# ---------------------------------------------------------------------------
+
+def _boot_dns_gateway(tmp_path):
+    """Gateway with the DNS-history tailer on, pointed at a temp log file.
+
+    Returns (gw, loop, logf); the caller owns the tick schedule (the
+    background maintenance loop is cancelled) and must shut down + close.
+    """
+    logf = tmp_path / "dns.log"
+    logf.write_bytes(b"")
+    cfg = _cfg(tmp_path)
+    cfg.history.enabled = True
+    cfg.history.dnsmasq_log_file = str(logf)
+    gw = Gateway(cfg)
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(gw.startup())
+        task = getattr(gw, "_maintenance_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                loop.run_until_complete(task)
+            except asyncio.CancelledError:
+                pass
+    except BaseException:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+        raise
+    return gw, loop, logf
+
+
+def _seed_dns_device(gw, loop):
+    """One device + lease so 192.168.2.100 resolves; returns the device id."""
+    async def _seed():
+        uid = (await gw.database.create_user("u1")).id
+        dev = await gw.database.upsert_device("aa:bb:cc:dd:ee:01",
+                                              user_id=uid)
+        await gw.database.upsert_lease("aa:bb:cc:dd:ee:01",
+                                       "192.168.2.100", 24)
+        return dev.id
+    return loop.run_until_complete(_seed())
+
+
+def _queue_dns_query(logf, domain="example.com"):
+    with open(logf, "a", encoding="utf-8") as fh:
+        fh.write(f"query[A] {domain} from 192.168.2.100\n")
+    # the tailer polls every 0.5 s; give it time to queue the line
+    time.sleep(1.5)
+
+
+def test_maintenance_tick_continues_past_failing_early_step(tmp_path,
+                                                            monkeypatch):
+    """An early step raising persistently must not prevent _dns_history_tick
+    (1d) from running on the same tick — the DNS row still lands."""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        dev_id = _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+
+        async def _boom():
+            raise RuntimeError("lease sync down")
+
+        monkeypatch.setattr(gw, "_sync_dnsmasq_leases", _boom)
+        calls: list[bool] = []
+        orig_tick = gw._dns_history_tick
+
+        async def _spy():
+            calls.append(True)
+            await orig_tick()
+
+        monkeypatch.setattr(gw, "_dns_history_tick", _spy)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert calls == [True], "the tick never reached _dns_history_tick"
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] >= 1, "DNS row lost to the early failure"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_dns_history_tick_keeps_events_on_upsert_failure(tmp_path,
+                                                         monkeypatch):
+    """batch_add_dns_history raising keeps the drained events for the next
+    tick (same pattern as _write_usage) and the tick still completes."""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        dev_id = _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+        orig_batch = gw.database.batch_add_dns_history
+
+        async def _boom(rows):
+            raise RuntimeError("database locked")
+
+        monkeypatch.setattr(gw.database, "batch_add_dns_history", _boom)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert getattr(gw, "_unsaved_dns_events", []), \
+            "drained events were dropped on upsert failure"
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] == 0, "failed write must not have landed"
+        # next tick, with the DB healthy, the kept events land
+        monkeypatch.setattr(gw.database, "batch_add_dns_history", orig_batch)
+        loop.run_until_complete(gw._maintenance_tick())
+        assert not getattr(gw, "_unsaved_dns_events", []), \
+            "kept events were not retried"
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] >= 1, "kept events never landed on retry"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
