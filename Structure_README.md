@@ -2221,6 +2221,7 @@ sets a session cookie. The dashboard client uses the same endpoints.
 | GET | `/report` | **source-IP gated** — the HTML page that renders `/api/report` |
 | GET | `/milestone` | **public** — the household milestone page (own usage + per-device split, one-time milestone acknowledge) |
 | POST | `/api/login` · `/api/logout` | session auth |
+| GET/POST | `/api/login/settings` | read / update login-protection settings (`{"lockout_attempts": int 1-100, "lockout_seconds": int 60-86400}`); defaults 12 / 1800 when unset; saved in the DB settings store, applied to the login limiter at once and reloaded at startup |
 | GET | `/api/me` | session check |
 | POST | `/api/password` | change admin password |
 | GET | `/api/security/tls` | check whether HTTPS is currently enforced (TLS certs present + secure_cookies enabled); read-only |

@@ -47,13 +47,19 @@ const refresh = async () => { try { store.set({ dashboard: await api.get("/api/d
 let loginPw = "";   // password kept in memory between the password and the 2FA step
 let loginBusy = false;   // one login request at a time, across every re-render
 let loginEpoch = 0;      // a response from an older screen must never redraw a newer one
-function renderLogin(step = "password", error = "") {
+let loginLockedUntil = 0;  // ms timestamp until a 429 lockout lifts (Enter-submit guard)
+function renderLogin(step = "password", error = "", lockedSec = 0) {
   const epoch = ++loginEpoch;
+  // A 429 from /api/login (or the passkey flow) means the sign-in is
+  // locked: show the translated wait, never the raw server string.
+  const isLocked = (ex) => ex.status === 429 || /too many failed logins/i.test(ex.message || "");
+  const lockedSecs = (ex) => (Number.isFinite(ex.retryAfter) && ex.retryAfter > 0 ? ex.retryAfter : 60);
+  const lockedMsg = (ex) => t("login.locked").replace("{s}", String(lockedSecs(ex)));
   const pw = h("input", { class: "input", type: "password", autocomplete: "current-password", "aria-label": t("login.password"), placeholder: t("login.password") });
   const code = h("input", { class: "input", inputmode: "numeric", autocomplete: "one-time-code", "aria-label": t("login.code"), placeholder: t("login.code") });
   const err = h("div", { class: "err", role: "alert", hidden: !error }, error);
   const label = step === "totp" ? t("login.verify") : t("login.submit");
-  const btn = h("button", { class: "btn primary", type: "submit" }, label);
+  const btn = h("button", { class: "btn primary", type: "submit", disabled: lockedSec > 0 }, label);
   const busy = (on) => { btn.disabled = on; btn.textContent = on ? t("login.wait") : label; btn.setAttribute("aria-busy", String(on)); };
   // Passkey sign-in: only on a device that holds one, and only where the browser can do it.
   const pkBtn = h("button", { class: "btn", type: "button", hidden: true, onclick: async () => {
@@ -66,6 +72,14 @@ function renderLogin(step = "password", error = "") {
       await boot();
     } catch (ex) {
       if (store.get().authed || epoch !== loginEpoch || isCancel(ex)) return;
+      if (isLocked(ex)) {
+        const s = lockedSecs(ex);
+        loginLockedUntil = Date.now() + s * 1000;
+        err.hidden = false; err.textContent = lockedMsg(ex);
+        btn.disabled = true;
+        setTimeout(() => { if (epoch === loginEpoch) { btn.disabled = false; err.hidden = true; } }, s * 1000);
+        return;
+      }
       const bad = /invalid credentials|unauthorized|401/i.test(ex.message);
       if (bad) setLocalPasskey(false);
       err.hidden = false; err.textContent = bad ? t("pk.login.fail") : ex.message;
@@ -74,7 +88,7 @@ function renderLogin(step = "password", error = "") {
   if (step !== "totp" && hasLocalPasskey()) passkeyBlocker().then((b) => { if (b === null && epoch === loginEpoch) pkBtn.hidden = false; }).catch(() => {});
   const form = h("form", { class: "login-card", onsubmit: async (e) => {
     e.preventDefault();
-    if (loginBusy) return;
+    if (loginBusy || Date.now() < loginLockedUntil) return;
     loginBusy = true; busy(true);
     try {
       if (step !== "totp") loginPw = pw.value;
@@ -87,6 +101,7 @@ function renderLogin(step = "password", error = "") {
     } catch (ex) {
       if (store.get().authed || epoch !== loginEpoch) return;
       if (step !== "totp") loginPw = "";
+      if (isLocked(ex)) { renderLogin(step, lockedMsg(ex), lockedSecs(ex)); return; }
       renderLogin(step, /invalid credentials|unauthorized|401|password/i.test(ex.message) ? t(step === "totp" ? "login.wrongcode" : "login.wrong") : ex.message);
     } finally { loginBusy = false; if (epoch === loginEpoch) busy(false); }
   } },
@@ -96,6 +111,12 @@ function renderLogin(step = "password", error = "") {
     btn, pkBtn);
   mount(document.getElementById("root"), h("div", { class: "login" }, form));
   (step === "totp" ? code : pw).focus();
+  if (lockedSec > 0) {
+    // Submit stays disabled for the lockout; redraw a fresh sign-in
+    // form once the wait is over (only if this screen is still current).
+    loginLockedUntil = Date.now() + lockedSec * 1000;
+    setTimeout(() => { if (epoch === loginEpoch) renderLogin(step); }, lockedSec * 1000);
+  }
 }
 
 function sidebar(s) {

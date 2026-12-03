@@ -9,6 +9,9 @@ import upnpTab from "./securityUpnp.js";
 
 let tab = "firewall";
 const fw = { state: null, cfg: null, tls: null, loading: false, at: 0, failAt: 0, dirty: false, applying: false, warnings: [], banIp: "", armed: null };
+// Login protection: separate state + save from the firewall config —
+// these values go to /api/login/settings, never into the firewall apply().
+const lg = { attempts: 12, seconds: 1800, loading: false, saving: false, at: 0 };
 
 const clone = (x) => JSON.parse(JSON.stringify(x ?? null));
 async function load(ctx, force) {
@@ -20,6 +23,14 @@ async function load(ctx, force) {
     fw.state = state; fw.tls = tls; fw.at = Date.now();
     if (!fw.dirty && state && state.config) fw.cfg = clone(state.config);
   } catch (e) { fw.failAt = Date.now(); fw.error = e.message; } finally { fw.loading = false; ctx.touch(); }
+}
+async function loadLogin(ctx) {
+  if (lg.loading || (lg.at && Date.now() - lg.at < 15000)) return;
+  lg.loading = true;
+  try {
+    const s = await api.get("/api/login/settings");
+    lg.attempts = s.lockout_attempts; lg.seconds = s.lockout_seconds; lg.at = Date.now();
+  } catch (e) { lg.error = e.message; } finally { lg.loading = false; ctx.touch(); }
 }
 
 const ruleStr = (r) => {
@@ -33,6 +44,9 @@ const ruleStr = (r) => {
 };
 const field = (label, control, hint) => h("div", { class: "field" }, h("label", {}, label), control, hint ? h("span", { class: "sub" }, hint) : null);
 const nIn = (get, set, min = 0) => h("input", { class: "input", type: "number", min: String(min), step: "any", value: String(get()), oninput: (e) => { set(+e.target.value || 0); fw.dirty = true; } });
+// Same number input, but for the login-protection card: it must NOT mark
+// the firewall dirty (its save is separate, see saveLogin in firewallTab).
+const nInLg = (get, set, min = 0) => h("input", { class: "input", type: "number", min: String(min), step: "any", value: String(get()), oninput: (e) => { set(+e.target.value || 0); } });
 
 function ruleDialog(ctx, idx) {
   const r = idx >= 0 ? { ...fw.cfg.rules[idx] } : { name: "", chain: "forward", action: "deny", src: "", dst: "", protocol: "tcp", src_port: 0, dst_port: 0, log: true };
@@ -70,6 +84,7 @@ function fwdDialog(ctx, idx) {
 
 function firewallTab(ctx) {
   if (Date.now() - fw.failAt > 10000) load(ctx);
+  loadLogin(ctx);
   const st = fw.state;
   if (!st || !fw.cfg) return fw.error && Date.now() - fw.failAt < 10000
     ? h("div", { class: "empty" }, h("b", {}, t("fw.unavail")), h("span", {}, fw.error))
@@ -100,6 +115,16 @@ function firewallTab(ctx) {
   const revert = async () => { try { const r = await api.post("/api/firewall/revert"); fw.dirty = false; toast(r.applied ? t("fw.reverted") : t("fw.revert.fail"), r.applied ? "" : "bad"); await load(ctx, true); } catch (e) { toast(`${t("fw.revert.fail")}: ${e.message}`, "bad"); } };
   const ban = async () => { const ip = fw.banIp.trim(); if (!ip) return; try { await api.post("/api/firewall/ban", { ip, seconds: 1800, reason: "manual" }); fw.banIp = ""; toast(t("fw.banned")); await load(ctx, true); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } };
   const unban = async (ip) => { try { await api.post("/api/firewall/unban", { ip }); await load(ctx, true); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } };
+  // Own save for the login-protection card: POSTs only the two values to
+  // /api/login/settings — never the firewall apply() payload.
+  const saveLogin = async () => {
+    if (lg.saving) return; lg.saving = true; ctx.touch();
+    try {
+      const res = await api.post("/api/login/settings", { lockout_attempts: +lg.attempts || 0, lockout_seconds: +lg.seconds || 0 });
+      lg.attempts = res.lockout_attempts; lg.seconds = res.lockout_seconds; lg.at = Date.now();
+      toast(t("fw.loginprot.saved"));
+    } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } finally { lg.saving = false; ctx.touch(); }
+  };
   const lines = (key, ph) => h("textarea", { class: "input ltr", rows: "5", spellcheck: "false", placeholder: ph, style: { height: "auto", padding: "10px 12px", "font-family": "var(--mono, monospace)" }, oninput: (e) => { c[key] = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean); edit(); } }, (c[key] || []).join("\n"));
 
   const httpsOn = fw.tls && fw.tls.enforced;
@@ -136,6 +161,12 @@ function firewallTab(ctx) {
       row(t("fw.scan"), t("fw.scan.d"), c.scan_detect.enabled !== false, flag(c.scan_detect, "enabled", true)),
       h("div", { class: "form-row" }, field(t("fw.scan.thr"), nIn(() => c.scan_detect.syn_threshold ?? 200, (v) => { c.scan_detect.syn_threshold = v; }, 1)), field(t("fw.ban.sec"), nIn(() => c.scan_detect.ban_seconds ?? 3600, (v) => { c.scan_detect.ban_seconds = v; }, 60))),
       h("div", { style: { "border-top": "1px solid var(--line)", "margin-top": "8px" } }, row(t("fw.geo"), t("fw.geo.d"), c.geo_block === true, flag(c, "geo_block", false)), row(t("fw.wanconf"), t("fw.wanconf.d"), c.wan_confirmed === true, flag(c, "wan_confirmed", false)))),
+
+    h("section", { class: "card c6" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("fw.loginprot")), h("span", { class: "sub" }, t("fw.loginprot.d")))),
+      h("div", { class: "form-row" }, field(t("fw.loginprot.att"), nInLg(() => lg.attempts ?? 12, (v) => { lg.attempts = v; }, 1)), field(t("fw.loginprot.sec"), nInLg(() => lg.seconds ?? 1800, (v) => { lg.seconds = v; }, 60))),
+      h("div", { class: "fa", style: { "margin-top": "14px" } },
+        h("button", { type: "button", class: "btn primary", disabled: lg.saving, onclick: saveLogin }, lg.saving ? t("common.loading") : t("fw.loginprot.save")))),
 
     h("section", { class: "card c6" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("fw.lists")), h("span", { class: "sub" }, t("fw.lists.d")))),

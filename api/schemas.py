@@ -724,6 +724,13 @@ class VpnSettingsUpdate(BaseModel):
     allow_insecure: Optional[bool] = None
 
 
+class LoginSettingsUpdate(BaseModel):
+    """Login-protection settings (Security → Firewall). Bounds keep the
+    lockout usable: at least 1 attempt, 60 s – 24 h lockout."""
+    lockout_attempts: Optional[int] = Field(None, ge=1, le=100)
+    lockout_seconds: Optional[int] = Field(None, ge=60, le=86400)
+
+
 
 
 
