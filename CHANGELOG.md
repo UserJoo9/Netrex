@@ -9,6 +9,7 @@ match it. Release notes are composed from a version's section below.)_
 ## [Unreleased]
 
 Fixed:
+- The DNS & ad blocking tab no longer tries to show thousands of domain rules at once — long rule lists are now split into pages of 50, so the tab stays fast even with very large imported blocklists.
 - Moving the cable to a different gateway network card could stop new devices from getting an address, even while DNS and internet still seemed to work. The gateway now detects the active card and reconnects DHCP and speed limits to it automatically, including after a restart, so devices can join and renew without manual network-file edits.
 
 ## [0.6.0] — 2026-11-27
