@@ -60,6 +60,15 @@ PROBE_TARGET = "https://connectivitycheck.gstatic.com/generate_204"
 # anycast — so a Google-specific egress block cannot false-negative the
 # DNS check, and the check needs no separate 200/body handling.
 DNS_CHECK_TARGET = "https://cp.cloudflare.com/generate_204"
+# Gate 4 tries these probe targets IN ORDER (maintainer fix 2026-12-03):
+# the primary first, then the fallback, before declaring failure. Both
+# attempts share the 30 s verification budget — no budget increase. The
+# fallback host doubles as the gate-5 DNS-through-tunnel target, but gate 4
+# and gate 5 stay separate checks: gate 4 is the transport verdict, gate 5
+# re-resolves the fallback hostname live after the TUN is up. Only the
+# primary is pre-resolved before spawn; the fallback resolves live through
+# the TUN (fresh_dns=True — the same mechanism gate 5 relies on).
+PROBE_TARGETS: tuple[str, ...] = (PROBE_TARGET, DNS_CHECK_TARGET)
 TUN_ADDRESS = "172.19.0.1/30"
 TUN_SOURCE_IP = "172.19.0.1"
 # Total verification budget in seconds (owner-confirmed 30 s); tunable per
@@ -295,9 +304,10 @@ class VpnManager:
             self._config_file = None
 
     async def _clear_persisted_share_settings(self) -> None:
-        """Clear share/auto-connect settings (P0-2 §2.4): a failed connect
-        must not leave stale 'auto-connect to a dead node' settings behind
-        for a later re-connect or boot auto-restore to replay."""
+        """Clear share/auto-connect settings — used ONLY on user-initiated
+        disconnect. A FAILED connect must NOT call this (maintainer
+        override 2026-12-03): the admin's saved setup must survive a
+        temporary outage; only the error state is recorded."""
         await self.db.set_setting("vpn_share_enabled", "0")
         await self.db.set_setting("vpn_share_interface", "")
         await self.db.set_setting("vpn_active_node_id", "")
@@ -313,8 +323,11 @@ class VpnManager:
     async def _fail_connect(self, node: VpnNode | None, check: str,
                             detail: str) -> tuple[bool, str]:
         """Shared failure path for connect(): kill sing-box, STATE_ERROR +
-        last_error naming check + value + node, persist nothing (and clear
-        stale settings). Never sets STATE_CONNECTED."""
+        last_error naming check + value + node, persist nothing new. Never
+        sets STATE_CONNECTED. The admin's saved share/auto-connect settings
+        are KEPT (maintainer override 2026-12-03): a temporary outage must
+        not silently disable the saved setup — only the error state is
+        recorded, so _clear_persisted_share_settings() is NOT called here."""
         server = ""
         node_name = ""
         if node is not None:
@@ -334,7 +347,6 @@ class VpnManager:
         self.state = STATE_ERROR
         self.last_error = msg
         self._append_log(f"[ERROR] {msg}")
-        await self._clear_persisted_share_settings()
         return False, msg
 
     def _tun_interface_up(self) -> bool:
@@ -528,6 +540,40 @@ class VpnManager:
         except Exception as e:
             return False, f"mixed-in probe failed: {e}"
 
+    async def _probe_target_with_retry(self, target: str, deadline: float,
+                                       *, fresh_dns: bool = False,
+                                       ) -> tuple[bool, str]:
+        """One probe target, one attempt + one retry, both capped by the
+        shared verification deadline (which always wins over PROBE_TIMEOUT).
+        Returns (ok, detail); detail always names the target tried."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, (
+                f"verification deadline of {self.verify_budget:g}s expired "
+                f"before tunnel probe to {target}")
+        probe_timeout = max(1.0, min(PROBE_TIMEOUT, remaining))
+        try:
+            ok, detail = await asyncio.wait_for(
+                self._probe_tunnel(target, timeout=probe_timeout,
+                                   fresh_dns=fresh_dns),
+                timeout=max(0.1, deadline - time.monotonic()))
+        except (asyncio.TimeoutError, TimeoutError):
+            return False, (
+                f"no response from {target} in {probe_timeout:g}s "
+                f"(verification deadline {self.verify_budget:g}s)")
+        if not ok and (deadline - time.monotonic()) > 1.0:
+            retry_timeout = max(1.0, min(PROBE_TIMEOUT, deadline - time.monotonic()))
+            try:
+                ok, detail = await asyncio.wait_for(
+                    self._probe_tunnel(target, timeout=retry_timeout,
+                                       fresh_dns=fresh_dns),
+                    timeout=max(0.1, deadline - time.monotonic()))
+            except (asyncio.TimeoutError, TimeoutError):
+                ok, detail = False, (
+                    f"no response from {target} in {retry_timeout:g}s "
+                    f"(verification deadline {self.verify_budget:g}s)")
+        return ok, detail
+
     async def _verify_connection(self, deadline: float) -> tuple[bool, str, str]:
         """Gates 1-5 (§2.3). Returns (ok, failed_check, detail). Every gate
         is capped both by its own per-gate timeout AND by the shared
@@ -553,32 +599,24 @@ class VpnManager:
             return False, "clash-api", (
                 f"Clash control plane http://{self.clash_controller}/connections "
                 "did not answer HTTP 200")
-        # Gate 4: end-to-end TUN-bound probe (the verdict), 10 s + one retry.
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False, "tunnel-probe", (
-                f"verification deadline of {self.verify_budget:g}s expired "
-                "before tunnel probe")
-        probe_timeout = max(1.0, min(PROBE_TIMEOUT, remaining))
-        try:
-            ok, detail = await asyncio.wait_for(
-                self._probe_tunnel(PROBE_TARGET, timeout=probe_timeout),
-                timeout=max(0.1, deadline - time.monotonic()))
-        except (asyncio.TimeoutError, TimeoutError):
-            return False, "tunnel-probe", (
-                f"no response from {PROBE_TARGET} in {probe_timeout:g}s "
-                f"(verification deadline {self.verify_budget:g}s)")
-        if not ok and (deadline - time.monotonic()) > 1.0:
-            retry_timeout = max(1.0, min(PROBE_TIMEOUT, deadline - time.monotonic()))
-            try:
-                ok, detail = await asyncio.wait_for(
-                    self._probe_tunnel(PROBE_TARGET, timeout=retry_timeout),
-                    timeout=max(0.1, deadline - time.monotonic()))
-            except (asyncio.TimeoutError, TimeoutError):
-                ok, detail = False, (
-                    f"no response from {PROBE_TARGET} in {retry_timeout:g}s "
-                    f"(verification deadline {self.verify_budget:g}s)")
+        # Gate 4: end-to-end TUN-bound probe (the verdict), 10 s + one retry
+        # PER TARGET. Targets are tried IN ORDER (PROBE_TARGETS): the
+        # primary first, then the fallback, before declaring failure — all
+        # inside the shared 30 s budget. Only the primary is pre-resolved
+        # before spawn; the fallback resolves live through the TUN
+        # (fresh_dns=True — the same mechanism gate 5 relies on).
+        probe_details: list[str] = []
+        ok = False
+        detail = ""
+        for target in PROBE_TARGETS:
+            ok, detail = await self._probe_target_with_retry(
+                target, deadline, fresh_dns=(target != PROBE_TARGET))
+            if ok:
+                break
+            probe_details.append(detail)
         if not ok:
+            detail = ("tunnel probe failed for all targets tried "
+                      f"({'; '.join(probe_details)})")
             # Diagnostic split (not a gate): mixed-in probe names the failure.
             if deadline - time.monotonic() > 0.5:
                 diag_timeout = max(1.0, min(PROBE_TIMEOUT, deadline - time.monotonic()))
@@ -626,7 +664,7 @@ class VpnManager:
         (P0-2 §2.3): pinning, process alive, TUN up, Clash reachable,
         TUN-bound end-to-end probe, DNS through the tunnel. Any failure
         kills sing-box, sets STATE_ERROR + last_error naming the check,
-        clears stale share settings and returns (False, msg).
+        keeps the saved share/auto-connect settings and returns (False, msg).
 
         The verification deadline starts HERE, at connect() entry, so
         gate 0 (pinning), config validation and probe-target pre-resolve
@@ -893,8 +931,8 @@ class VpnManager:
         """Schedule an auto-reconnect after a previously-verified tunnel
         drops (P0-2 §2.5), with backoff (3 s, doubling, max 60 s) and a cap
         (5 attempts). Never scheduled after a verification failure: the
-        task re-checks the (cleared-on-failure) vpn_auto_connect setting,
-        and _reconnect_attempts is only reset by a verified connect."""
+        task re-checks the vpn_auto_connect setting, and
+        _reconnect_attempts is only reset by a verified connect."""
         if not was_verified:
             return
         if self._reconnect_task and not self._reconnect_task.done():
