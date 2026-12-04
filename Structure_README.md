@@ -2348,6 +2348,7 @@ QuotaManager/
 │   ├── flows.py              # FlowSampler: conntrack byte deltas -> per-device top remote destinations
 │   │                         #   (+ dnsmasq reply IP->name cache, off-thread reverse DNS)
 │   ├── ipv6_probe.py         # Ipv6Probe: ISP IPv6 reachability probe (600 s, hysteresis)
+│   ├── power_policy.py       # app-owned no-sleep policy: masks sleep targets + logind drop-in (engine.prevent_sleep)
 │   ├── ipv6_setup.py         # app-owned IPv6 host config: dnsmasq RA fragment, sysctl fragment,
 │   │                         #   box-DNS fix (nmcli), dnsmasq rollback, kill-switch
 │   ├── topology.py           # WAN-topology detection: is ppp0 up (for the WAN tab)?
@@ -2404,6 +2405,7 @@ QuotaManager/
     ├── test_tailscale.py     # Tailscale status/states/install/connect, API routes, firewall rule
     ├── test_new_ui.py        # dashboard at /, /ui/ redirect, no inline script/external URL, AR/EN key parity
     ├── test_flows.py         # live-traffic destination naming (DNS names, RDAP owners)
+    ├── test_power_policy.py  # no-sleep self-heal (idempotent, same drop-in as the setup script)
     ├── test_ipv6_setup.py    # dual-stack host setup (SLAAC/DHCPv6 on a ULA, NAT66)
     ├── test_ipv6_probe.py    # IPv6 reachability probe + fallback state
     ├── test_startup_health.py# startup self-heal (NAT table, sysctl forwarding, nftables config)
@@ -2682,3 +2684,16 @@ flag) and subtracted in `get_period_usage*`, `get_usage_before_and_on` and
 `get_user_usage_on`, so the GB added later is never eaten by it. Reports still show
 the real usage. Switch: setting `free_when_exhausted` (`/api/free-mode`, Quota page);
 the transition is logged as an event.
+
+### Keeping the gateway awake (`quota/power_policy.py`)
+
+A suspended gateway takes the internet down for everyone and stops all accounting; the
+default logind policy suspends a laptop on lid close. In Dec 2026 a real gateway slept for
+about five days (no DHCP/DNS log, no usage rows, `logrotate.timer` catching up on wake).
+`ensure_no_sleep()` runs from `_startup_self_heal` (so on every start/update, with no manual
+step): it masks `sleep/suspend/hibernate/hybrid-sleep.target` and writes
+`/etc/systemd/logind.conf.d/netrex-nosleep.conf` (lid/suspend keys/IdleAction = ignore), then
+HUPs `systemd-logind` (never `restart`, which can end login sessions). It is idempotent (a
+second run changes nothing), never raises, and skips hosts without systemd. The setup script
+writes the identical drop-in (`tests/test_power_policy.py` keeps them in sync). Opt out with
+`engine.prevent_sleep: false` in `config.yaml`.
