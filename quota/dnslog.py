@@ -54,6 +54,12 @@ MINUTE_FMT = "%Y-%m-%d %H:%M"
 #: A copytruncate NUL hole reads as one giant line; cap the partial-line buffer
 #: so a hole can't balloon memory. Reset, not kept, once exceeded.
 MAX_PARTIAL_LINE = 1024 * 1024
+#: Bad-line log summaries: one warning per this many bad lines in a pass
+#: (the first bad line still logs a full traceback). A corrupt log used to
+#: emit one traceback per bad line and could flood the journal — now the
+#: volume is ~1 traceback + 1 summary per 100 bad lines, while error_count
+#: still counts every bad line.
+BAD_LINE_SUMMARY_EVERY = 100
 
 
 class ParsedQuery(NamedTuple):
@@ -271,6 +277,13 @@ class DnslogTailer:
             return
         lines = self._partial.split("\n")
         self._partial = lines.pop()  # trailing partial line, kept for next pass
+        # Bad-line logging is BOUNDED (maintainer review, PR #81): a corrupt
+        # log used to emit one full traceback per bad line. Now the first bad
+        # line of a pass logs the traceback, every 100th logs a one-line
+        # summary, and the pass ends with a final summary when the count is
+        # not a multiple of 100 — while _note_error still counts every line.
+        bad_lines = 0
+        last_bad_error = ""
         for line in lines:
             try:
                 record_dns_reply(line)   # IP -> name cache for the Live-traffic destinations
@@ -283,10 +296,21 @@ class DnslogTailer:
                             "events (bounded loss, DNS unaffected)")
                 return
             except Exception as exc:  # noqa: BLE001 - one bad line must
-                # never kill the pass: log it (domain/IP only — DNS lines
-                # carry no secrets), count it, and keep reading the rest.
+                # never kill the pass: count it (domain/IP only — DNS lines
+                # carry no secrets) and keep reading the rest.
                 self._note_error(exc)
-                log.exception("dnslog tail: skipping bad line %r", line[:120])
+                bad_lines += 1
+                last_bad_error = f"{type(exc).__name__}: {exc}"
+                if bad_lines == 1:
+                    log.exception("dnslog tail: skipping bad line %r",
+                                  line[:120])
+                elif bad_lines % BAD_LINE_SUMMARY_EVERY == 0:
+                    log.warning("dnslog tail: skipped %d bad lines so far in "
+                                "this pass (last: %s)",
+                                bad_lines, last_bad_error)
+        if bad_lines and bad_lines % BAD_LINE_SUMMARY_EVERY != 0:
+            log.warning("dnslog tail: skipped %d bad lines in this pass "
+                        "(last: %s)", bad_lines, last_bad_error)
 
     # -- consumption --------------------------------------------------------
 

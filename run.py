@@ -393,6 +393,11 @@ class Gateway:
         self._dns_cursor_dirty: bool = False
         #: monotonic clock of the last watchdog warning (rate-limit: 15 min)
         self._dns_last_warn_at = 0.0
+        #: monotonic clock of the last tailer-restart log line (rate-limit:
+        #: 15 min, same interval as the watchdog) — the restart itself is
+        #: attempted on every tick while the thread is dead; only the log
+        #: line is throttled, so a flap-dying thread cannot flood the journal
+        self._dns_last_restart_log_at = 0.0
         #: monotonic clock of gateway construction — the watchdog only
         #: calls a never-wrote writer stale once this age passes (a fresh
         #: boot with no traffic yet is not a failure)
@@ -2024,6 +2029,27 @@ class Gateway:
             except Exception:  # noqa: BLE001 - never let a rogue scan stall a tick
                 log.exception("rogue scan failed")
 
+        # 1d0. Revive a dead tailer (maintainer review, PR #81): start() is
+        #     only called at startup, so a thread that died on its own left
+        #     the writer dead forever. The tick restarts it whenever health()
+        #     reports the thread dead — the restart itself is attempted on
+        #     every tick, only the log line is rate-limited (a flap-dying
+        #     thread must not flood the journal). A failed restart never
+        #     breaks the tick.
+        if self.dnslog is not None and not self.dnslog.health()["running"]:
+            try:
+                self.dnslog.start()
+            except Exception:  # noqa: BLE001 - a failed restart must not stall a tick
+                now = time.monotonic()
+                if now - self._dns_last_restart_log_at >= self.DNS_WARN_INTERVAL_SEC:
+                    self._dns_last_restart_log_at = now
+                    log.exception("dns history tailer restart failed")
+            else:
+                now = time.monotonic()
+                if now - self._dns_last_restart_log_at >= self.DNS_WARN_INTERVAL_SEC:
+                    self._dns_last_restart_log_at = now
+                    log.warning("dns history tailer was not running; "
+                                "restarted it")
         # 1d. Drain dnsmasq's query log into per-device DNS history (the
         #     tailer thread did the file I/O; this only drains its queue).
         if self.dnslog is not None and self.dnslog.running:

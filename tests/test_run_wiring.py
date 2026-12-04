@@ -3375,6 +3375,95 @@ def test_dns_history_tick_keeps_events_on_upsert_failure(tmp_path,
 
 
 # ---------------------------------------------------------------------------
+# Maintainer review fixes (2026-12-04, UserJoo9 on PR #81):
+# (1) the tick must restart a dead tailer when health() reports it dead.
+# (RED: these fail on the rebased base — start() is only called at startup.)
+# ---------------------------------------------------------------------------
+
+def test_maintenance_tick_restarts_dead_tailer(tmp_path, monkeypatch):
+    """A tailer whose thread died is revived by the NEXT maintenance tick —
+    no gateway restart, and DNS rows land again on the following ticks."""
+    import time as _time
+
+    import quota.dnslog as _dnslog_mod
+
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        dev_id = _seed_dns_device(gw, loop)
+        # kill the thread: a BaseException in record_dns_reply escapes every
+        # guard (same trick as test_tailer_restartable_after_thread_exit)
+        original_record = _dnslog_mod.record_dns_reply
+
+        def _always_raise(line):
+            raise KeyboardInterrupt("boom: poison line")
+
+        monkeypatch.setattr("quota.dnslog.record_dns_reply", _always_raise)
+        _queue_dns_query(logf, domain="poison.com")
+        deadline = _time.monotonic() + 5
+        while gw.dnslog._thread is not None \
+                and gw.dnslog._thread.is_alive() \
+                and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert gw.dnslog._thread is not None \
+            and not gw.dnslog._thread.is_alive(), \
+            "setup failed: thread did not die"
+        assert gw.dnslog.running is False
+        assert gw.dnslog.health()["running"] is False
+        # the poison is gone: restore the real recorder, then ONE tick
+        monkeypatch.setattr("quota.dnslog.record_dns_reply",
+                            original_record)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert gw.dnslog.running is True, \
+            "the tick did not restart the dead tailer"
+        assert gw.dnslog._thread is not None \
+            and gw.dnslog._thread.is_alive()
+        # revival is real: a fresh query lands in dns_history on the next tick
+        _queue_dns_query(logf)
+        loop.run_until_complete(gw._maintenance_tick())
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] >= 1, "no DNS row landed after the revival"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_maintenance_tick_survives_restart_failure(tmp_path, monkeypatch):
+    """A restart that itself raises must not break the tick."""
+    import time as _time
+
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        def _always_raise(line):
+            raise KeyboardInterrupt("boom: poison line")
+
+        monkeypatch.setattr("quota.dnslog.record_dns_reply", _always_raise)
+        _queue_dns_query(logf, domain="poison.com")
+        deadline = _time.monotonic() + 5
+        while gw.dnslog._thread is not None \
+                and gw.dnslog._thread.is_alive() \
+                and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert gw.dnslog._thread is not None \
+            and not gw.dnslog._thread.is_alive(), \
+            "setup failed: thread did not die"
+
+        calls: list[bool] = []
+
+        def _boom():
+            calls.append(True)
+            raise RuntimeError("thread spawn down")
+
+        monkeypatch.setattr(gw.dnslog, "start", _boom)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert calls, "the tick never attempted to restart the dead tailer"
+        assert gw.dnslog.running is False, "setup failed: tailer came back"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+# ---------------------------------------------------------------------------
 # P1-9a review fixes (independent review of Phase 1).
 # ---------------------------------------------------------------------------
 

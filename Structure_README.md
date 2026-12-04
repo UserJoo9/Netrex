@@ -352,6 +352,26 @@ observable instead of silent:
   unknown (no `dnslog` in the payload), disabled, running with a fresh
   write, or running with no write yet and no error (fresh boot) all render
   nothing.
+- **Maintainer review fixes (2026-12-04, PR #81).** (1) Tick restarts a dead
+  tailer: new step 1d0 in `_maintenance_tick`, immediately before the 1d
+  drain guard — when `health()["running"]` is false and the tailer exists,
+  the tick calls `start()` (already restartable: clears a dead thread + the
+  stop event) inside try/except, so a restart failure never breaks the
+  tick. The restart is attempted on every tick while dead; only the log
+  line is rate-limited to once per 15 min (`_dns_last_restart_log_at`,
+  same interval as the watchdog), so a flap-dying thread cannot flood the
+  journal. The 5-min-stale watchdog and the Insights banner are unchanged;
+  a tailer that was never built (`dnslog is None`) is NOT rebuilt here.
+  (2) Bounded bad-line logging: in `_read_pass` the per-line
+  `log.exception` is now bounded by counting — the first bad line of a
+  pass logs the full traceback, every 100th bad line
+  (`BAD_LINE_SUMMARY_EVERY = 100`) logs a one-line warning summary (count
+  so far + last error, no traceback), and the pass ends with a final
+  warning summary when the count is not a multiple of 100. `error_count`
+  still increments for EVERY bad line — only the log volume is bounded:
+  a pass with K bad lines emits at most 1 traceback + ceil(K/100)
+  summaries. The `_loop` per-pass `log.exception` is untouched (at most
+  once per pass, not per line).
 - **Honest limit.** The exact live root cause of the 2026-11-29 ~13:08 stop
   is UNKNOWN without live checks on the owner's gateway box (service status
   and journal, disk/mount, dnsmasq status + query log + the
