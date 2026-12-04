@@ -667,6 +667,34 @@ def test_monitor_demotes_connected_when_clash_api_down(tmp_path, monkeypatch):
         _phase2_cleanup(loop, mgr)
 
 
+def test_monitor_demotes_connected_when_clash_payload_malformed(tmp_path, monkeypatch):
+    """L-80-1: a 200 response with a malformed Clash payload (non-numeric
+    downloadTotal -> int() raises inside _process_clash_data) must count as
+    a Clash miss, not loop forever with the miss counter frozen — after 3
+    bad polls the tunnel demotes to ERROR."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+    try:
+        with _FakeClash() as clash:
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is True
+            assert mgr.state == "connected"
+            clash.payload = {"downloadTotal": "not-a-number", "uploadTotal": 0, "connections": []}
+            demoted = False
+            for _ in range(80):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                if mgr.state == "error":
+                    demoted = True
+                    break
+            assert demoted, "monitor did not demote CONNECTED after 3 malformed Clash payloads"
+            assert mgr.last_error, "demotion must set last_error"
+            assert "Clash" in mgr.last_error
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
 def test_tcp_ping_is_not_verification(tmp_path, monkeypatch):
     """A reachable TCP port (what the Ping button measures) is reachability,
     not a working tunnel: probe failure still means not Connected."""
@@ -717,6 +745,33 @@ def test_failed_connect_keeps_saved_settings(tmp_path, monkeypatch):
             assert loop.run_until_complete(database.get_setting("vpn_share_enabled", "0")) == "1"
             assert loop.run_until_complete(database.get_setting("vpn_active_node_id", "")) == str(node.id)
             assert loop.run_until_complete(database.get_setting("vpn_share_interface", "")) == "quota-vpn"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_persist_failure_reports_persist_not_spawn(tmp_path, monkeypatch):
+    """L-80-3: a DB failure while persisting share settings after a verified
+    tunnel must be reported as check 'persist' — not mislabelled 'spawn' /
+    'Launch failed' — and the state must be ERROR, never CONNECTED (fail
+    closed: sing-box killed, no CONNECTED with unwritten settings)."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_ok
+    mgr._probe_mixed_in = _phase2_probe_ok
+
+    async def _failing_set_setting(*args, **kwargs):
+        raise RuntimeError("simulated DB failure during persist")
+
+    try:
+        with _FakeClash():
+            mgr.db.set_setting = _failing_set_setting
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert mgr.state == "error"
+            assert "persist" in mgr.last_error, mgr.last_error
+            assert "spawn" not in mgr.last_error, mgr.last_error
+            assert "Launch failed" not in mgr.last_error, mgr.last_error
+            assert mgr._proc is None, "sing-box must be killed on persist failure"
     finally:
         _phase2_cleanup(loop, mgr)
 
@@ -1064,14 +1119,9 @@ def test_diagnostic_split_names_tun_vs_outbound(tmp_path, monkeypatch):
 
 # --- T4: unit tests for the real probe code (no TUN required) ---------------
 
-def _fix_local_tls_server(tmp_path, status=204):
-    """Local TLS server on 127.0.0.1 answering `status` for /generate_204.
-
-    The leaf cert is signed by a test CA (created here) and carries SAN
-    localhost / 127.0.0.1. Returns (server, port, ca_cert_file): tests point
-    SSL_CERT_FILE at the CA file so the client's default context trusts
-    the chain — certificate verification stays ON throughout (nothing is
-    disabled to make the test pass)."""
+def _fix_local_tls_certs(tmp_path):
+    """Generate a test CA + localhost leaf cert; return
+    (cert_file, key_file, ca_file). Shared by the TLS probe fixtures."""
     import datetime as _dt
     import ipaddress as _ip
     from cryptography import x509 as _x509
@@ -1123,6 +1173,18 @@ def _fix_local_tls_server(tmp_path, status=204):
     key_file = tmp_path / "key.pem"
     _write_cert(cert_file, leaf_cert)
     _write_key(key_file, leaf_key)
+    return cert_file, key_file, ca_file
+
+
+def _fix_local_tls_server(tmp_path, status=204):
+    """Local TLS server on 127.0.0.1 answering `status` for /generate_204.
+
+    The leaf cert is signed by a test CA (created here) and carries SAN
+    localhost / 127.0.0.1. Returns (server, port, ca_cert_file): tests point
+    SSL_CERT_FILE at the CA file so the client's default context trusts
+    the chain — certificate verification stays ON throughout (nothing is
+    disabled to make the test pass)."""
+    cert_file, key_file, ca_file = _fix_local_tls_certs(tmp_path)
 
     class Handler(_BaseHTTPRequestHandler):
         def do_GET(self):
@@ -1140,6 +1202,44 @@ def _fix_local_tls_server(tmp_path, status=204):
     thread = _threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     return srv, srv.server_address[1], ca_file
+
+
+def _fix_local_tls_server_split_status(tmp_path):
+    """Raw TLS server that sends the 204 status line split across two
+    packets: b"HTTP/1.1 20" first, then (after a short delay) the rest of
+    the headers. Returns (server_socket, port, ca_cert_file). The caller
+    must close the socket; the accept thread is a daemon."""
+    cert_file, key_file, ca_file = _fix_local_tls_certs(tmp_path)
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert_file), str(key_file))
+    raw = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    raw.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    raw.bind(("127.0.0.1", 0))
+    raw.listen(5)
+    port = raw.getsockname()[1]
+    srv = ctx.wrap_socket(raw, server_side=True)
+
+    def _serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(4096)  # read the request
+                conn.sendall(b"HTTP/1.1 20")
+                _time.sleep(0.1)
+                conn.sendall(b"4 No Content\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    _threading.Thread(target=_serve, daemon=True).start()
+    return srv, port, ca_file
 
 
 def test_probe_tunnel_socket_against_local_tls_server(tmp_path, monkeypatch):
@@ -1182,6 +1282,27 @@ def test_probe_tunnel_socket_rejects_wrong_status(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+        _phase2_cleanup(loop, mgr)
+
+
+def test_probe_tunnel_socket_status_line_split_across_packets(tmp_path, monkeypatch):
+    """L-80-2: the socket probe must keep reading until the header block
+    is complete — a 204 status line split across two packets (b"HTTP/1.1 20"
+    then the rest) must still parse as 204, not fail with a spurious
+    'unexpected HTTP status'."""
+    loop = _phase2_loop()
+    database = _db2.Database(tmp_path / "tls-split.db")
+    loop.run_until_complete(database.connect())
+    mgr = _VpnManager(db=database)
+    monkeypatch.setattr(_vm, "TUN_SOURCE_IP", "127.0.0.1")
+    srv, port, ca_file = _fix_local_tls_server_split_status(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    try:
+        ok, detail = mgr._probe_tunnel_sync(f"https://localhost:{port}/generate_204", 5.0)
+        assert ok is True, detail
+        assert detail == "HTTP 204"
+    finally:
+        srv.close()
         _phase2_cleanup(loop, mgr)
 
 
