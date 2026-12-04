@@ -34,10 +34,14 @@ Safe apply
 ``apply`` first runs :meth:`FirewallManager.sanitize`, which refuses configs
 that could lock the admin out (a deny rule matching the client subnet / the
 box's own IPs), snapshots the current ruleset + config (``data/firewall_snapshots``
-+ the ``firewall_last_good`` DB setting), programs the new rules, then starts a
-watchdog that re-verifies the ruleset invariant after ``watchdog_seconds`` and
-**auto-reverts** to the last-good config if it failed. Every ban (brute-force,
-port-scan, manual) lands in ``@fw_bans`` with a kernel timeout and a DB event.
++ the ``firewall_last_good`` / ``firewall_prev_good`` DB settings), programs
+the new rules, then starts a watchdog that re-verifies the ruleset invariant
+after ``watchdog_seconds`` and **auto-reverts** to the pre-apply config if it
+failed. ``firewall_last_good`` is the config that JUST applied (the fallback
+a poisoned stored config boots onto); ``firewall_prev_good`` is the config in
+force before it — the one-step undo, read only by the watchdog and manual
+Revert. Every ban (brute-force, port-scan, manual) lands in ``@fw_bans`` with
+a kernel timeout and a DB event.
 
 Like the packet engine, this module degrades gracefully: no ``nft``/no root =>
 ``available`` becomes False and every kernel op is a no-op. The command runner
@@ -772,6 +776,12 @@ class FirewallManager:
         self._config: dict[str, Any] = config_to_dict(
             getattr(cfg, "firewall", None) or FirewallConfig())
         self._last_good: dict[str, Any] | None = None
+        #: Config in force immediately BEFORE the last successful apply —
+        #: the one-step undo target (DB setting ``firewall_prev_good``).
+        #: Only the watchdog auto-revert and manual Revert read it;
+        #: ``firewall_last_good`` is the config that JUST applied (the
+        #: quarantine fallback), never the undo target (M-88-1).
+        self._prev_good: dict[str, Any] | None = None
         #: Quarantine record once a poisoned stored config was found (see
         #: load_config): {reason, fields, values, backup, backup_file}.
         #: Set once per process; a quarantined config is never retried.
@@ -907,10 +917,15 @@ class FirewallManager:
         self._config = _merge_defaults(clean)
         return self._config
 
-    async def _load_last_good(self) -> dict[str, Any] | None:
-        """The stored last-good config when present AND valid, else None."""
+    async def _load_stored_good(self, setting: str,
+                                memory: dict[str, Any] | None
+                                ) -> dict[str, Any] | None:
+        """The stored good config under ``setting`` when present AND valid,
+        else None. The DB value is authoritative when valid; otherwise the
+        in-memory copy is tried (a stored candidate is never applied
+        unvalidated — L-88-2)."""
         if self._db is not None:
-            raw = await self._db.get_setting("firewall_last_good", "")
+            raw = await self._db.get_setting(setting, "")
             if raw:
                 try:
                     good = json.loads(raw)
@@ -918,10 +933,73 @@ class FirewallManager:
                     good = None
                 if isinstance(good, dict) and not validate_config(good):
                     return good
-        if self._last_good is not None \
-                and not validate_config(self._last_good):
-            return self._last_good
+        if memory is not None and not validate_config(memory):
+            return memory
         return None
+
+    async def _load_last_good(self) -> dict[str, Any] | None:
+        """The stored last-good config when present AND valid, else None.
+
+        Last-good is the config that JUST applied successfully — the
+        quarantine fallback — NOT the config before it (M-88-1)."""
+        return await self._load_stored_good("firewall_last_good",
+                                            self._last_good)
+
+    async def _load_prev_good(self) -> dict[str, Any] | None:
+        """The stored pre-apply config when present AND valid, else None.
+
+        Prev-good is the one-step undo target: the config in force
+        immediately before the last successful apply. Only the watchdog
+        auto-revert and manual Revert read it (M-88-1)."""
+        return await self._load_stored_good("firewall_prev_good",
+                                            self._prev_good)
+
+    async def _store_rollback_pair(
+            self, last_good: dict[str, Any],
+            prev_good: dict[str, Any] | None) -> None:
+        """Persist the (last-good, prev-good) pair — DB + in-memory.
+
+        ``last_good`` is the config that just applied (quarantine
+        fallback); ``prev_good`` is the config in force before it (the
+        one-step undo). ``prev_good=None`` clears the undo (a Revert
+        consumes it, so a second Revert cannot toggle back)."""
+        self._last_good = last_good
+        self._prev_good = prev_good
+        if self._db is not None:
+            await self._db.set_setting(
+                "firewall_last_good", json.dumps(last_good, sort_keys=True))
+            if prev_good is None:
+                await self._db.delete_setting("firewall_prev_good")
+            else:
+                await self._db.set_setting(
+                    "firewall_prev_good",
+                    json.dumps(prev_good, sort_keys=True))
+
+    async def _stored_rollback_errors(self) -> list[dict[str, str]]:
+        """Validation errors in the stored rollback targets (prev-good
+        then last-good), for the revert-failure path — ``[]`` when
+        nothing (parseable) is stored."""
+        errors: list[dict[str, str]] = []
+        if self._db is None:
+            return errors
+        seen: set[tuple[str, str, str]] = set()
+        for setting in ("firewall_prev_good", "firewall_last_good"):
+            raw = await self._db.get_setting(setting, "")
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                errors.append({"field": setting, "value": "(unparseable)",
+                               "reason": "invalid"})
+                continue
+            if isinstance(data, dict):
+                for e in validate_config(data):
+                    key = (e["field"], e["value"], e["reason"])
+                    if key not in seen:
+                        seen.add(key)
+                        errors.append(e)
+        return errors
 
     async def _quarantine_poison(self, data: dict[str, Any],
                                  errors: list[dict[str, str]]) -> dict[str, Any]:
@@ -1441,12 +1519,16 @@ class FirewallManager:
 
         Order is the fix (P0-1): nothing is written to disk until the kernel
         has accepted the new ruleset. A failed apply leaves the DB setting,
-        the mirror file, the in-memory master and ``firewall_last_good`` all
-        on the previous-good config. The previous good config is preserved
-        as ``firewall_last_good`` (DB) and the pre-apply ruleset snapshot
+        the mirror file, the in-memory master, ``firewall_last_good`` and
+        ``firewall_prev_good`` all untouched. On success the NEWLY APPLIED
+        config becomes ``firewall_last_good`` (the quarantine fallback) and
+        the config in force BEFORE this apply becomes ``firewall_prev_good``
+        (the one-step undo, read only by the watchdog auto-revert and
+        manual Revert — M-88-1). The previous good config is preserved as
+        ``firewall_prev_good`` (DB) and the pre-apply ruleset snapshot
         lands in ``data/firewall_snapshots/``. A watchdog task re-verifies
         reachability after ``watchdog_seconds`` and auto-reverts to the
-        last-good config on failure.
+        pre-apply config on failure.
         """
         # Validation is the gate: an IPv6 value or a bad numeric guard is
         # rejected BEFORE anything is persisted or any nft call runs (P0-1).
@@ -1483,12 +1565,11 @@ class FirewallManager:
                 return {"ok": False, "applied": False,
                         "error": self._last_error, "warnings": warnings}
             await self._write_config(merged)
-            if previous_good is not None:
-                self._last_good = previous_good
-                if self._db is not None:
-                    await self._db.set_setting(
-                        "firewall_last_good",
-                        json.dumps(previous_good, sort_keys=True))
+            # Disabling is an apply too: last-good becomes the disabled
+            # config, prev-good the enabled one it replaced (M-88-1).
+            # No known prior config (first apply since boot with an empty
+            # master) clears the undo rather than keeping a stale one.
+            await self._store_rollback_pair(merged, previous_good)
             await self._event(f"FW: firewall disabled ({reason})", "warn")
             return {"ok": True, "applied": True, "warnings": warnings}
 
@@ -1497,6 +1578,8 @@ class FirewallManager:
         # failed watchdog must restore the previous working rules — NOT the
         # just-applied ones that locked the admin out (the naive "last good =
         # what I just applied" would revert to the same broken ruleset).
+        # That pre-apply config is kept under firewall_prev_good; the
+        # newly applied config itself becomes firewall_last_good (M-88-1).
         if previous_good is None:
             previous_good = self._last_good or merged
         ok = await asyncio.to_thread(self.apply, merged)
@@ -1505,12 +1588,10 @@ class FirewallManager:
             return {"ok": False, "applied": False,
                     "error": self._last_error, "warnings": warnings}
         # Persist-on-success only: the applied config becomes the stored
-        # master, and the PREVIOUS config becomes last-good.
+        # master, the newly applied config becomes last-good (quarantine
+        # fallback), and the PREVIOUS config becomes prev-good (undo).
         await self._write_config(merged)
-        self._last_good = previous_good
-        if self._db is not None:
-            await self._db.set_setting("firewall_last_good",
-                                       json.dumps(previous_good, sort_keys=True))
+        await self._store_rollback_pair(merged, previous_good)
         await self._event(f"FW: rules applied ({reason}, {self.topology} mode)", "info")
 
         watchdog = max(1, int(merged.get("watchdog_seconds", DEFAULT_WATCHDOG_SEC)))
@@ -1522,17 +1603,37 @@ class FirewallManager:
                 "warnings": warnings}
 
     async def revert_last_good(self) -> dict[str, Any]:
-        """Re-apply the stored last-good config (manual / watchdog rollback)."""
-        good: dict[str, Any] | None = None
-        if self._db is not None:
-            raw = await self._db.get_setting("firewall_last_good", "")
-            if raw:
-                try:
-                    good = json.loads(raw)
-                except ValueError:
-                    good = None
+        """Re-apply the pre-apply config (manual / watchdog rollback).
+
+        The rollback target is ``firewall_prev_good`` — the config in force
+        immediately before the last successful apply — loaded through the
+        validating loader, never raw from the DB (L-88-2). When no
+        prev-good was ever recorded (e.g. upgraded mid-flight), fall back
+        to ``firewall_last_good``. When a stored rollback target exists
+        but fails validation, fail naming the fields instead of applying
+        anything. When nothing is stored at all, re-apply the current
+        config (a no-op on a fresh box).
+        On success the reverted config becomes the new last-good (a
+        quarantine boot must never resurrect the config just reverted
+        away from) and the undo is consumed, so a second Revert cannot
+        toggle back to it (M-88-1)."""
+        good: dict[str, Any] | None = await self._load_prev_good()
         if good is None:
-            good = self._last_good or self._config
+            good = await self._load_last_good()
+        if good is None:
+            errors = await self._stored_rollback_errors()
+            if errors:
+                reason = "; ".join(
+                    f"{e['field']}: '{e['value']}' is not valid"
+                    for e in errors)
+                await self._event(
+                    "FW: revert failed — stored rollback config is "
+                    f"invalid ({reason})", "error")
+                return {"ok": False, "applied": False,
+                        "error": "stored rollback config is invalid: "
+                                 f"{reason}",
+                        "errors": errors}
+            good = self._config
         if not good.get("enabled", True):
             good = {**good, "enabled": True}
         ok = await asyncio.to_thread(self.apply, good)
@@ -1541,10 +1642,14 @@ class FirewallManager:
             return {"ok": False, "applied": False, "error": self._last_error}
         # The reverted rules become the stored config too, otherwise the next
         # restart (reconcile) would bring the reverted-away rules back.
+        persisted = good
         try:
-            await self.persist_config(good)
+            persisted = await self.persist_config(good)
         except Exception:  # noqa: BLE001 — the kernel is already reverted
             log.exception("firewall: could not persist the reverted config")
+        # The reverted config is now the config in force: it becomes the
+        # last-good, and the undo is consumed (M-88-1).
+        await self._store_rollback_pair(persisted, None)
         await self._event("FW: reverted to last-good firewall config", "warn")
         return {"ok": True, "applied": True}
 

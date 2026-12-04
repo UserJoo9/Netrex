@@ -652,6 +652,66 @@ def test_revert_goes_back_one_step_not_to_the_first_apply(env):
     assert "1111" in joined and "2222" not in joined, "must return to the config before the last apply"
 
 
+def test_last_good_is_the_newly_applied_config(env):
+    """M-88-1: ``firewall_last_good`` is the config that JUST applied (the
+    quarantine fallback), NOT the config before it — the pre-apply config
+    lives under ``firewall_prev_good`` instead, and only the watchdog /
+    manual Revert (one-step undo) reads it."""
+    r1 = {"name": "one", "chain": "forward", "action": "deny", "protocol": "tcp", "dst_port": 1111}
+    r2 = {"name": "two", "chain": "forward", "action": "deny", "protocol": "tcp", "dst_port": 2222}
+    _run(env.fw.safe_apply(_base_cfg(rules=[r1]), reason="first"))
+    _run(env.fw.safe_apply(_base_cfg(rules=[r1, r2]), reason="second"))
+    last_raw = _run(env.db.get_setting("firewall_last_good"))
+    prev_raw = _run(env.db.get_setting("firewall_prev_good"))
+    assert prev_raw != "", "pre-apply config must be kept under firewall_prev_good"
+    last = json.loads(last_raw)
+    prev = json.loads(prev_raw)
+    assert [r["name"] for r in last["rules"]] == ["one", "two"], \
+        "last-good must be the newly applied config, not the one before it"
+    assert [r["name"] for r in prev["rules"]] == ["one"]
+    assert [r["name"] for r in env.fw._last_good["rules"]] == ["one", "two"]
+    assert [r["name"] for r in env.fw._prev_good["rules"]] == ["one"]
+
+
+def test_disabled_apply_updates_last_good_and_prev_good(env):
+    """M-88-1, disabled branch: disabling the firewall is also an apply —
+    last-good becomes the disabled config, prev-good the enabled one."""
+    r1 = {"name": "one", "chain": "forward", "action": "deny", "protocol": "tcp", "dst_port": 1111}
+    _run(env.fw.safe_apply(_base_cfg(rules=[r1]), reason="enabled"))
+    result = _run(env.fw.safe_apply(_base_cfg(rules=[r1], enabled=False),
+                                    reason="disabled"))
+    assert result["ok"] and result["applied"]
+    last = json.loads(_run(env.db.get_setting("firewall_last_good")))
+    prev = json.loads(_run(env.db.get_setting("firewall_prev_good")))
+    assert last["enabled"] is False
+    assert [r["name"] for r in prev["rules"]] == ["one"]
+    assert prev["enabled"] is True
+
+
+def test_revert_uses_prev_good_and_consumes_the_undo(env):
+    """M-88-1: Revert applies ``firewall_prev_good``; afterwards the
+    reverted config becomes the new last-good (a quarantine boot must
+    never resurrect the config just reverted away from) and the undo is
+    consumed, so a second Revert is a no-op, not a toggle back."""
+    r1 = {"name": "one", "chain": "forward", "action": "deny", "protocol": "tcp", "dst_port": 1111}
+    r2 = {"name": "two", "chain": "forward", "action": "deny", "protocol": "tcp", "dst_port": 2222}
+    _run(env.fw.safe_apply(_base_cfg(rules=[r1]), reason="a"))
+    _run(env.fw.safe_apply(_base_cfg(rules=[r1, r2]), reason="b"))
+    _run(env.fw.revert_last_good())
+    joined = "\n".join(env.fake.rules)
+    assert "1111" in joined and "2222" not in joined, "must return to the config before the last apply"
+    last = json.loads(_run(env.db.get_setting("firewall_last_good")))
+    assert [r["name"] for r in last["rules"]] == ["one"], \
+        "the reverted config is now the last-good"
+    assert _run(env.db.get_setting("firewall_prev_good")) == "", \
+        "the undo is consumed — no stale prev-good left behind"
+    assert env.fw._prev_good is None
+    _run(env.fw.revert_last_good())
+    joined = "\n".join(env.fake.rules)
+    assert "1111" in joined and "2222" not in joined, \
+        "a second Revert must not toggle back to the reverted-away config"
+
+
 def test_apply_failure_degrades_gracefully(env):
     env.fake.reject_writes = True
     ok = _run(env.fw.safe_apply(_base_cfg()))
@@ -1312,25 +1372,23 @@ def test_poisoned_config_on_boot_is_quarantined(env, tmp_path):
     assert V6_CIDR in _run(env.db.get_setting(q["backup"]))
     assert Path(q["backup_file"]).exists(), "poison kept in mirror backup"
     assert V6_CIDR in Path(q["backup_file"]).read_text(encoding="utf-8")
-    # The replacement good config is firewall_last_good — which lags one
-    # apply behind by design (it is the rollback target, not the config
-    # that was just applied): here that is the factory defaults, so the
-    # just-applied deny entry is gone and the box comes up permissive-but-
-    # safe. The poison itself survives only in the backups.
-    assert "198.51.100.0/24" not in _run(env.db.get_setting("firewall_config"))
+    # INTENTIONAL BEHAVIOUR CHANGE (M-88-1, review fix on PR #88):
+    # the replacement good config is firewall_last_good, which is now the
+    # config that JUST applied — not the one before it. The just-applied
+    # deny entry therefore SURVIVES the quarantine boot: the box comes up
+    # with the admin's last working rules, not permissive-but-safe
+    # factory defaults. The poison itself survives only in the backups.
+    assert "198.51.100.0/24" in _run(env.db.get_setting("firewall_config"))
     assert V6_CIDR not in _run(env.db.get_setting("firewall_config"))
-    assert json.loads(_run(env.db.get_setting("firewall_config")))["deny_cidrs"] == []
-    assert "198.51.100.0/24" not in (tmp_path / "state" /
-                                     "firewall_config.json").read_text(encoding="utf-8")
+    assert json.loads(_run(env.db.get_setting("firewall_config")))["deny_cidrs"] == ["198.51.100.0/24"]
+    assert "198.51.100.0/24" in (tmp_path / "state" /
+                                  "firewall_config.json").read_text(encoding="utf-8")
     # Quarantine is idempotent: a second load does not rename again.
     q2 = _run(env.fw.load_config())
     assert env.fw.quarantine_info["backup"] == q["backup"]
     assert q2 == cfg
-    # Reconcile applies last-good (defaults), never the poison. Note the
-    # pre-existing set-staleness: applying a config without the deny entry
-    # does NOT remove it from the kernel set (real nft `flush table` keeps
-    # set elements — proved in a user namespace), so the legitimately
-    # applied 198.51.100.0/24 entry stays. What matters here is that the
+    # Reconcile applies last-good (the just-applied config WITH the deny
+    # entry, per M-88-1), never the poison. What matters here is that the
     # POISON added nothing: kernel elements are byte-identical to before.
     before_elems = {k: set(v) for k, v in env.fake.elements.items()}
     _run(env.fw.reconcile())
@@ -1431,6 +1489,36 @@ def test_revert_failed_apply_reports_failure(env):
         _login(c)
         r = c.post("/api/firewall/revert")
         assert r.status_code == 500, r.text
+
+
+def test_revert_with_poisoned_stored_target_fails_naming_fields(env):
+    """L-88-2: a poisoned stored rollback target must make Revert FAIL
+    naming the bad fields — it must never be applied unvalidated (the
+    old code read the ``firewall_last_good`` DB setting directly and
+    called ``apply()`` on it)."""
+    _run(env.fw.safe_apply(_base_cfg(rules=[
+        {"name": "keep", "chain": "forward", "action": "deny",
+         "protocol": "tcp", "dst_port": 443}])))
+    assert any("fw_custom_0" in r for r in env.fake.rules)
+    poison = _base_cfg(allow_cidrs=[V6_CIDR])
+    _run(env.db.set_setting("firewall_prev_good",
+                            json.dumps(poison, sort_keys=True)))
+    _run(env.db.set_setting("firewall_last_good",
+                            json.dumps(poison, sort_keys=True)))
+    env.fw._prev_good = dict(poison)
+    env.fw._last_good = dict(poison)
+    before = list(env.fake.rules)
+    result = _run(env.fw.revert_last_good())
+    assert result["ok"] is False
+    assert "allow_cidrs" in result["error"]
+    assert any(e["field"] == "allow_cidrs[0]"
+               for e in result.get("errors", [])), result
+    assert env.fake.rules == before, "nothing may be applied on a failed revert"
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall/revert")
+        assert r.status_code == 500, r.text
+        assert "allow_cidrs" in r.text
 
 
 def test_safe_apply_disabled_reports_apply_failure(env):

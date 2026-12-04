@@ -2665,7 +2665,7 @@ Each item below was a real outage on a live gateway; the regression test is name
 
 ### Firewall persistence & self-heal (`quota/firewall.py`)
 - Runtime master = DB setting `firewall_config`; every `persist_config` also writes `<db dir>/firewall_config.json` and `load_config` restores the DB from it when the DB value is empty. Snapshots default to `<db dir>/firewall_snapshots` (never the app folder, which deploys replace).
-- **Revert semantics**: `safe_apply` captures the config that was running *before* persisting the new one (falling back to `firewall_last_good`, then the sanitized new config when it is the very first apply since boot), and `revert_last_good` re-applies it **and persists it**, so a restart never resurrects the reverted rules. A second apply followed by Revert goes back exactly one step, not to the first apply since boot. [`tests/test_firewall.py`]
+- **Revert semantics**: `safe_apply` writes the newly applied config to `firewall_last_good` and the config that was running *before* it to `firewall_prev_good` (falling back to `firewall_last_good`, then the sanitized new config when it is the very first apply since boot); `revert_last_good` re-applies `firewall_prev_good` (one-step undo) **and persists it**, so a restart never resurrects the reverted rules. After a Revert the reverted config becomes the new last-good and the undo is consumed — a second Revert is a no-op, never a toggle back to the config just reverted away from. [`tests/test_firewall.py`]
 - LAN mode: `fw_forward` accepts the local subnets before custom rules, so custom *deny* rules whose source is a local subnet cannot match (the UI says so on the rules card); `sanitize` also refuses client-subnet-wide denies and bans of protected IPs.
 - `reconcile` (every tick) re-applies when `nft list table inet quota_firewall` fails (external `flush ruleset`), and clears a sticky `available=False` after 60 s (not when nft is missing).
 
@@ -2724,19 +2724,29 @@ every boot. Three layers now stop that, in order:
   `_run`'s `"File exists"` tolerance stays only for the one-off
   `add element` / `delete element` ban paths. (Build-then-swap was
   considered and NOT adopted — no swap primitive exists in the code.)
-- **Persist-after-success + `firewall_last_good` semantics
-  (`safe_apply()`, `:1439`).** Order is the fix: validate → sanitize →
+- **Persist-after-success + `firewall_last_good` / `firewall_prev_good`
+  semantics (`safe_apply()`, `:1439`).** Order is the fix: validate → sanitize →
   snapshot the pre-apply ruleset → apply (in-memory config only) → on
   success: `persist_config` (DB setting + mirror file + runtime master)
-  + write `firewall_last_good`. A failed apply leaves the DB setting, the
-  mirror, the in-memory master and `firewall_last_good` all on the
-  previous-good config. **One-apply lag (read this before reasoning about
-  revert):** `firewall_last_good` is written as the config that was
-  running *before* the apply that just succeeded — after apply N succeeds,
-  last-good is the config before apply N, i.e. the fallback is always one
-  successful apply behind the live rules, not the last applied good
-  config. The `enabled=False` branch now checks `apply()`'s return (it
-  used to ignore it and report success). `revert_last_good()` (`:1524`)
+  + write `firewall_last_good` (the newly applied config) and
+  `firewall_prev_good` (the config in force before the apply). A failed
+  apply leaves the DB setting, the mirror, the in-memory master,
+  `firewall_last_good` and `firewall_prev_good` all untouched. **Two
+  rollback targets, not one (M-88-1, review fix on PR #88):**
+  `firewall_last_good` is the config that JUST applied — the fallback a
+  poisoned stored config boots onto (quarantine) — so a good apply is
+  never lost to a later poisoned save; `firewall_prev_good` is the
+  config in force before the last successful apply and is read ONLY by
+  the watchdog auto-revert and manual Revert (one-step undo). The
+  `enabled=False` branch now checks `apply()`'s return (it used to
+  ignore it and report success) and writes both keys as well.
+  `revert_last_good()` (`:1524`) loads its candidate through the
+  validating loaders (`_load_prev_good()`, falling back to
+  `_load_last_good()`), never raw from the DB — a stored rollback
+  target that fails validation makes Revert fail naming the fields
+  instead of applying anything (L-88-2); on success the reverted config
+  becomes the new last-good and the undo is consumed, so a second
+  Revert cannot toggle back to the config just reverted away from. It
   checks its apply result and persists only on success (it used to return
   `{"ok": True, "applied": True}` unconditionally and persist even on
   failure); the reverted rules become the stored config too, so a restart
@@ -2748,7 +2758,8 @@ every boot. Three layers now stop that, in order:
   the UI does not toast `fw.banned`. (Side-effect this ends: a v6 value
   recorded in `_bans` used to make every later apply's `_reseed_bans`
   fail.) The watchdog re-verifies management reachability after
-  `watchdog_seconds` and auto-reverts to last-good on failure.
+  `watchdog_seconds` and auto-reverts to the pre-apply config
+  (`firewall_prev_good`) on failure.
 - **Quarantine-on-load (`load_config()` / `_quarantine_poison()`,
   `:863-1000`).** `load_config` is the single choke point for reconcile,
   `GET /api/firewall` and `POST /api/firewall`. A stored config that fails
