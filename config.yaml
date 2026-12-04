@@ -88,6 +88,10 @@ engine:
   # frames. Needs root + the LAN interface; leave OFF unless you run the setup
   # gateway topology (clients on their own subnet with the box as gateway).
   gateway_arp_lock: false
+  # Keep the gateway awake: the app masks the sleep targets and writes a
+  # logind drop-in so closing the lid or being idle never suspends the box
+  # (a sleeping gateway takes the internet down for everyone). Default true.
+  # prevent_sleep: true
   # Deployment topology: "lan" (default) = the box sits behind the router —
   # clients on their own subnet, the router keeps WiFi + NAT, and the box counts
   # / blocks what the kernel forwards. "wan" (optional strong mode) = the box

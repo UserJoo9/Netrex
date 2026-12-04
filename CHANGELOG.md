@@ -10,6 +10,7 @@ match it. Release notes are composed from a version's section below.)_
 
 Added:
 - **You are told who signed you out.** The dashboard allows one signed-in device at a time. If someone else signs in with the admin password and your session ends, your sign-in screen now says who took over: their IP address, MAC address and device name (when the gateway knows them) and the time, so you can tell whether it was you or someone who has the password. Only the device that was signed out sees this, and the Activity log records the sign-in too. If it was not you, change the admin password.
+- **The gateway no longer goes to sleep.** Closing the laptop lid or leaving it idle used to suspend the gateway, which cut the internet for every device and stopped counting usage until the laptop woke up. The gateway now turns sleep off by itself when it starts (and the setup script does the same), with nothing to do after an update. If you really want the laptop to be able to sleep, set `prevent_sleep: false` under `engine:` in the config file.
 - **Login protection settings** (Security → Firewall). You can now choose how many wrong sign-in attempts lock the sign-in, and for how long, instead of the fixed 12 attempts and 30 minutes. The lockout still guards the dashboard against password guessing, and the sign-in page now tells you how long to wait when it locks.
 
 Fixed:

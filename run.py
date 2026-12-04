@@ -789,6 +789,14 @@ class Gateway:
         from quota.lan_interface import LanRequest, resolve_lan, LanResolutionError
         from quota.startup_health import _SYS_NET
 
+        # -- never sleep: a suspended gateway takes the internet down ---------
+        if getattr(self.cfg.engine, "prevent_sleep", True):
+            try:
+                from quota.power_policy import ensure_no_sleep
+                ensure_no_sleep()   # logs by itself when it changes something
+            except Exception as e:  # noqa: BLE001
+                log.warning("sleep protection notice: %s", e)
+
         # -- PPPoE peer options (holdoff + LCP echo, issue #41) ---------------
         try:
             ensure_ppp_peer_options()

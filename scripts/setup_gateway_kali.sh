@@ -217,6 +217,24 @@ sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-quota-gateway.conf
 
 log "   IPv4 + IPv6 dual-stack kernel forwarding active"
 
+# A gateway that suspends (laptop lid closed, idle) takes the internet down for
+# everyone. Same drop-in the app writes at start (quota/power_policy.py).
+if command -v systemctl >/dev/null 2>&1; then
+    mkdir -p /etc/systemd/logind.conf.d
+    cat > /etc/systemd/logind.conf.d/netrex-nosleep.conf <<EOF
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+HandleSuspendKey=ignore
+HandleHibernateKey=ignore
+IdleAction=ignore
+EOF
+    systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1 || true
+    systemctl kill -s HUP systemd-logind >/dev/null 2>&1 || true
+    log "   sleep/suspend disabled (the gateway must stay awake)"
+fi
+
 # --- 2. install dnsmasq + nftables + iproute2 ---------------------------------
 # The QUOTA_NO_APT=1 guard: when this script runs from the package's postinst,
 # the dependencies are already satisfied by the .deb's Depends field, so the

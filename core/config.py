@@ -107,6 +107,11 @@ class EngineConfig:
     #: engine captures the router's IP on the client subnet (ARP interception) so
     #: the rogue's frames reach the box, then drops client-subnet -> router-IP
     #: traffic. Requires root + the LAN interface; see quota/nftables.py.
+    #: Keep the host awake: the app masks the sleep targets and writes a
+    #: logind drop-in (lid close / idle never suspends the gateway). On by
+    #: default — a sleeping gateway cuts the internet for everyone. Set false
+    #: only if you manage power policy yourself.
+    prevent_sleep: bool = True
     gateway_arp_lock: bool = False
     #: Deployment topology. "lan" (default — byte-for-byte today): the box sits
     #: behind the router on the LAN, clients on their own subnet, router keeps
