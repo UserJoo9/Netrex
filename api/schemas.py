@@ -695,6 +695,13 @@ class FirewallGeoUpdate(BaseModel):
                 raise ValueError(
                     f"'{country}' must map to a list of CIDRs") from None
             for net in nets:
+                # An empty string is inert: _v4_ip_or_cidr("") returns ""
+                # and the entry is dropped again on load — reject it here
+                # like every other bad geo value instead of storing a map
+                # that looks fine while the kernel sees nothing (L-88-3).
+                if not str(net).strip():
+                    raise ValueError(
+                        f"'{country}' contains an empty CIDR") from None
                 _v4_ip_or_cidr(str(net))
         return v
 

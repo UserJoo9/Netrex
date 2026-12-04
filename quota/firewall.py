@@ -1350,8 +1350,12 @@ class FirewallManager:
                 warnings.append(f"{key} is not an object — using defaults")
             data[key] = out
 
-        dmz = _as_ip(str(data.get("dmz", "") or ""))
-        data["dmz"] = dmz or ""
+        raw_dmz = str(data.get("dmz", "") or "")
+        if raw_dmz:
+            reason = _drop_reason(raw_dmz)
+            if reason is not None:
+                warnings.append(f"dmz {raw_dmz}: {reason} — ignored")
+        data["dmz"] = _as_ip(raw_dmz) or ""
 
         try:
             data["watchdog_seconds"] = max(1, int(data.get("watchdog_seconds",

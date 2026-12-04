@@ -1980,6 +1980,16 @@ def create_app(
                          "them after switching to Strong (WAN) mode")
         result = await firewall.safe_apply(current, reason="dashboard")
         if not result.get("ok"):
+            # A manager-gate validation failure (safe_apply's own
+            # validate_config — the second gate behind Pydantic) keeps its
+            # structured shape: 422 with {code, field, value}, like the
+            # Pydantic 422s the UI maps to translated strings (L-88-1).
+            # Anything else (nft down, apply error) is still a 500.
+            if result.get("code") in ("ipv6_not_supported", "bad_cidr",
+                                      "bad_number"):
+                raise HTTPException(422, {"code": result["code"],
+                                          "field": result.get("field", ""),
+                                          "value": result.get("value", "")})
             raise HTTPException(500, result.get("error", "firewall apply failed"))
         return result
 

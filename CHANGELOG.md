@@ -16,6 +16,7 @@ Added:
 Fixed:
 - Signing in on a second device, signing out or changing the password now ends the older dashboard session right away. Before, the older screen kept showing live data until you refreshed it, even though it was no longer signed in; now it returns to the sign-in page by itself.
 - A typo in a firewall rule could switch the whole firewall off until it was fixed; bad rules are now rejected before anything is applied.
+- If a saved firewall setup turned out to be broken, the gateway used to start with no firewall rules at all until you fixed it; it now starts with the last rules that worked, and keeps the broken setup aside so nothing is lost.
 - The DNS & ad blocking tab no longer tries to show thousands of domain rules at once — long rule lists are now split into pages of 50, so the tab stays fast even with very large imported blocklists.
 - Moving the cable to a different gateway network card could stop new devices from getting an address, even while DNS and internet still seemed to work. The gateway now detects the active card and reconnects DHCP and speed limits to it automatically, including after a restart, so devices can join and renew without manual network-file edits.
 

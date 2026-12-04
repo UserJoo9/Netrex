@@ -576,6 +576,23 @@ def test_sanitize_drops_deny_cidr_over_protected_keeps_allow(env):
     assert any("protected IP" in w for w in clean.pop("_warnings", []))
 
 
+def test_sanitize_garbage_dmz_warns_by_name(env):
+    """L-88-3: a garbage dmz is dropped WITH a warning naming it, like
+    every other field — it used to vanish silently."""
+    clean = env.fw.sanitize(_base_cfg(dmz="garbage"))
+    assert clean["dmz"] == ""
+    warnings = clean.pop("_warnings", [])
+    assert any("garbage" in w and "dmz" in w for w in warnings), warnings
+    clean = env.fw.sanitize(_base_cfg(dmz=V6_IP))
+    assert clean["dmz"] == ""
+    warnings = clean.pop("_warnings", [])
+    assert any(V6_IP in w and "dmz" in w for w in warnings), warnings
+    # An empty dmz (off) is not a drop — no warning.
+    clean = env.fw.sanitize(_base_cfg(dmz=""))
+    assert clean["dmz"] == ""
+    assert not any("dmz" in w for w in clean.pop("_warnings", []))
+
+
 def test_safe_apply_snapshots_and_persists(env):
     result = _run(env.fw.safe_apply(_base_cfg(rules=[
         {"name": "torrent", "chain": "forward", "action": "deny",
@@ -1061,6 +1078,21 @@ def test_api_firewall_geo_rejects_ipv6(env):
                    json={"mapping": {"CN": ["1.0.1.0/24"]}})
         assert r.status_code == 200, r.text
         assert c.get("/api/firewall").json()["geo"] == {"CN": ["1.0.1.0/24"]}
+
+
+def test_api_firewall_geo_rejects_empty_cidr(env):
+    """L-88-3: {"CN": [""]} must be a 422, not stored-then-silently-
+    dropped on load (``_v4_ip_or_cidr("")`` returns ``""`` — inert —
+    so the stored map looked fine while the kernel saw nothing)."""
+    service = QuotaService(env.db, timezone=TZ)
+    app = create_app(env.db, service, SnapshotHolder(), firewall=env.fw)
+    with TestClient(app) as c:
+        assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+        r = c.post("/api/firewall/geo", json={"mapping": {"CN": [""]}})
+        assert r.status_code == 422, r.text
+        assert "CN" in r.text
+        assert c.get("/api/firewall").json()["geo"] == {}, \
+            "a rejected mapping must not be stored"
 
 
 def test_login_brute_force_triggers_firewall_ban(tmp_path):
@@ -1625,3 +1657,44 @@ def test_post_firewall_ipv6_rule_returns_422(env):
              "src": V6_CIDR, "protocol": "tcp", "dst_port": 80}]))
         assert r.status_code == 422, r.text
         assert "rules[0].src" in r.text and "2001:db8" in r.text
+
+
+def test_set_firewall_manager_gate_failure_returns_422(env):
+    """L-88-1: when the manager gate (safe_apply's own validation) rejects
+    a config, the route must return its structured 422 — not turn it into
+    a 500 with the error as a plain string. The Pydantic layer catches
+    every direct input first (same bounds, same validators), so the gate
+    only fires for direct callers / future fields — the route mapping is
+    the unit under test here, hence the stubbed safe_apply (the manager's
+    own gate is covered at manager level)."""
+    async def _gate_fail(data, reason="dashboard"):
+        return {"ok": False, "applied": False,
+                "error": "allow_cidrs[0]: '2001:db8::/32' is not an IPv4 "
+                         "address/CIDR",
+                "code": "ipv6_not_supported", "field": "allow_cidrs[0]",
+                "value": "2001:db8::/32",
+                "errors": [{"field": "allow_cidrs[0]",
+                            "value": "2001:db8::/32",
+                            "reason": "ipv6_not_supported"}]}
+
+    env.fw.safe_apply = _gate_fail  # type: ignore[method-assign]
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall", json=_base_cfg())
+        assert r.status_code == 422, r.text
+        assert r.json()["detail"] == {"code": "ipv6_not_supported",
+                                       "field": "allow_cidrs[0]",
+                                       "value": "2001:db8::/32"}
+
+
+def test_set_firewall_apply_failure_stays_500(env):
+    """L-88-1, other side: a manager failure WITHOUT a validation code
+    (nft down, apply error) is still a 500, not a 422."""
+    async def _apply_fail(data, reason="dashboard"):
+        return {"ok": False, "applied": False, "error": "nft failed"}
+
+    env.fw.safe_apply = _apply_fail  # type: ignore[method-assign]
+    with TestClient(_api_app(env)) as c:
+        _login(c)
+        r = c.post("/api/firewall", json=_base_cfg())
+        assert r.status_code == 500, r.text
