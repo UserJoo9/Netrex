@@ -125,6 +125,10 @@ def test_release_workflow_ships_runtime_payload_only():
     text = _read(REPO / "packaging" / "build_packages.sh")
     for needle in ("core quota api web scripts", "requirements-linux.txt"):
         assert needle in text
+    # gpgv cannot read the armored keyring: the build ships a binary copy
+    # next to it, and the updater verifies against that file.
+    for needle in ("release-keyring.gpg", "dearmor"):
+        assert needle in text, f"build_packages.sh must carry {needle!r}"
     assert ".git" not in text.replace(".github", ""), \
         ".git must not be staged into the package"
 
@@ -426,8 +430,12 @@ def test_packaging_smoke_workflow_installs_in_real_distro_containers():
     assert images.get("archlinux:latest") == "arch"
     assert images.get("debian:12") == "deb" and images.get("ubuntu:24.04") == "deb"
     smoke = _read(PACKAGING / "ci" / "smoke.sh")
-    for needle in (".install-kind", "reinstall", "qm_net_pkgs", "removed cleanly"):
+    for needle in (".install-kind", "reinstall", "qm_net_pkgs", "removed cleanly",
+                   "release-keyring.gpg"):
         assert needle in smoke
+    # the build dearmors the keyring, so the smoke job must install gpg too
+    assert "gnupg" in _read(REPO / ".github" / "workflows" / "packaging-smoke.yml"), \
+        "packaging-smoke.yml must install gnupg for build_packages.sh"
     # the build script must have no hidden runtime dependency on the release tag
     assert "GITHUB_REF" not in _read(PACKAGING / "build_packages.sh")
 
@@ -443,6 +451,21 @@ def test_generic_installer_accepts_every_flag_the_updater_passes():
     installer = _read(PACKAGING / "generic" / "install.sh")
     for f in flags:
         assert f + ")" in installer, f"install.sh must accept {f}"
+
+
+def test_installer_file_lists_ship_release_keyring():
+    """PR #48: the binary keyring gpgv can read must be copied by BOTH
+    install paths — the tarball installer and the Arch package(). The
+    assertion reads the `for item` line itself, so a comment mentioning
+    the file would not satisfy it."""
+    for relpath in ("packaging/generic/install.sh", "packaging/arch/PKGBUILD"):
+        text = _read(REPO / relpath)
+        m = re.search(r"^\s*for item in ([^;]+); do", text, re.M)
+        assert m, f"{relpath} must keep its `for item` install list"
+        items = m.group(1).split()
+        assert "release-keyring.gpg" in items, (
+            f"{relpath}: release-keyring.gpg must be in the `for item` list "
+            "(next to quota-manager.gpg) or the install silently skips it")
 
 
 def test_openwrt_installer_supports_apk_and_opkg():

@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm zstd
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm zstd gnupg
       - name: Build all packages
         run: bash packaging/build_packages.sh "${RUNNER_TEMP}/work"
       - uses: actions/upload-artifact@v4
