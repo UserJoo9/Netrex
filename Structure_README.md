@@ -1452,17 +1452,25 @@ deadline named.
   5.0`). A gate, not the verdict — zero Clash traffic on an idle line is
   normal and deliberately NOT a failure.
 - **Gate 4 — end-to-end TUN-bound HTTPS probe (the verdict, 10 s + one
-  retry).** `GET https://connectivitycheck.gstatic.com/generate_204`
+  retry PER TARGET).** `GET https://connectivitycheck.gstatic.com/generate_204`
   (owner-confirmed target; purpose-built, empty 204, anycast, no auth).
   Primary mechanism (`_probe_tunnel_sync()`, `:405`): a plain Python
   socket bound to the TUN source address `172.19.0.1` — source-address
   selection needs no privileges and the kernel routes the socket through
   the TUN — TLS to the pre-resolved IP with SNI set to the real hostname;
   success is an HTTP 204. Fallback: `curl --interface quota-vpn`
-  (`SO_BINDTODEVICE`; may need privileges on the box). One retry, each
-  attempt capped by the remaining budget. If the node's egress blocks the
-  target by policy the check false-negatives — that is the known cost of
-  a fixed probe target.
+  (`SO_BINDTODEVICE`; may need privileges on the box). One retry per
+  target, each attempt capped by the remaining budget. **Second host
+  (maintainer fix 2026-12-03):** if the primary target fails (attempt +
+  retry), gate 4 tries `https://cp.cloudflare.com/generate_204` — the
+  same generate_204 endpoint on a second provider's anycast — before
+  declaring failure (`PROBE_TARGETS`, tried in order, all inside the
+  shared 30 s budget; `last_error` names every target tried). Only the
+  primary is pre-resolved before spawn; the fallback resolves live
+  through the TUN (`fresh_dns=True`, the same mechanism gate 5 relies
+  on). If the node's egress blocks a target by policy the check
+  false-negatives for that host — that is the known cost of a fixed probe
+  target, and why two independent hosts are tried.
 - **Diagnostic split (not a gate).** On gate-4 failure, a second probe
   runs via the mixed-in proxy (`127.0.0.1:2081`, `_probe_mixed_in()`,
   `:496`) to the same target, budget permitting: mixed-in success + TUN
@@ -1487,10 +1495,15 @@ response from <target> in 10s (node 'main', server yax.ddns.net)`),
 `connect()` returns `(False, msg)`, and NOTHING is persisted —
 `vpn_share_enabled` / `vpn_share_interface` / `vpn_active_node_id` /
 `vpn_auto_connect` move to `_persist_share_settings()` (`:306`), which
-runs only after verification passes; a failed connect explicitly clears
-stale settings left by a previous good session
-(`_clear_persisted_share_settings()`), so a dead node is never
-auto-connected on the next boot. `POST /api/vpn/connect` already surfaces
+runs only after verification passes. A failed connect KEEPS the admin's
+saved share/auto-connect settings (maintainer override 2026-12-03 — the
+original design cleared them; a temporary outage must not silently
+disable the saved setup, so only the error state is recorded).
+`_clear_persisted_share_settings()` is now called only on user-initiated
+disconnect, never on a failed connect — so a dead node CAN be
+auto-connected on the next boot retry (that is the accepted cost of
+keeping the setup: each boot/auto-restore attempt fails cleanly with
+STATE_ERROR and never schedules a reconnect loop). `POST /api/vpn/connect` already surfaces
 the `(False, msg)` as `HTTPException(400, msg)` (`api/app.py:3815-3824`) —
 no route change was needed. Surfacing needs no new UI component: the hero
 warnbox already renders `st.last_error` (`vpn.js:102`, polled every 3 s);
@@ -1509,9 +1522,11 @@ auto-reconnect. Auto-reconnect (`_schedule_reconnect()`) fires ONLY after
 a previously-verified tunnel drops (`was_verified` gate): backoff 3 s,
 doubling, max 60 s, cap 5 attempts; `_reconnect_attempts` is reset only by
 a verified connect, and the pending task re-checks the
-(cleared-on-failure) `vpn_auto_connect` setting before dialling — so a
-verification failure can never replay a broken node forever, and
-`vpn_auto_connect=1` does not resurrect it at boot. **Reconnect
+`vpn_auto_connect` setting before dialling — so a verification failure
+can never replay a broken node forever (no reconnect is ever scheduled
+after a verification failure; the surviving `vpn_auto_connect=1` only
+matters to boot auto-restore, which retries the saved node once per
+boot and fails cleanly with STATE_ERROR). **Reconnect
 self-cancellation bug (found in review, fixed):** `connect()` cancels any
 pending `_reconnect_task` at its head, and `disconnect()` does the same —
 but an auto-reconnect `connect()` runs *inside* that very task, so a naive

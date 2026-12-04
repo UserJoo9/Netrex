@@ -692,9 +692,12 @@ def test_tcp_ping_is_not_verification(tmp_path, monkeypatch):
         _phase2_cleanup(loop, mgr)
 
 
-def test_failed_connect_clears_stale_auto_connect(tmp_path, monkeypatch):
-    """A failed (re-)connect must not leave stale auto-connect/share settings
-    from a previous good session behind."""
+def test_failed_connect_keeps_saved_settings(tmp_path, monkeypatch):
+    """Maintainer override 2026-12-03 (replaces the old clears-settings
+    behaviour): a failed (re-)connect must NOT clear the admin's saved
+    auto-connect/share settings — a temporary outage must not silently
+    disable the saved setup. Only the error state is recorded: state
+    error, last_error set, sing-box killed, nothing new persisted."""
     loop = _phase2_loop()
     database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
     mgr._probe_tunnel = _phase2_probe_fail
@@ -707,10 +710,55 @@ def test_failed_connect_clears_stale_auto_connect(tmp_path, monkeypatch):
         with _FakeClash():
             ok, _ = loop.run_until_complete(mgr.connect(node.id))
             assert ok is False
-            assert loop.run_until_complete(database.get_setting("vpn_auto_connect", "0")) == "0"
-            assert loop.run_until_complete(database.get_setting("vpn_share_enabled", "0")) == "0"
-            assert loop.run_until_complete(database.get_setting("vpn_active_node_id", "")) == ""
-            assert loop.run_until_complete(database.get_setting("vpn_share_interface", "")) == ""
+            assert mgr.state == "error"
+            assert mgr.last_error, "failure must record last_error"
+            assert mgr._proc is None, "sing-box must be killed on failure"
+            assert loop.run_until_complete(database.get_setting("vpn_auto_connect", "0")) == "1"
+            assert loop.run_until_complete(database.get_setting("vpn_share_enabled", "0")) == "1"
+            assert loop.run_until_complete(database.get_setting("vpn_active_node_id", "")) == str(node.id)
+            assert loop.run_until_complete(database.get_setting("vpn_share_interface", "")) == "quota-vpn"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+async def _probe_primary_fail_fallback_ok(target, timeout=10.0, **kwargs):
+    """Second-host probe stub: the primary target is unreachable, the
+    fallback (cp.cloudflare.com) answers."""
+    if target == _vm.DNS_CHECK_TARGET:
+        return True, "HTTP 204"
+    return False, f"no response from {target} in {timeout}s"
+
+
+def test_probe_tries_second_host_before_failing(tmp_path, monkeypatch):
+    """Maintainer fix 2026-12-03: gate 4 tries the primary probe target
+    first, then the fallback https://cp.cloudflare.com/generate_204,
+    before declaring failure — both inside the shared 30 s budget.
+    Primary down + fallback up -> connect succeeds; both down ->
+    (False, ...) with BOTH targets named in last_error."""
+    # Leg 1: primary unreachable, fallback reachable -> connect succeeds.
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _probe_primary_fail_fallback_ok
+    mgr._probe_mixed_in = _phase2_probe_fail
+    try:
+        with _FakeClash():
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is True, mgr.last_error
+            assert mgr.state == "connected"
+    finally:
+        _phase2_cleanup(loop, mgr)
+    # Leg 2: both unreachable -> failure naming both targets tried.
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    mgr._probe_tunnel = _phase2_probe_fail
+    mgr._probe_mixed_in = _phase2_probe_fail
+    try:
+        with _FakeClash():
+            ok, _ = loop.run_until_complete(mgr.connect(node.id))
+            assert ok is False
+            assert mgr.state == "error"
+            assert "connectivitycheck.gstatic.com" in mgr.last_error, mgr.last_error
+            assert "cp.cloudflare.com" in mgr.last_error, mgr.last_error
     finally:
         _phase2_cleanup(loop, mgr)
 
@@ -951,7 +999,9 @@ def test_sing_box_not_found_uses_fail_connect_format(tmp_path, monkeypatch):
             assert mgr.state == "error"
             assert mgr.last_error.startswith("VPN verification failed at sing-box-binary:"), mgr.last_error
             assert "node 'node'" in mgr.last_error
-            assert loop.run_until_complete(database.get_setting("vpn_auto_connect", "0")) == "0"
+            # Maintainer override 2026-12-03: a failed connect keeps the
+            # admin's saved auto-connect setting (it used to clear it).
+            assert loop.run_until_complete(database.get_setting("vpn_auto_connect", "0")) == "1"
     finally:
         _phase2_cleanup(loop, mgr)
 
@@ -1144,6 +1194,11 @@ def test_probe_tunnel_curl_fallback(tmp_path, monkeypatch):
     loop.run_until_complete(database.connect())
     mgr = _VpnManager(db=database)
     monkeypatch.setattr(_vm.shutil, "which", lambda _: "/usr/bin/curl")
+    # Maintainer fix 2026-12-03: this test must not need real DNS — inject
+    # the resolver seam (loopback IP) instead of resolving the real
+    # connectivitycheck hostname. The socket bind to the (absent) TUN
+    # address still fails, so the curl --interface fallback is exercised.
+    monkeypatch.setattr(_vm, "_resolve_ipv4_host", lambda host: "127.0.0.1")
     target = "https://connectivitycheck.gstatic.com/generate_204"
     try:
         mgr._run = lambda argv, **kw: _SimpleNamespace(returncode=0, stdout="204", stderr="")
