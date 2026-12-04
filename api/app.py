@@ -4284,6 +4284,7 @@ def create_app(
     async def _issue_session(response: Response) -> None:
         token = secrets.token_hex(24)
         await database.set_setting("session_token", token)
+        await _close_stale_ws()  # the previous session's live feed ends now
         response.set_cookie(COOKIE_NAME, token, httponly=True,
                             samesite="lax", secure=_secure_cookies(),
                             max_age=SESSION_TTL_SEC)
@@ -4373,6 +4374,7 @@ def create_app(
         # Rotate the stored token so the just-deleted cookie can NEVER be
         # replayed against a session (defense-in-depth for a stolen cookie).
         await database.set_setting("session_token", secrets.token_hex(24))
+        await _close_stale_ws()
         response.delete_cookie(COOKIE_NAME)
         return {"ok": True}
 
@@ -4403,6 +4405,7 @@ def create_app(
         # Password change invalidates every existing session (the current one
         # included — the client re-logs-in with the new password).
         await database.set_setting("session_token", secrets.token_hex(24))
+        await _close_stale_ws()
         # Clear the factory-default marker: WAN mode is now allowed.
         await database.set_setting("admin_password_default", "0")
         await database.add_event("Admin password changed", "warn")
@@ -4467,6 +4470,30 @@ def create_app(
     # -- websocket ------------------------------------------------------------
 
     active_ws: set[WebSocket] = set()
+    #: The session token each open socket authenticated with. The handshake is
+    #: the only place the cookie is checked, so a socket must be re-validated
+    #: whenever the stored token rotates (new login elsewhere, logout, password
+    #: change) — otherwise a replaced or logged-out session keeps receiving
+    #: live snapshots and the old browser never learns it was signed out.
+    ws_tokens: dict[WebSocket, str] = {}
+
+    async def _close_stale_ws() -> None:
+        """Close every dashboard socket whose session is no longer the current
+        one (code 4401, the same code the handshake uses). Never raises."""
+        try:
+            stored = await database.get_setting("session_token", "")
+            for sock in list(active_ws):
+                tok = ws_tokens.get(sock, "")
+                if stored and tok and hmac.compare_digest(tok, stored):
+                    continue
+                active_ws.discard(sock)
+                ws_tokens.pop(sock, None)
+                try:
+                    await sock.close(code=4401)
+                except Exception:  # noqa: BLE001 - already gone
+                    pass
+        except Exception:  # noqa: BLE001
+            log.exception("closing stale dashboard sockets failed")
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
@@ -4479,6 +4506,7 @@ def create_app(
             return
         await ws.accept()
         active_ws.add(ws)
+        ws_tokens[ws] = token
         try:
             # One snapshot on connect so the panel renders instantly; the
             # periodic pushes come from the single shared _push_loop below
@@ -4497,10 +4525,15 @@ def create_app(
             pass
         finally:
             active_ws.discard(ws)
+            ws_tokens.pop(ws, None)
 
     async def _push_loop() -> None:
         while True:
             await asyncio.sleep(5)
+            if not active_ws:
+                continue
+            # Safety net for every path that rotates the token.
+            await _close_stale_ws()
             if not active_ws:
                 continue
             payload = await _dashboard_payload()

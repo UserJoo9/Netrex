@@ -3368,3 +3368,43 @@ def test_internet_schedule_api(client):
     assert c.delete(f"/api/schedules/{s['id']}").status_code == 200
     assert c.delete(f"/api/schedules/{s['id']}").status_code == 404
     assert c.get("/api/schedules").json()["schedules"] == []
+
+
+def test_dashboard_socket_is_closed_when_the_session_is_replaced(client):
+    c, _, _ = client
+    """Regression: the /ws handshake was the only auth check, so after another
+    sign-in (or a logout) the old browser kept getting live snapshots and never
+    returned to the login screen until a manual refresh. A new login/logout
+    must now end every older socket with code 4401."""
+    from starlette.websockets import WebSocketDisconnect
+
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        # A second sign-in (another device) rotates the single session token.
+        assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 4401
+
+
+def test_dashboard_socket_is_closed_on_logout(client):
+    c, _, _ = client
+    from starlette.websockets import WebSocketDisconnect
+
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        assert c.post("/api/logout").status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 4401
+
+
+def test_dashboard_socket_survives_while_the_session_is_current(client):
+    c, _, _ = client
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        ws.send_text("ping")
+        assert ws.receive_json()["type"] == "pong"
