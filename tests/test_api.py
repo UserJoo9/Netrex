@@ -3368,3 +3368,130 @@ def test_internet_schedule_api(client):
     assert c.delete(f"/api/schedules/{s['id']}").status_code == 200
     assert c.delete(f"/api/schedules/{s['id']}").status_code == 404
     assert c.get("/api/schedules").json()["schedules"] == []
+
+
+def test_dashboard_socket_is_closed_when_the_session_is_replaced(client):
+    c, _, _ = client
+    """Regression: the /ws handshake was the only auth check, so after another
+    sign-in (or a logout) the old browser kept getting live snapshots and never
+    returned to the login screen until a manual refresh. A new login/logout
+    must now end every older socket with code 4401."""
+    from starlette.websockets import WebSocketDisconnect
+
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        # A second sign-in (another device) rotates the single session token.
+        assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 4401
+
+
+def test_dashboard_socket_is_closed_on_logout(client):
+    c, _, _ = client
+    from starlette.websockets import WebSocketDisconnect
+
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        assert c.post("/api/logout").status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 4401
+
+
+def test_dashboard_socket_survives_while_the_session_is_current(client):
+    c, _, _ = client
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        ws.send_text("ping")
+        assert ws.receive_json()["type"] == "pong"
+
+
+# -- single admin session: tell the signed-out device who took over ----------
+
+def _cookie_hdr(token):
+    return {"cookie": f"qmsession={token}"}
+
+
+def _new_session(c):
+    """Sign in as ANOTHER device (no cookie yet): the new session replaces the
+    previous one. Returns the new cookie."""
+    c.cookies.clear()
+    assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+    return c.cookies.get("qmsession")
+
+
+def test_replaced_session_is_told_who_signed_in(client):
+    c, db, _ = client
+    first = _new_session(c)
+    # a second sign-in (another device) replaces the only session
+    second = _new_session(c)
+    assert not _me_state(c, first)["authenticated"]
+    me = c.get("/api/me", headers=_cookie_hdr(first)).json()
+    assert me["authenticated"] is False
+    who = me["replaced_by"]
+    assert set(who) == {"ip", "mac", "name", "at"}
+    assert who["ip"]  # the TestClient's source address
+    assert who["at"] > 0
+    # the NEW session is fine and learns nothing about the old one
+    assert c.get("/api/me", headers=_cookie_hdr(second)).json() == {"authenticated": True}
+
+
+def _me_state(c, token):
+    return c.get("/api/me", headers=_cookie_hdr(token)).json()
+
+
+def test_replaced_by_is_never_shown_to_a_stranger(client):
+    c, _, _ = client
+    _new_session(c)
+    _new_session(c)
+    assert c.get("/api/me", headers=_cookie_hdr("not-a-real-cookie")).json() == {"authenticated": False}
+    assert c.get("/api/me", headers={"cookie": ""}).json() == {"authenticated": False}
+
+
+def test_logout_then_login_is_not_reported_as_a_takeover(client):
+    c, db, _ = client
+    a = _new_session(c)
+    c.post("/api/logout", headers=_cookie_hdr(a))
+    _new_session(c)
+    assert "replaced_by" not in _me_state(c, a)
+    rows = _get_loop().run_until_complete(db.conn.execute_fetchall(
+        "SELECT message FROM events ORDER BY id DESC LIMIT 10"))
+    assert not any("ended" in r["message"] for r in rows)
+
+
+def test_takeover_is_written_to_the_activity_log_with_ip(client):
+    c, db, _ = client
+    _new_session(c)
+    _new_session(c)
+    rows = _get_loop().run_until_complete(db.conn.execute_fetchall(
+        "SELECT message, level FROM events ORDER BY id DESC LIMIT 5"))
+    ended = [r for r in rows if "ended" in r["message"]]
+    assert ended and ended[0]["level"] == "warn"
+    assert "signed in from" in ended[0]["message"]
+
+
+def test_the_device_name_and_mac_come_from_the_lease(client):
+    c, db, _ = client
+    host = "testclient"  # starlette TestClient's default client host
+    async def seed():
+        d = await db.upsert_device("aa:bb:cc:dd:ee:77", name="Youssef-Laptop")
+        await db.set_lease("aa:bb:cc:dd:ee:77", host)
+        return d
+    _get_loop().run_until_complete(seed())
+    first = _new_session(c)
+    _new_session(c)
+    who = _me_state(c, first)["replaced_by"]
+    assert who["name"] == "Youssef-Laptop"
+    assert who["mac"] == "aa:bb:cc:dd:ee:77"
+
+
+def test_signing_in_again_on_the_same_browser_is_not_a_takeover(client):
+    """Same cookie = the same person; only a DIFFERENT device is reported."""
+    c, db, _ = client
+    first = _new_session(c)
+    assert c.post("/api/login", json={"password": "admin"}).status_code == 200  # cookie kept
+    assert "replaced_by" not in _me_state(c, first)

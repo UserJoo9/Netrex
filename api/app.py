@@ -4278,12 +4278,68 @@ def create_app(
                 raise HTTPException(401, "invalid credentials")
             login_limiter.success(ip_key)
             login_limiter.success(acct_key)
-        await _issue_session(response)
+        await _issue_session(response, request)
         return {"ok": True}
 
-    async def _issue_session(response: Response) -> None:
+    def _hash_session_cookie(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    REPLACED_KEY = "session_replaced"
+    REPLACED_KEEP = 5
+
+    async def _describe_client(request: Request) -> dict[str, Any]:
+        """Who is behind this request: IP, MAC and device name when the gateway
+        knows them (a LAN client with a lease; empty for the box itself or a
+        remote path). Never raises."""
+        host = request.client.host if request.client else ""
+        mac = name = ""
+        try:
+            snap = holder.get() if holder else None
+            mac = (str(snap.ip_to_mac.get(host, "") or "").strip().lower()
+                   if snap else "")
+        except Exception:  # noqa: BLE001
+            mac = ""
+        try:
+            dev = await database.get_device_by_ip(host) if host else None
+            if dev is None and mac:
+                dev = await database.get_device(mac=mac)
+            if dev is not None:
+                name = dev.name or ""
+                mac = mac or (dev.mac or "")
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ip": host, "mac": mac, "name": name}
+
+    async def _replaced_notes() -> list[dict[str, Any]]:
+        raw = await database.get_setting(REPLACED_KEY, "")
+        try:
+            data = json.loads(raw) if raw else []
+        except ValueError:
+            data = []
+        now = time.time()
+        return [n for n in data if isinstance(n, dict) and isinstance(n.get("h"), str)
+                and now - float(n.get("at", 0) or 0) < SESSION_TTL_SEC]
+
+    async def _issue_session(response: Response, request: Request) -> None:
+        """Start THE admin session (one at a time). When it replaces a session
+        that is still valid on another device, remember who signed in (IP, MAC,
+        device name) under the OLD cookie's hash, so that device can tell its
+        owner on the sign-in screen who took over (see ``/api/me``)."""
+        old = await database.get_setting("session_token", "")
         token = secrets.token_hex(24)
         await database.set_setting("session_token", token)
+        await _close_stale_ws()  # the previous session's live feed ends now
+        who = await _describe_client(request)
+        label = " · ".join(x for x in (who["ip"], who["mac"], who["name"]) if x) or "unknown"
+        if old and old != request.cookies.get(COOKIE_NAME, ""):
+            notes = await _replaced_notes()
+            notes.append({"h": _hash_session_cookie(old), "at": time.time(), **who})
+            await database.set_setting(REPLACED_KEY, json.dumps(notes[-REPLACED_KEEP:]))
+            await database.add_event(
+                f"Admin session on another device ended: someone signed in from {label}",
+                "warn")
+        else:
+            await database.add_event(f"Admin signed in from {label}", "info")
         response.set_cookie(COOKIE_NAME, token, httponly=True,
                             samesite="lax", secure=_secure_cookies(),
                             max_age=SESSION_TTL_SEC)
@@ -4365,14 +4421,15 @@ def create_app(
             raise HTTPException(401, "invalid credentials")
         login_limiter.success(ip_key)
         login_limiter.success(acct_key)
-        await _issue_session(response)
+        await _issue_session(response, request)
         return {"ok": True}
 
     @app.post("/api/logout")
     async def logout(response: Response) -> dict[str, Any]:
         # Rotate the stored token so the just-deleted cookie can NEVER be
         # replayed against a session (defense-in-depth for a stolen cookie).
-        await database.set_setting("session_token", secrets.token_hex(24))
+        await database.set_setting("session_token", "")
+        await _close_stale_ws()
         response.delete_cookie(COOKIE_NAME)
         return {"ok": True}
 
@@ -4381,7 +4438,17 @@ def create_app(
         token = request.cookies.get(COOKIE_NAME, "")
         stored = await database.get_setting("session_token", "")
         if not token or not stored or not hmac.compare_digest(token, stored):
-            return {"authenticated": False}
+            out: dict[str, Any] = {"authenticated": False}
+            if token:
+                # Only the cookie that was REPLACED learns who replaced it —
+                # nothing about the last sign-in is shown to anyone else.
+                h = _hash_session_cookie(token)
+                for n in reversed(await _replaced_notes()):
+                    if n.get("h") == h:
+                        out["replaced_by"] = {k: n.get(k, "") for k in ("ip", "mac", "name")}
+                        out["replaced_by"]["at"] = n.get("at", 0)
+                        break
+            return out
         return {"authenticated": True}
 
     @app.post("/api/password")
@@ -4402,7 +4469,8 @@ def create_app(
         await database.set_setting("admin_password", _hash_password(body.new))
         # Password change invalidates every existing session (the current one
         # included — the client re-logs-in with the new password).
-        await database.set_setting("session_token", secrets.token_hex(24))
+        await database.set_setting("session_token", "")
+        await _close_stale_ws()
         # Clear the factory-default marker: WAN mode is now allowed.
         await database.set_setting("admin_password_default", "0")
         await database.add_event("Admin password changed", "warn")
@@ -4467,6 +4535,30 @@ def create_app(
     # -- websocket ------------------------------------------------------------
 
     active_ws: set[WebSocket] = set()
+    #: The session token each open socket authenticated with. The handshake is
+    #: the only place the cookie is checked, so a socket must be re-validated
+    #: whenever the stored token rotates (new login elsewhere, logout, password
+    #: change) — otherwise a replaced or logged-out session keeps receiving
+    #: live snapshots and the old browser never learns it was signed out.
+    ws_tokens: dict[WebSocket, str] = {}
+
+    async def _close_stale_ws() -> None:
+        """Close every dashboard socket whose session is no longer the current
+        one (code 4401, the same code the handshake uses). Never raises."""
+        try:
+            stored = await database.get_setting("session_token", "")
+            for sock in list(active_ws):
+                tok = ws_tokens.get(sock, "")
+                if stored and tok and hmac.compare_digest(tok, stored):
+                    continue
+                active_ws.discard(sock)
+                ws_tokens.pop(sock, None)
+                try:
+                    await sock.close(code=4401)
+                except Exception:  # noqa: BLE001 - already gone
+                    pass
+        except Exception:  # noqa: BLE001
+            log.exception("closing stale dashboard sockets failed")
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
@@ -4479,6 +4571,7 @@ def create_app(
             return
         await ws.accept()
         active_ws.add(ws)
+        ws_tokens[ws] = token
         try:
             # One snapshot on connect so the panel renders instantly; the
             # periodic pushes come from the single shared _push_loop below
@@ -4497,10 +4590,15 @@ def create_app(
             pass
         finally:
             active_ws.discard(ws)
+            ws_tokens.pop(ws, None)
 
     async def _push_loop() -> None:
         while True:
             await asyncio.sleep(5)
+            if not active_ws:
+                continue
+            # Safety net for every path that rotates the token.
+            await _close_stale_ws()
             if not active_ws:
                 continue
             payload = await _dashboard_payload()

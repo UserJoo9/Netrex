@@ -275,6 +275,10 @@ textarea.input{height:auto;min-height:120px;padding:10px 12px;resize:vertical;fo
 :root[dir=rtl] .login-card h1{letter-spacing:0}
 .login-card p{text-align:center;color:var(--text-2)}
 .login-card .err{text-align:center}
+.login-notice{padding:12px 14px;border-radius:14px;border:1px solid color-mix(in srgb,var(--warn,#e0a030) 55%,transparent);background:color-mix(in srgb,var(--warn,#e0a030) 12%,transparent);font-size:13px;display:flex;flex-direction:column;gap:6px}
+.login-notice .ln-row{display:flex;justify-content:space-between;gap:12px}
+.login-notice .ln-row code{direction:ltr;unicode-bidi:plaintext;word-break:break-all}
+.login-notice p{margin:4px 0 0;opacity:.85}
 
 /* ---------- compat aliases used by the VPN page ---------- */
 .seg button[aria-pressed=true]{background:var(--surface-3);color:var(--text)}

@@ -2697,3 +2697,15 @@ HUPs `systemd-logind` (never `restart`, which can end login sessions). It is ide
 second run changes nothing), never raises, and skips hosts without systemd. The setup script
 writes the identical drop-in (`tests/test_power_policy.py` keeps them in sync). Opt out with
 `engine.prevent_sleep: false` in `config.yaml`.
+
+### Admin session takeover notice
+
+The dashboard stays single-admin, single-session (`settings.session_token`). When a sign-in replaces
+a session that is still valid on ANOTHER browser (the request carries no cookie, or a different one),
+`_issue_session` stores who signed in (`_describe_client`: source IP, MAC from `EngineSnapshot.ip_to_mac`
+or the lease, device name from `devices`) under the SHA-256 of the OLD cookie in `settings.session_replaced`
+(last 5, `SESSION_TTL_SEC`), and writes a `warn` event. `GET /api/me` returns `replaced_by` only for a
+request whose cookie hashes to such a record, so nobody else learns about the last sign-in. Logout and a
+password change set the token to empty (not a takeover). The UI (`web/js/main.js`) asks `/api/me` on a 401
+and `boot()` and shows the notice on the sign-in screen (`login.replaced*` keys, en + ar).
+
