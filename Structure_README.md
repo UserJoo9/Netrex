@@ -2669,6 +2669,132 @@ Each item below was a real outage on a live gateway; the regression test is name
 - LAN mode: `fw_forward` accepts the local subnets before custom rules, so custom *deny* rules whose source is a local subnet cannot match (the UI says so on the rules card); `sanitize` also refuses client-subnet-wide denies and bans of protected IPs.
 - `reconcile` (every tick) re-applies when `nft list table inet quota_firewall` fails (external `flush ruleset`), and clears a sticky `available=False` after 60 s (not when nft is missing).
 
+**Validation boundary + atomic apply + quarantine (P0-1, 2026-11-29).** Before
+this fix an IPv6 value in any firewall field reached nft, where the first
+failing command aborted the script *after* the `flush table` had already run
+— the box sat fail-open (no rules, no bans, no WAN default-deny) until the
+next reconcile, and the poison was persisted first, so it re-poisoned on
+every boot. Three layers now stop that, in order:
+- **Gate 1 — API (Pydantic).** `api/schemas.py:543-574` validates every
+  firewall address field as IPv4-only (`_validate_ipv4_cidr` /
+  `_validate_ipv4_address`, `parsed.version != 4` raises); the typed
+  `SynFlood` / `BruteForce` / `ScanDetect` models replace the bare
+  `Optional[dict]`s, with bounds shared with `quota/firewall.py:139`
+  (`SYN_FLOOD_RATE_MIN/MAX`, …). A failure is an HTTP 422 with a
+  structured error (`{code: "ipv6_not_supported" | "bad_cidr" |
+  "bad_number", field, value}`), and the UI maps `code` → a translated
+  string (`web/js/pages/security.js`) instead of showing the raw Pydantic
+  message. Client-side v4 pre-validation in the dialogs is hardening only;
+  the server is the gate.
+- **Gate 2 — `validate_config()` (`quota/firewall.py:335`).** The pure
+  validator behind both the API and the manager: `_check_ip` flags any v6
+  value in `rules[].src/dst`, `services[].source`,
+  `port_forwards[].target_ip`, `allow_cidrs[]`, `deny_cidrs[]`, `dmz`,
+  `probe_ip` (reason `ipv6_not_supported`), and `_GUARD_BOUNDS` flags
+  out-of-range / non-numeric guard values (reason `bad_number`). Field
+  names use the `rules[0].src` / `allow_cidrs[1]` / `syn_flood.rate`
+  shape, so one message fits both surfaces. Garbage (non-v6) CIDRs are
+  NOT flagged here — `sanitize()` drops those with a warning (the
+  legacy-tolerant path for stored configs).
+- **Gate 3 — `safe_apply()` re-validation (`:1439`).** The manager
+  re-runs `validate_config()` before any persist or nft call, so direct
+  callers (reconcile, watchdog) hit the same gate as the API. `_cidr` /
+  `_as_ip` (`:102-130`) are the narrowest gate: they parse with
+  `ip_network` / `ip_address` and return `None` unless `.version == 4`,
+  so a v6 value is indistinguishable from garbage downstream and can
+  never be rendered into a rule. A v6 *deny* value used to crash
+  `sanitize()` with an uncaught `TypeError` → HTTP 500 (mixed-family
+  `subnet_of` raises `TypeError`, not `ValueError`); `is_protected()`
+  (`:1058`) now catches both, so it is a clean 422 like every other v6
+  field (AC1.6). `sanitize()` (`:1042`) returns a per-entry drop reason
+  for ALL lists — allow-drops were silent before (P1-9), so the dashboard
+  showed entries as enforced that the kernel never saw; the warnings ride
+  in `load_warnings` / `status()` / `GET /api/firewall`.
+- **Atomic apply (`apply()`, `:1341`).** The already-rendered command
+  list is serialized to ONE nft script — `add table` then `flush table`
+  (`render_commands`, `:457-458`) then all chains/rules/sets — written by
+  `_write_nft_script()` (`:1404`) as a temp file under the state dir,
+  created atomically with `os.open(O_CREAT | O_EXCL, 0o600)` (no 0644
+  window) and deleted after the apply (`finally` + `unlink`). The script
+  runs as `nft --check -f <file>` (dry run) then `nft -f <file>`; a
+  mid-script failure rolls the whole batch back — including the flush,
+  which is inside the transaction. The `--check` call goes through
+  `_run_command` directly, NOT `_run`: a validation failure is a config
+  error, not an nft outage, and must not mark the firewall unavailable.
+  `_run`'s `"File exists"` tolerance stays only for the one-off
+  `add element` / `delete element` ban paths. (Build-then-swap was
+  considered and NOT adopted — no swap primitive exists in the code.)
+- **Persist-after-success + `firewall_last_good` semantics
+  (`safe_apply()`, `:1439`).** Order is the fix: validate → sanitize →
+  snapshot the pre-apply ruleset → apply (in-memory config only) → on
+  success: `persist_config` (DB setting + mirror file + runtime master)
+  + write `firewall_last_good`. A failed apply leaves the DB setting, the
+  mirror, the in-memory master and `firewall_last_good` all on the
+  previous-good config. **One-apply lag (read this before reasoning about
+  revert):** `firewall_last_good` is written as the config that was
+  running *before* the apply that just succeeded — after apply N succeeds,
+  last-good is the config before apply N, i.e. the fallback is always one
+  successful apply behind the live rules, not the last applied good
+  config. The `enabled=False` branch now checks `apply()`'s return (it
+  used to ignore it and report success). `revert_last_good()` (`:1524`)
+  checks its apply result and persists only on success (it used to return
+  `{"ok": True, "applied": True}` unconditionally and persist even on
+  failure); the reverted rules become the stored config too, so a restart
+  never resurrects them. A second apply followed by Revert goes back
+  exactly one step, not to the first apply since boot. `ban_ip` /
+  `unban_ip` (`:1610-1660`) check `_run()`'s return and return `False` on
+  failure (P1-10) — kernel first, memory second, so a failed nft call
+  never records a ban the kernel never saw; the route returns 400/500 and
+  the UI does not toast `fw.banned`. (Side-effect this ends: a v6 value
+  recorded in `_bans` used to make every later apply's `_reseed_bans`
+  fail.) The watchdog re-verifies management reachability after
+  `watchdog_seconds` and auto-reverts to last-good on failure.
+- **Quarantine-on-load (`load_config()` / `_quarantine_poison()`,
+  `:863-1000`).** `load_config` is the single choke point for reconcile,
+  `GET /api/firewall` and `POST /api/firewall`. A stored config that fails
+  `validate_config` (IPv6 values, bad numeric guards — the poison the old
+  persist-before-apply bug wrote) is QUARANTINED, never applied. The
+  poison is renamed, never deleted, in BOTH stores: the DB setting becomes
+  `firewall_config_quarantined_<UTC ts>` (`%Y%m%d-%H%M%S`, gmtime) and
+  the mirror file becomes `firewall_config.json.quarantined-<ts>` — the
+  mirror rename happens only when the mirror's own content is poison too
+  (a good mirror is overwritten with the replacement, not renamed away);
+  quarantining only the DB would re-poison on the next boot via the
+  mirror-restore path. The box then runs `firewall_last_good` if present
+  and valid, else factory defaults (`FirewallConfig()`); the replacement
+  good config is written into both stores. Visibility: `log.warning` + a
+  DB event (`FW: quarantined invalid firewall config …; backup: …`),
+  `status()` gains `quarantined: {reason, fields, backup}` (`:1804`),
+  exposed via `GET /api/firewall`, and the Security page renders it with
+  the `fw.quarantined` / `fw.quarantined.defaults` /
+  `fw.quarantined.file` strings (`web/js/pages/security.js:167`).
+  Idempotence: quarantine happens once per process (`self._quarantine`
+  flag, `:777-778`) — a stored poison that survives (e.g. a failed
+  good-config write) is ignored, never re-flushed, and reconcile never
+  retries a quarantined config. Asymmetry to know: a v6 *deny* value
+  never persisted (the `TypeError` crash path), so there is nothing to
+  quarantine for it; quarantine targets are v6 allow / service / forward
+  / dmz / geo values and bad numeric dicts, which DID persist. A stored
+  config that merely carries garbage (invalid CIDRs, bad ports) is NOT
+  quarantined — it is sanitized on the display path with named warnings
+  and the stored JSON is left untouched (silently rewriting it would
+  destroy the admin's original data with no backup; the next save
+  sanitizes + stores a clean config anyway).
+- **KNOWN LIMITATION — set staleness (NOT fixed in this PR, follow-up).**
+  Removing an allow/deny entry from the config never removes it from the
+  kernel set: `flush table` clears rules but NOT set elements (proved in a
+  user namespace; `FakeNft` models this, `tests/test_firewall.py:323-325`),
+  and render emits `add element` for the current lists but no `delete
+  element` — the only `delete element` in the firewall path is the
+  one-off `unban_ip`. `add table` on an existing table is a no-op, and no
+  code path destroys the table, so a removed allow/deny entry stays
+  enforced in the kernel across re-applies and restarts while the
+  dashboard shows the stored (clean) config. Fixing it needs its own
+  design decision (emit explicit `delete element` for removed entries,
+  or destroy + recreate the table on apply) — it is tracked as follow-up
+  work, not fixed here; do not present it as fixed.
+
+
 ## Open when everyone is out of quota (on by default)
 
 `QuotaService.refresh_free_mode()` (run on every block tick, snapshot and dashboard
