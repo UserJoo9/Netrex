@@ -2682,3 +2682,16 @@ flag) and subtracted in `get_period_usage*`, `get_usage_before_and_on` and
 `get_user_usage_on`, so the GB added later is never eaten by it. Reports still show
 the real usage. Switch: setting `free_when_exhausted` (`/api/free-mode`, Quota page);
 the transition is logged as an event.
+
+### Dashboard sessions (multi-device)
+
+The admin is still ONE account (one password), but several devices can be signed in at once.
+`settings.session_tokens` holds `{sha256(token): created_ts}` (JSON, at most 10, entries older than
+`SESSION_TTL_SEC` pruned on read); the cookie carries the plain random token. `_issue_session`
+ADDS a session, `/api/logout` drops only the caller's, a password change drops all of them
+(`_drop_all_sessions`), and `_close_stale_ws` re-validates every open `/ws` socket (code 4401) on
+logout / password change and every 5 s in the push loop, because the handshake is the only place
+the cookie is read. The pre-upgrade single `settings.session_token` is honoured once and moved
+into the new store (`_session_ok`), so an update does not sign the admin out; `quota/factory_reset.py`
+keeps `session_tokens` under `--keep-users`. Real multi-account admins (per-admin password, roles,
+per-admin 2FA/passkeys) are NOT built yet.

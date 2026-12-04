@@ -3370,28 +3370,80 @@ def test_internet_schedule_api(client):
     assert c.get("/api/schedules").json()["schedules"] == []
 
 
-def test_dashboard_socket_is_closed_when_the_session_is_replaced(client):
-    c, _, _ = client
-    """Regression: the /ws handshake was the only auth check, so after another
-    sign-in (or a logout) the old browser kept getting live snapshots and never
-    returned to the login screen until a manual refresh. A new login/logout
-    must now end every older socket with code 4401."""
-    from starlette.websockets import WebSocketDisconnect
+def _me(c, token):
+    return c.get("/api/me", headers={"cookie": f"qmsession={token}"}).json()["authenticated"]
 
+
+def _new_session(c):
+    """Sign in and return that session's cookie token."""
+    assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+    return c.cookies.get("qmsession")
+
+
+def test_two_devices_can_be_signed_in_at_once(client):
+    """Signing in on a second device must NOT sign the first one out."""
+    c, _, _ = client
+    a = _new_session(c)
+    b = _new_session(c)
+    assert a != b
+    assert _me(c, a) and _me(c, b)
+
+
+def test_logout_ends_only_that_session(client):
+    c, _, _ = client
+    a = _new_session(c)
+    b = _new_session(c)
+    assert c.post("/api/logout", headers={"cookie": f"qmsession={a}"}).status_code == 200
+    assert not _me(c, a), "a logged-out cookie must never work again"
+    assert _me(c, b), "the other device stays signed in"
+
+
+def test_password_change_signs_every_device_out(client):
+    c, _, _ = client
+    a = _new_session(c)
+    b = _new_session(c)
+    r = c.post("/api/password", json={"current": "admin", "new": "Str0ng!Passw0rd42"},
+               headers={"cookie": f"qmsession={a}"})
+    assert r.status_code == 200, r.text
+    assert not _me(c, a) and not _me(c, b)
+
+
+def test_session_count_is_capped(client):
+    c, _, _ = client
+    tokens = [_new_session(c) for _ in range(12)]
+    assert not _me(c, tokens[0]), "the oldest session is dropped past the cap"
+    assert _me(c, tokens[-1])
+
+
+def test_a_pre_upgrade_single_token_still_works_once(client):
+    """An install updated from a build with one plain `session_token` must not
+    sign the admin out: the old token is accepted and moved into the new store."""
+    c, db, _ = client
+    _get_loop().run_until_complete(db.set_setting("session_token", "legacy-token-123"))
+    assert _me(c, "legacy-token-123")
+    assert _get_loop().run_until_complete(db.get_setting("session_token")) == ""
+    assert _me(c, "legacy-token-123"), "still valid after the migration"
+    c.post("/api/logout", headers={"cookie": "qmsession=legacy-token-123"})
+    assert not _me(c, "legacy-token-123")
+
+
+def test_dashboard_socket_stays_open_when_another_device_signs_in(client):
+    c, _, _ = client
     _login(c)
     with c.websocket_connect("/ws") as ws:
         assert ws.receive_json()["type"] == "snapshot"
-        # A second sign-in (another device) rotates the single session token.
-        assert c.post("/api/login", json={"password": "admin"}).status_code == 200
-        with pytest.raises(WebSocketDisconnect) as exc:
-            ws.receive_json()
-        assert exc.value.code == 4401
+        _new_session(c)  # a second device
+        ws.send_text("ping")
+        assert ws.receive_json()["type"] == "pong"
 
 
 def test_dashboard_socket_is_closed_on_logout(client):
-    c, _, _ = client
+    """Regression: the /ws handshake was the only auth check, so after a logout
+    the old browser kept getting live snapshots. Logging out must end the
+    socket (code 4401)."""
     from starlette.websockets import WebSocketDisconnect
 
+    c, _, _ = client
     _login(c)
     with c.websocket_connect("/ws") as ws:
         assert ws.receive_json()["type"] == "snapshot"
@@ -3401,10 +3453,15 @@ def test_dashboard_socket_is_closed_on_logout(client):
         assert exc.value.code == 4401
 
 
-def test_dashboard_socket_survives_while_the_session_is_current(client):
+def test_dashboard_socket_is_closed_when_the_password_changes(client):
+    from starlette.websockets import WebSocketDisconnect
+
     c, _, _ = client
     _login(c)
     with c.websocket_connect("/ws") as ws:
         assert ws.receive_json()["type"] == "snapshot"
-        ws.send_text("ping")
-        assert ws.receive_json()["type"] == "pong"
+        r = c.post("/api/password", json={"current": "admin", "new": "Str0ng!Passw0rd42"})
+        assert r.status_code == 200, r.text
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 4401

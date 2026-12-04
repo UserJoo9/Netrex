@@ -485,14 +485,76 @@ def create_app(
         except RuntimeError:
             pass
 
+    # -- admin sessions (several devices can be signed in at once) ----------
+    # A session is a random cookie token; only its SHA-256 is stored (settings
+    # key ``session_tokens``: {hash: created_ts}). A new sign-in ADDS a session
+    # instead of replacing the only one, so two devices stay signed in. Logout
+    # drops just that session; a password change drops all of them. Capped, and
+    # expired entries are pruned on every read.
+    SESSIONS_KEY = "session_tokens"
+    MAX_SESSIONS = 10
+    sessions_lock = asyncio.Lock()
+
+    def _token_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    async def _load_sessions() -> dict[str, float]:
+        raw = await database.get_setting(SESSIONS_KEY, "")
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {}
+        now = time.time()
+        return {h: ts for h, ts in data.items()
+                if isinstance(h, str) and isinstance(ts, (int, float))
+                and now - ts < SESSION_TTL_SEC}
+
+    async def _save_sessions(sessions: dict[str, float]) -> None:
+        await database.set_setting(SESSIONS_KEY, json.dumps(sessions))
+
+    async def _session_ok(token: str) -> bool:
+        if not token:
+            return False
+        if _token_hash(token) in await _load_sessions():
+            return True
+        # Pre-multi-session installs kept ONE plain token: honour it once and
+        # move it into the new store, so an update doesn't sign the admin out.
+        legacy = await database.get_setting("session_token", "")
+        if legacy and hmac.compare_digest(token, legacy):
+            async with sessions_lock:
+                sessions = await _load_sessions()
+                sessions[_token_hash(token)] = time.time()
+                await _save_sessions(sessions)
+                await database.set_setting("session_token", "")
+            return True
+        return False
+
+    async def _add_session(token: str) -> None:
+        async with sessions_lock:
+            sessions = await _load_sessions()
+            sessions[_token_hash(token)] = time.time()
+            while len(sessions) > MAX_SESSIONS:
+                sessions.pop(min(sessions, key=sessions.get))
+            await _save_sessions(sessions)
+
+    async def _drop_session(token: str) -> None:
+        async with sessions_lock:
+            sessions = await _load_sessions()
+            sessions.pop(_token_hash(token), None)
+            await _save_sessions(sessions)
+
+    async def _drop_all_sessions() -> None:
+        async with sessions_lock:
+            await _save_sessions({})
+            await database.set_setting("session_token", "")
+
     async def _require_auth(request: Request) -> None:
         """FastAPI dependency: every admin route (and the WS handshake) needs a
         valid session cookie. Without it a quota-blocked device could POST
         /api/devices/{id}/topup and unblock itself — the product's whole point.
         """
         token = request.cookies.get(COOKIE_NAME, "")
-        stored = await database.get_setting("session_token", "")
-        if not token or not stored or not hmac.compare_digest(token, stored):
+        if not await _session_ok(token):
             raise HTTPException(401, "not logged in")
 
     # -- report IP gate (source-IP whitelist for /report) ---------------------
@@ -529,8 +591,7 @@ def create_app(
     async def _require_local_share_access(request: Request) -> None:
         """Allow access to local share from private LAN subnets or if authenticated admin."""
         token = request.cookies.get(COOKIE_NAME, "")
-        stored = await database.get_setting("session_token", "")
-        if token and stored and hmac.compare_digest(token, stored):
+        if await _session_ok(token):
             return
 
         host = request.client.host if request.client else ""
@@ -1374,8 +1435,7 @@ def create_app(
 
     async def _check_ws_local_share_access(ws: WebSocket) -> bool:
         token = ws.cookies.get(COOKIE_NAME, "")
-        stored = await database.get_setting("session_token", "")
-        if token and stored and hmac.compare_digest(token, stored):
+        if await _session_ok(token):
             return True
         host = ws.client.host if ws.client else ""
         try:
@@ -4283,8 +4343,7 @@ def create_app(
 
     async def _issue_session(response: Response) -> None:
         token = secrets.token_hex(24)
-        await database.set_setting("session_token", token)
-        await _close_stale_ws()  # the previous session's live feed ends now
+        await _add_session(token)
         response.set_cookie(COOKIE_NAME, token, httponly=True,
                             samesite="lax", secure=_secure_cookies(),
                             max_age=SESSION_TTL_SEC)
@@ -4370,19 +4429,17 @@ def create_app(
         return {"ok": True}
 
     @app.post("/api/logout")
-    async def logout(response: Response) -> dict[str, Any]:
-        # Rotate the stored token so the just-deleted cookie can NEVER be
-        # replayed against a session (defense-in-depth for a stolen cookie).
-        await database.set_setting("session_token", secrets.token_hex(24))
+    async def logout(request: Request, response: Response) -> dict[str, Any]:
+        # Drop THIS session server-side so the just-deleted cookie can never be
+        # replayed (defense-in-depth for a stolen cookie); other devices stay in.
+        await _drop_session(request.cookies.get(COOKIE_NAME, ""))
         await _close_stale_ws()
         response.delete_cookie(COOKIE_NAME)
         return {"ok": True}
 
     @app.get("/api/me")
     async def me(request: Request) -> dict[str, Any]:
-        token = request.cookies.get(COOKIE_NAME, "")
-        stored = await database.get_setting("session_token", "")
-        if not token or not stored or not hmac.compare_digest(token, stored):
+        if not await _session_ok(request.cookies.get(COOKIE_NAME, "")):
             return {"authenticated": False}
         return {"authenticated": True}
 
@@ -4390,9 +4447,7 @@ def create_app(
     async def change_password(request: Request, body: PasswordUpdate) -> dict[str, Any]:
         # Must be a valid logged-in session — a wrong password is a 400, not a
         # 401: the client maps 401 to "session expired" and logs the user out.
-        token = request.cookies.get(COOKIE_NAME, "")
-        stored_token = await database.get_setting("session_token", "")
-        if not token or not stored_token or not hmac.compare_digest(token, stored_token):
+        if not await _session_ok(request.cookies.get(COOKIE_NAME, "")):
             raise HTTPException(401, "not logged in")
         stored = await database.get_setting("admin_password")
         valid, _ = _verify_password(body.current, stored)
@@ -4404,7 +4459,7 @@ def create_app(
         await database.set_setting("admin_password", _hash_password(body.new))
         # Password change invalidates every existing session (the current one
         # included — the client re-logs-in with the new password).
-        await database.set_setting("session_token", secrets.token_hex(24))
+        await _drop_all_sessions()
         await _close_stale_ws()
         # Clear the factory-default marker: WAN mode is now allowed.
         await database.set_setting("admin_password_default", "0")
@@ -4481,10 +4536,9 @@ def create_app(
         """Close every dashboard socket whose session is no longer the current
         one (code 4401, the same code the handshake uses). Never raises."""
         try:
-            stored = await database.get_setting("session_token", "")
             for sock in list(active_ws):
                 tok = ws_tokens.get(sock, "")
-                if stored and tok and hmac.compare_digest(tok, stored):
+                if tok and await _session_ok(tok):
                     continue
                 active_ws.discard(sock)
                 ws_tokens.pop(sock, None)
@@ -4500,8 +4554,7 @@ def create_app(
         # Authenticate the handshake like the REST routes: without a valid
         # session cookie the socket is closed before a single snapshot leaks.
         token = ws.cookies.get(COOKIE_NAME, "")
-        stored = await database.get_setting("session_token", "")
-        if not token or not stored or not hmac.compare_digest(token, stored):
+        if not await _session_ok(token):
             await ws.close(code=4401)
             return
         await ws.accept()

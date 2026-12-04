@@ -46,6 +46,7 @@ KEEP_USERS_TABLES = frozenset({
 #: settings kept with --keep-users (exact keys, or prefixes ending in "_").
 KEEP_USERS_SETTINGS = (
     "admin_password", "admin_password_default", "totp_", "session_token",
+    "session_tokens",
     "passkeys", "tls_", "bundle_source",
 )
 
