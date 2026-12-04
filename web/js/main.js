@@ -48,6 +48,7 @@ let loginPw = "";   // password kept in memory between the password and the 2FA 
 let loginBusy = false;   // one login request at a time, across every re-render
 let loginEpoch = 0;      // a response from an older screen must never redraw a newer one
 let loginLockedUntil = 0;  // ms timestamp until a 429 lockout lifts (Enter-submit guard)
+let loginNotice = null;    // {ip, mac, name, at}: who signed in and replaced THIS browser's session
 function renderLogin(step = "password", error = "", lockedSec = 0) {
   const epoch = ++loginEpoch;
   // A 429 from /api/login (or the passkey flow) means the sign-in is
@@ -86,6 +87,13 @@ function renderLogin(step = "password", error = "", lockedSec = 0) {
     } finally { loginBusy = false; pkBtn.disabled = false; }
   } }, icon("shield", 15), t("pk.login"));
   if (step !== "totp" && hasLocalPasskey()) passkeyBlocker().then((b) => { if (b === null && epoch === loginEpoch) pkBtn.hidden = false; }).catch(() => {});
+  // Another device signed in with the admin password and took over: say who (IP, MAC, name, time).
+  const notice = loginNotice ? h("div", { class: "login-notice", role: "alert" },
+    h("b", {}, t("login.replaced")),
+    ...[["ip", loginNotice.ip], ["mac", loginNotice.mac], ["name", loginNotice.name]].map(([k, v]) =>
+      h("div", { class: "ln-row" }, h("span", {}, t("login.replaced." + k)), h("code", {}, v || t("login.replaced.unknown")))),
+    loginNotice.at ? h("div", { class: "ln-row" }, h("span", {}, t("login.replaced.at")), h("code", {}, new Date(loginNotice.at * 1000).toLocaleString())) : null,
+    h("p", {}, t("login.replaced.hint"))) : null;
   const form = h("form", { class: "login-card", onsubmit: async (e) => {
     e.preventDefault();
     if (loginBusy || Date.now() < loginLockedUntil) return;
@@ -107,6 +115,7 @@ function renderLogin(step = "password", error = "", lockedSec = 0) {
   } },
     h("img", { class: "logo-lg", src: "logo.svg", alt: "" }),
     h("div", {}, h("h1", {}, t("login.title")), h("p", {}, t("login.sub"))),
+    notice,
     step === "totp" ? code : pw, err,
     btn, pkBtn);
   mount(document.getElementById("root"), h("div", { class: "login" }, form));
@@ -198,7 +207,8 @@ store.subscribe((s) => {
 async function boot() {
   let me = { authenticated: false };
   try { me = await api.get("/api/me"); } catch { /* server unreachable */ }
-  if (!me.authenticated) { store.set({ authed: false }); return; }
+  if (!me.authenticated) { loginNotice = me.replaced_by || null; store.set({ authed: false }); return; }
+  loginNotice = null;
   store.set({ authed: true, route: routeId() });
   await refresh();
   maybeWelcome(refresh);
@@ -208,7 +218,12 @@ async function boot() {
   if (!stopLive) stopLive = startLive((snap) => { let j = ""; try { j = JSON.stringify(snap); } catch { /* draw anyway */ } if (j && j === lastSnap) return; lastSnap = j; store.set({ dashboard: snap }); }, (live) => { clearTimeout(offTimer); if (live) store.set({ live: true }); else offTimer = setTimeout(() => store.set({ live: false }), 2500); });
 }
 
-setUnauthorizedHandler(() => { if (stopLive) stopLive(); stopLive = null; closeDrawer(); store.set({ authed: false, dashboard: null, live: false }); });
+setUnauthorizedHandler(() => {
+  if (stopLive) stopLive(); stopLive = null; closeDrawer();
+  // Ask the server whether this session was replaced (and by whom) before the sign-in screen draws.
+  api.get("/api/me").then((me) => { loginNotice = (me && me.replaced_by) || null; }).catch(() => {})
+    .finally(() => store.set({ authed: false, dashboard: null, live: false }));
+});
 window.addEventListener("hashchange", () => { if (store.get().authed) { closeDrawer(); store.set({ route: routeId(), navOpen: false }); } });
 
 // A chosen <select> keeps focus, which would pause live refresh; release it once a value is picked.
