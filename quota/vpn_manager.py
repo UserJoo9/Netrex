@@ -451,7 +451,19 @@ class VpnManager:
                 req = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
                        "User-Agent: QuotaManager/1.0\r\nConnection: close\r\n\r\n")
                 sock.sendall(req.encode("ascii"))
-                data = sock.recv(4096)
+                # L-80-2: keep reading until the header block is complete.
+                # A single recv(4096) can return a status line split across
+                # packets ("HTTP/1.1 20" + "4 ..."), which parsed as a bogus
+                # status and failed the connect on a healthy tunnel. Bounded
+                # at 64 KiB so a response without a header terminator can
+                # never grow the buffer without limit; the socket timeout
+                # bounds the wait.
+                data = b""
+                while b"\r\n\r\n" not in data and len(data) < 65536:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
             finally:
                 sock.close()
             if not data:
@@ -854,7 +866,19 @@ class VpnManager:
             self._append_log(f"[INFO] VPN tunnel verified. Interface: {self.tun_interface}")
 
             # Persist VPN share settings ONLY after verification passes (§2.4).
-            await self._persist_share_settings(node)
+            # Its own try: a DB failure here is check "persist", never the
+            # spawn/launch failure of the block around it (L-80-3) — the
+            # tunnel was verified, the launch did not fail. A mid-sequence
+            # partial write is tolerated: the next successful connect
+            # overwrites all four settings. Fail closed via _fail_connect
+            # (sing-box killed, STATE_ERROR, never CONNECTED).
+            try:
+                await self._persist_share_settings(node)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                return await self._fail_connect(
+                    node, "persist", f"Failed to persist VPN share settings: {e}")
 
             # Reconcile policy routing
             try:
@@ -1007,8 +1031,26 @@ class VpnManager:
 
                 data = await self._fetch_clash(clash_url)
                 if data:
-                    self._clash_miss_count = 0
-                    await self._process_clash_data(data)
+                    # L-80-1: a processing exception counts as a Clash miss —
+                    # the counter resets only AFTER successful processing.
+                    # Before this fix the reset ran before processing and the
+                    # outer except only logged, so a 200 with a malformed
+                    # payload (e.g. non-numeric downloadTotal) looped forever
+                    # with the counter frozen: never demoting, metrics stale,
+                    # state stuck CONNECTED.
+                    try:
+                        await self._process_clash_data(data)
+                    except Exception as e:
+                        log.debug("Clash payload processing error: %s", e)
+                        if self.state == STATE_CONNECTED:
+                            self._clash_miss_count += 1
+                            if self._clash_miss_count >= CLASH_MISS_LIMIT:
+                                await self._handle_verified_drop(
+                                    "Clash control plane data unusable for "
+                                    "3 consecutive polls (6s)")
+                                break
+                    else:
+                        self._clash_miss_count = 0
                 elif self.state == STATE_CONNECTED:
                     # Control plane dark: count consecutive misses; demote at 3.
                     self._clash_miss_count += 1
