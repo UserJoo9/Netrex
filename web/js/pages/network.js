@@ -42,7 +42,7 @@ export default function network(ctx) {
   const st = (live.status && live.status.state) || "";
   const sp = d?.shaping, rebuilding = !!(sp && sp.available && !sp.applied), vpnOn = st === "on" || st === "connected" || st === "active";
   const capped = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name }))).filter((x) => x.limit_down_mbps || x.limit_up_mbps);
-  const stChip = st ? chip(st === "connected" || st === "active" ? "ok" : st === "error" ? "danger" : "", st) : null;
+  const stChip = st ? chip(st === "connected" || st === "active" ? "ok" : st === "error" ? "danger" : "", vpnOn ? `${st} · ${t("n.share.v6chip")}` : st) : null;
 
   function leaseDialog() {
     const devs = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name })));
@@ -151,6 +151,9 @@ export default function network(ctx) {
     h("section", { class: "card c5" },
       h("header", { class: "card-h" }, h("h3", {}, t("nav.vpn")), stChip),
       row(t("n.share"), t("n.share.d"), vs.enabled, run(() => post({ vpn_share: !vs.enabled }))),
+      // P0-4 (b): the share is IPv4-only — say so under the switch whenever
+      // it is on, so "ON" is never read as "everything is hidden".
+      vs.enabled ? h("div", { class: "warnbox" }, t("n.share.v6warn"), h("div", { style: { "margin-top": "4px" } }, t("n.share.v6warn.d"))) : null,
       vs.interface ? h("div", { class: "kv", style: { margin: "6px 0 10px" } }, h("div", {}, h("span", { class: "k" }, t("n.share.iface")), h("span", { class: "v mono" }, vs.interface))) : null,
       h("div", { style: { "border-top": "1px solid var(--line)" } }, row(t("n.rand"), t("n.rand.d"), c.decline_random_macs, run(() => post({ decline_random_macs: !c.decline_random_macs }))),
         !c.decline_random_macs ? h("button", { type: "button", class: "btn ghost sm", onclick: run(() => post({ decline_random_macs: true, decline_random_macs_existing: true })) }, t("n.rand.old")) : null)),
@@ -160,7 +163,9 @@ export default function network(ctx) {
         h("div", {}, h("span", { class: "k" }, t("n.st.down")), h("span", { class: "v" }, c.total_down_mbps ? `${num(c.total_down_mbps, 0)} ${t("unit.mbps")}` : "—")),
         h("div", {}, h("span", { class: "k" }, t("n.st.up")), h("span", { class: "v" }, c.total_up_mbps ? `${num(c.total_up_mbps, 0)} ${t("unit.mbps")}` : "—")),
         h("div", {}, h("span", { class: "k" }, t("n.st.lan")), h("span", { class: "v" }, `${num(c.lan_rate_mbps || 1000, 0)} ${t("unit.mbps")}`)),
-        h("div", {}, h("span", { class: "k" }, t("n.st.vpn")), h("span", { class: "v" }, vpnOn ? `${t("n.st.on")} · ${(live.status && live.status.interface) || vs.interface || ""}` : t("n.st.off"))),
+        // P0-4 (b): never a bare "On" — the short warning (which opens with
+        // "IPv4 only") qualifies the state inline, with the tunnel iface.
+        h("div", {}, h("span", { class: "k" }, t("n.st.vpn")), h("span", { class: "v" }, vpnOn ? `${t("n.st.on")} (${t("n.share.v6warn")}) · ${(live.status && live.status.interface) || vs.interface || ""}` : t("n.st.off"))),
         h("div", {}, h("span", { class: "k" }, t("n.st.caps")), h("span", { class: "v" }, num(capped.length, 0)))),
       capped.length ? h("div", { style: { "margin-top": "10px" } }, capped.slice(0, 30).map((x) => h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } }, h("span", { class: "d-ic" }, icon("laptop", 16)), h("div", { class: "c-name" }, x.name || iso(x.mac), h("span", { class: "mono" }, x.owner)), h("span", { class: "sub" }, `↓${x.limit_down_mbps || "∞"} ↑${x.limit_up_mbps || "∞"}`)))) : h("div", { class: "empty", style: { "margin-top": "8px" } }, t("n.st.nocaps"))),
     h("section", { class: "card c12" },

@@ -17,6 +17,8 @@ Fixed:
 - Signing in on a second device, signing out or changing the password now ends the older dashboard session right away. Before, the older screen kept showing live data until you refreshed it, even though it was no longer signed in; now it returns to the sign-in page by itself.
 - The DNS & ad blocking tab no longer tries to show thousands of domain rules at once — long rule lists are now split into pages of 50, so the tab stays fast even with very large imported blocklists.
 - Moving the cable to a different gateway network card could stop new devices from getting an address, even while DNS and internet still seemed to work. The gateway now detects the active card and reconnects DHCP and speed limits to it automatically, including after a restart, so devices can join and renew without manual network-file edits.
+- The VPN no longer says 'Connected' until the tunnel is actually verified.
+- VPN share now says clearly it covers IPv4 only — IPv6 traffic was never going through the tunnel.
 
 ## [0.6.0] — 2026-11-27
 

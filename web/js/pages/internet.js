@@ -96,6 +96,10 @@ export default function internet(ctx) {
   const saveAuto = run(async () => { await api.post("/api/wan/renew-config", { enabled: draft.enabled, minutes: Math.max(5, draft.minutes || 15) }); draft = null; }, t("q.saved"));
 
   const v6 = x.v6;
+  // P0-4 (b): the VPN share is IPv4-only — the v6 card says so while the
+  // share switch is on. The dashboard snapshot carries the switch state
+  // (same payload the Network page reads as d.vpn_share).
+  const shareOn = !!(d.vpn_share && d.vpn_share.enabled);
   const probe = run(async () => { await api.post("/api/network/ipv6/probe"); }, t("i.v6.probed"));
   const ts = x.ts;
   const field = (label, input, hint) => h("div", { class: "field" }, h("label", {}, label), input, hint ? h("span", { class: "sub" }, hint) : null);
@@ -114,7 +118,7 @@ export default function internet(ctx) {
         field(t("i.auto.min"), minutes), h("div", { class: "fa", style: { "margin-top": "16px" } }, h("button", { type: "button", class: "btn primary sm", onclick: saveAuto }, t("i.save"))))
         : h("p", { class: "sub" }, t("i.auto.na"))),
     h("section", { class: "card c6" },
-      h("header", { class: "card-h" }, h("h3", {}, t("i.v6")), v6 ? chip(v6.wan_ipv6_active ? "ok" : "", v6.wan_ipv6_active ? t("i.v6.active") : t("i.v6.inactive")) : null),
+      h("header", { class: "card-h" }, h("h3", {}, t("i.v6")), v6 ? h("div", { style: { display: "flex", gap: "8px", "flex-wrap": "wrap" } }, chip(v6.wan_ipv6_active ? "ok" : "", v6.wan_ipv6_active ? t("i.v6.active") : t("i.v6.inactive")), shareOn ? chip("warn", t("i.v6.notunneled")) : null) : null),
       v6 ? [kv([[t("i.v6.prefix"), v6.lan_prefix || "–", true], [t("i.v6.gw"), v6.lan_gateway || "–", true], [t("i.v6.mode"), v6.lan_mode || "–"], [t("i.v6.addr"), v6.wan_ipv6_address ? iso(v6.wan_ipv6_address) : "–", true],
         [t("i.v6.direct"), num(v6.direct_devices || 0, 0)], [t("i.v6.last"), v6.last_probe_time ? new Date(v6.last_probe_time * 1000).toLocaleString("en-GB") : t("i.v6.never")]]),
         v6.last_probe_details ? h("p", { class: "sub", style: { "margin-top": "10px" } }, v6.last_probe_details) : null,
