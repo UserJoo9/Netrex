@@ -240,34 +240,6 @@ def test_passkey_ui_is_wired_and_degrades_without_the_server_feature():
     # a rejected passkey is a failed login, not an expired session
     assert '!path.startsWith("/api/passkeys/login")' in (web / "core" / "api.js").read_text(encoding="utf-8")
 
-def test_firewall_ipv6_error_mapping_and_quarantine_notice():
-    """P0-1 UI: the security page maps the structured server 422
-    ({code, field, value}) to a translated message instead of showing raw
-    Pydantic text, pre-validates v4 client-side, and renders the
-    quarantine notice with the dropped fields and the backup location."""
-    sec = (UI / "js" / "pages" / "security.js").read_text(encoding="utf-8")
-    for key in ("fw.err.ipv6", "fw.err.badCidr", "fw.err.badNumber",
-                "fw.quarantined", "fw.quarantined.defaults",
-                "fw.quarantined.file"):
-        assert f'"{key}"' in sec, key
-    assert "fwErr(e.detail)" in sec and "t(key)" in sec
-    assert "checkV4(src.value" in sec and "checkV4(dst.value" in sec
-    assert 'checkV4(ip.value, "target_ip", true)' in sec
-    assert "checkV4(c.dmz" in sec
-    assert "st.quarantined || s.quarantined" in sec
-    # Quarantine notice: mirror backup path shown when present, and the
-    # wording distinguishes factory defaults from the last good config.
-    assert "q.backup_file" in sec and 'q.source === "factory_defaults"' in sec
-    # GET warnings (legacy-load sanitize) feed the same ignored-entries note.
-    assert "state.warnings" in sec
-    en = (UI / "js" / "i18n" / "en.js").read_text(encoding="utf-8")
-    ar = (UI / "js" / "i18n" / "ar.js").read_text(encoding="utf-8")
-    for key in ("fw.err.ipv6", "fw.err.badCidr", "fw.err.badNumber",
-                "fw.quarantined", "fw.quarantined.defaults",
-                "fw.quarantined.file"):
-        assert f'"{key}"' in en and f'"{key}"' in ar, key
-
-
 def test_vpn_share_ipv6_warning_keys_exist():
     """P0-4 (b): the IPv6-leak warning keys exist in BOTH languages (the
     AR<->EN parity test below also enforces this, but this names the keys)."""

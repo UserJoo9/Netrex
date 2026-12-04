@@ -49,7 +49,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import time
 from dataclasses import asdict, dataclass, field, is_dataclass
@@ -776,11 +775,6 @@ class FirewallManager:
         #: load_config): {reason, fields, values, backup, backup_file}.
         #: Set once per process; a quarantined config is never retried.
         self._quarantine: dict[str, Any] | None = None
-        #: Warnings from the last :meth:`load_config` sanitize pass (garbage
-        #: entries a legacy stored config still carries — dropped from what
-        #: the dashboard shows, named here). Display-only: the stored JSON
-        #: is never rewritten by a load (see load_config).
-        self._load_warnings: list[str] = []
         self._last_sig: str | None = None
         self._applied_sig: str | None = None
         self._last_apply_ok = False
@@ -817,14 +811,9 @@ class FirewallManager:
 
     @property
     def quarantine_info(self) -> dict[str, Any] | None:
-        """Quarantine record ({reason, fields, values, backup, backup_file,
-        source}) once a poisoned stored config was found, else None."""
+        """Quarantine record ({reason, fields, values, backup, backup_file})
+        once a poisoned stored config was found, else None."""
         return dict(self._quarantine) if self._quarantine else None
-
-    @property
-    def load_warnings(self) -> list[str]:
-        """Warnings from the last :meth:`load_config` sanitize pass."""
-        return list(self._load_warnings)
 
     @property
     def enabled(self) -> bool:
@@ -867,18 +856,6 @@ class FirewallManager:
         A stored config that fails validation (IPv6 values, bad numeric
         guards — the poison the old persist-before-apply bug wrote) is
         QUARANTINED, never applied: see :meth:`_quarantine_poison`.
-
-        A stored config that merely carries garbage (invalid CIDRs, bad
-        ports/protocols — the pre-fix save path persisted these) is
-        SANITIZED on the display path: :meth:`sanitize` drops the bad
-        entries with a warning naming each one, so the dashboard never
-        shows garbage as enforced (the kernel never enforced it — render
-        filters the same way). Display-only: the stored JSON is NOT
-        rewritten — silently rewriting it would destroy the admin's
-        original data with no backup, and the next save via POST
-        sanitizes + stores a clean config anyway, so garbage self-heals
-        on the next edit. The warnings ride in :attr:`load_warnings` /
-        :meth:`status` / ``GET /api/firewall``.
         """
         if self._db is None:
             return self._config
@@ -896,15 +873,11 @@ class FirewallManager:
                     errors = validate_config(data)
                     if errors:
                         return await self._quarantine_poison(data, errors)
-                    clean = self.sanitize(data)
-                    self._load_warnings = list(clean.pop("_warnings", []))
-                    self._config = _merge_defaults(clean)
+                    self._config = _merge_defaults(data)
                     return self._config
             except ValueError:
                 log.warning("firewall: ignoring unparseable firewall_config")
-        clean = self.sanitize(self._config)
-        self._load_warnings = list(clean.pop("_warnings", []))
-        self._config = _merge_defaults(clean)
+        self._config = _merge_defaults(self._config)
         return self._config
 
     async def _load_last_good(self) -> dict[str, Any] | None:
@@ -942,7 +915,6 @@ class FirewallManager:
         reason = "; ".join(
             f"{e['field']}: '{e['value']}' is not valid" for e in errors)
         good = await self._load_last_good()
-        source = "last_good" if good is not None else "factory_defaults"
         if good is None:
             good = config_to_dict(FirewallConfig())
         ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
@@ -980,10 +952,7 @@ class FirewallManager:
         self._quarantine = {"reason": reason, "fields": fields,
                             "values": [e["value"] for e in errors],
                             "backup": backup_setting,
-                            "backup_file": backup_file,
-                            "source": source}
-        self._load_warnings = []  # the replacement config is clean; the
-        # quarantine notice itself names what was dropped
+                            "backup_file": backup_file}
         self._config = _merge_defaults(good)
         log.warning("firewall: quarantined invalid firewall config (%s); "
                     "backup in %s", reason, backup_setting)
@@ -1402,35 +1371,15 @@ class FirewallManager:
         return True
 
     def _write_nft_script(self, cmds: list[list[str]]) -> Path | None:
-        """Serialize rendered commands to one nft script (0600 temp file).
-
-        Created atomically with ``os.open(O_CREAT | O_EXCL, 0o600)`` so
-        the file is never world-readable, even briefly (write-then-chmod
-        left a 0644 window)."""
+        """Serialize rendered commands to one nft script (0600 temp file)."""
         try:
             parent = self._state_dir or self._snapshot_dir
             parent.mkdir(parents=True, exist_ok=True)
-            text = "\n".join(" ".join(c) for c in cmds) + "\n"
-            for attempt in range(3):
-                path = parent / f".fw-apply-{time.time_ns()}-{attempt}.nft"
-                try:
-                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                                 0o600)
-                except FileExistsError:
-                    continue
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        f.write(text)
-                except OSError:
-                    try:
-                        path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    raise
-                return path
-            self._last_error = "nft script write failed: name collision"
-            log.warning("firewall: %s", self._last_error)
-            return None
+            path = parent / f".fw-apply-{time.time_ns()}.nft"
+            path.write_text("\n".join(" ".join(c) for c in cmds) + "\n",
+                            encoding="utf-8")
+            path.chmod(0o600)
+            return path
         except OSError as exc:
             self._last_error = f"nft script write failed: {exc}"
             log.warning("firewall: %s", self._last_error)
@@ -1802,7 +1751,6 @@ class FirewallManager:
             "apply_ok": self._last_apply_ok,
             "last_error": self._last_error,
             "quarantined": self.quarantine_info,
-            "warnings": list(self._load_warnings),
             "bans": self.list_bans(),
             "counters": self._counter_stats,
             "probe_ip": self.probe_ip(),
