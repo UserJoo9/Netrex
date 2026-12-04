@@ -453,6 +453,21 @@ def test_generic_installer_accepts_every_flag_the_updater_passes():
         assert f + ")" in installer, f"install.sh must accept {f}"
 
 
+def test_installer_file_lists_ship_release_keyring():
+    """PR #48: the binary keyring gpgv can read must be copied by BOTH
+    install paths — the tarball installer and the Arch package(). The
+    assertion reads the `for item` line itself, so a comment mentioning
+    the file would not satisfy it."""
+    for relpath in ("packaging/generic/install.sh", "packaging/arch/PKGBUILD"):
+        text = _read(REPO / relpath)
+        m = re.search(r"^\s*for item in ([^;]+); do", text, re.M)
+        assert m, f"{relpath} must keep its `for item` install list"
+        items = m.group(1).split()
+        assert "release-keyring.gpg" in items, (
+            f"{relpath}: release-keyring.gpg must be in the `for item` list "
+            "(next to quota-manager.gpg) or the install silently skips it")
+
+
 def test_openwrt_installer_supports_apk_and_opkg():
     """OpenWrt 25.12 dropped opkg for apk - the docs/installer must not assume
     either (community report on the project's video)."""

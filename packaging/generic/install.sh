@@ -57,7 +57,7 @@ fi
 # Upgrade: stop the live service, keep the venv (pip is incremental), replace the code.
 systemctl stop "$SERVICE" 2>/dev/null || true
 mkdir -p "$APP_DIR"
-for item in run.py requirements-linux.txt LICENSE quota-manager.gpg core quota api web scripts bin; do
+for item in run.py requirements-linux.txt LICENSE quota-manager.gpg release-keyring.gpg core quota api web scripts bin; do
     [ -e "$HERE/$item" ] || continue
     rm -rf "${APP_DIR:?}/$item"
     cp -a "$HERE/$item" "$APP_DIR/$item"
