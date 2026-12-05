@@ -34,10 +34,14 @@ Safe apply
 ``apply`` first runs :meth:`FirewallManager.sanitize`, which refuses configs
 that could lock the admin out (a deny rule matching the client subnet / the
 box's own IPs), snapshots the current ruleset + config (``data/firewall_snapshots``
-+ the ``firewall_last_good`` DB setting), programs the new rules, then starts a
-watchdog that re-verifies the ruleset invariant after ``watchdog_seconds`` and
-**auto-reverts** to the last-good config if it failed. Every ban (brute-force,
-port-scan, manual) lands in ``@fw_bans`` with a kernel timeout and a DB event.
++ the ``firewall_last_good`` / ``firewall_prev_good`` DB settings), programs
+the new rules, then starts a watchdog that re-verifies the ruleset invariant
+after ``watchdog_seconds`` and **auto-reverts** to the pre-apply config if it
+failed. ``firewall_last_good`` is the config that JUST applied (the fallback
+a poisoned stored config boots onto); ``firewall_prev_good`` is the config in
+force before it — the one-step undo, read only by the watchdog and manual
+Revert. Every ban (brute-force, port-scan, manual) lands in ``@fw_bans`` with
+a kernel timeout and a DB event.
 
 Like the packet engine, this module degrades gracefully: no ``nft``/no root =>
 ``available`` becomes False and every kernel op is a no-op. The command runner
@@ -49,9 +53,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Any, Callable
@@ -99,19 +104,47 @@ def _default_run_command(argv: list[str]) -> tuple[int, str]:
 
 
 def _cidr(value: str) -> str | None:
-    """Normalize an IPv4 CIDR string (``192.168.2.0/24``); None when invalid."""
+    """Normalize an IPv4 CIDR string (``192.168.2.0/24``); None when invalid.
+
+    IPv6 is NOT valid here — the firewall path is v4-only by design (P0-1):
+    a v6 value returns None exactly like garbage, and the validation layer
+    above rejects it with the field + value named instead of letting it
+    reach nft, where it would flush the table fail-open.
+    """
     try:
-        return str(ip_network(value, strict=False))
+        net = ip_network(value, strict=False)
+        return str(net) if net.version == 4 else None
     except ValueError:
         return None
 
 
 def _as_ip(value: str) -> str | None:
-    """Normalize a bare IPv4 address; None when invalid."""
+    """Normalize a bare IPv4 address; None when invalid (incl. IPv6)."""
     try:
-        return str(ip_address(value))
+        addr = ip_address(value)
+        return str(addr) if addr.version == 4 else None
     except ValueError:
         return None
+
+
+def _is_v6(value: Any) -> bool:
+    """True when ``value`` parses as an IPv6 address or CIDR."""
+    try:
+        return ip_network(str(value), strict=False).version == 6
+    except ValueError:
+        try:
+            return ip_address(str(value)).version == 6
+        except ValueError:
+            return False
+
+
+#: Bounds for the numeric guard dicts — the single source of truth, shared
+#: with the Pydantic models in api/schemas.py (same numbers, same meaning).
+SYN_FLOOD_RATE_MIN, SYN_FLOOD_RATE_MAX = 1, 1000
+SYN_FLOOD_BURST_MIN, SYN_FLOOD_BURST_MAX = 1, 10000
+BRUTE_FORCE_THRESHOLD_MIN, BRUTE_FORCE_THRESHOLD_MAX = 1, 1000
+BAN_SECONDS_MIN, BAN_SECONDS_MAX = 60, 604800
+SCAN_THRESHOLD_MIN, SCAN_THRESHOLD_MAX = 1, 100000
 
 
 def _net_containing(networks: list[str], host: str) -> str | None:
@@ -288,6 +321,87 @@ def _merge_keep_private(data: dict[str, Any]) -> dict[str, Any]:
     merged = _merge_defaults(data)
     merged.update(extras)
     return merged
+
+
+#: Numeric-guard shapes validated by :func:`validate_config`:
+#: key -> {field: (min, max)}.
+_GUARD_BOUNDS: dict[str, dict[str, tuple[int, int]]] = {
+    "syn_flood": {"rate": (SYN_FLOOD_RATE_MIN, SYN_FLOOD_RATE_MAX),
+                  "burst": (SYN_FLOOD_BURST_MIN, SYN_FLOOD_BURST_MAX)},
+    "brute_force": {"threshold": (BRUTE_FORCE_THRESHOLD_MIN,
+                                  BRUTE_FORCE_THRESHOLD_MAX),
+                    "ban_seconds": (BAN_SECONDS_MIN, BAN_SECONDS_MAX)},
+    "scan_detect": {"syn_threshold": (SCAN_THRESHOLD_MIN, SCAN_THRESHOLD_MAX),
+                    "ban_seconds": (BAN_SECONDS_MIN, BAN_SECONDS_MAX)},
+}
+
+
+def validate_config(data: dict[str, Any]) -> list[dict[str, str]]:
+    """Find poison in a firewall config WITHOUT mutating it.
+
+    Flags only what the kernel cannot run or what would corrupt state: any
+    IPv6 value in an IP/CIDR field, and numeric guard values that are not
+    numbers or are out of bounds. Garbage (non-v6) CIDR strings are NOT
+    flagged here — :meth:`FirewallManager.sanitize` drops them with a
+    warning, which is the legacy-tolerant path for stored configs.
+    Returns ``[{field, value, reason}]`` with reason ``ipv6_not_supported``
+    or ``bad_number``; ``[]`` when clean. Field names use the
+    ``rules[0].src`` / ``allow_cidrs[1]`` / ``syn_flood.rate`` shape the API
+    also reports, so one message fits both surfaces.
+    """
+    errors: list[dict[str, str]] = []
+
+    def _check_ip(field: str, value: Any) -> None:
+        if value is None:
+            return
+        v = str(value).strip()
+        if not v:
+            return
+        if _is_v6(v):
+            errors.append({"field": field, "value": v,
+                           "reason": "ipv6_not_supported"})
+
+    for i, r in enumerate(data.get("rules", []) or []):
+        if isinstance(r, dict):
+            _check_ip(f"rules[{i}].src", r.get("src"))
+            _check_ip(f"rules[{i}].dst", r.get("dst"))
+    for i, s in enumerate(data.get("services", []) or []):
+        if isinstance(s, dict):
+            _check_ip(f"services[{i}].source", s.get("source"))
+    for i, f in enumerate(data.get("port_forwards", []) or []):
+        if isinstance(f, dict):
+            _check_ip(f"port_forwards[{i}].target_ip", f.get("target_ip"))
+    for i, c in enumerate(data.get("allow_cidrs", []) or []):
+        _check_ip(f"allow_cidrs[{i}]", c)
+    for i, c in enumerate(data.get("deny_cidrs", []) or []):
+        _check_ip(f"deny_cidrs[{i}]", c)
+    _check_ip("dmz", data.get("dmz"))
+    _check_ip("probe_ip", data.get("probe_ip"))
+
+    for key, fields in _GUARD_BOUNDS.items():
+        val = data.get(key)
+        if val is None:
+            continue
+        if is_dataclass(val) and not isinstance(val, type):
+            val = asdict(val)
+        if not isinstance(val, dict):
+            errors.append({"field": key, "value": str(val),
+                           "reason": "bad_number"})
+            continue
+        for fname, (lo, hi) in fields.items():
+            if fname not in val or val[fname] is None:
+                continue
+            raw = val[fname]
+            try:
+                n = int(raw)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                errors.append({"field": f"{key}.{fname}", "value": str(raw),
+                               "reason": "bad_number"})
+                continue
+            if isinstance(raw, bool) or not lo <= n <= hi:
+                errors.append({"field": f"{key}.{fname}", "value": str(raw),
+                               "reason": "bad_number"})
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +776,21 @@ class FirewallManager:
         self._config: dict[str, Any] = config_to_dict(
             getattr(cfg, "firewall", None) or FirewallConfig())
         self._last_good: dict[str, Any] | None = None
+        #: Config in force immediately BEFORE the last successful apply —
+        #: the one-step undo target (DB setting ``firewall_prev_good``).
+        #: Only the watchdog auto-revert and manual Revert read it;
+        #: ``firewall_last_good`` is the config that JUST applied (the
+        #: quarantine fallback), never the undo target (M-88-1).
+        self._prev_good: dict[str, Any] | None = None
+        #: Quarantine record once a poisoned stored config was found (see
+        #: load_config): {reason, fields, values, backup, backup_file}.
+        #: Set once per process; a quarantined config is never retried.
+        self._quarantine: dict[str, Any] | None = None
+        #: Warnings from the last :meth:`load_config` sanitize pass (garbage
+        #: entries a legacy stored config still carries — dropped from what
+        #: the dashboard shows, named here). Display-only: the stored JSON
+        #: is never rewritten by a load (see load_config).
+        self._load_warnings: list[str] = []
         self._last_sig: str | None = None
         self._applied_sig: str | None = None
         self._last_apply_ok = False
@@ -695,6 +824,17 @@ class FirewallManager:
         cfg stays on the current topology until the scheduled restart.
         """
         self._topology_override = (topology or "").strip().lower() or None
+
+    @property
+    def quarantine_info(self) -> dict[str, Any] | None:
+        """Quarantine record ({reason, fields, values, backup, backup_file,
+        source}) once a poisoned stored config was found, else None."""
+        return dict(self._quarantine) if self._quarantine else None
+
+    @property
+    def load_warnings(self) -> list[str]:
+        """Warnings from the last :meth:`load_config` sanitize pass."""
+        return list(self._load_warnings)
 
     @property
     def enabled(self) -> bool:
@@ -732,7 +872,24 @@ class FirewallManager:
 
     async def load_config(self) -> dict[str, Any]:
         """Runtime master = the ``firewall_config`` DB setting; fall back to the
-        seeded in-memory config (YAML defaults) when unset/unparseable."""
+        seeded in-memory config (YAML defaults) when unset/unparseable.
+
+        A stored config that fails validation (IPv6 values, bad numeric
+        guards — the poison the old persist-before-apply bug wrote) is
+        QUARANTINED, never applied: see :meth:`_quarantine_poison`.
+
+        A stored config that merely carries garbage (invalid CIDRs, bad
+        ports/protocols — the pre-fix save path persisted these) is
+        SANITIZED on the display path: :meth:`sanitize` drops the bad
+        entries with a warning naming each one, so the dashboard never
+        shows garbage as enforced (the kernel never enforced it — render
+        filters the same way). Display-only: the stored JSON is NOT
+        rewritten — silently rewriting it would destroy the admin's
+        original data with no backup, and the next save via POST
+        sanitizes + stores a clean config anyway, so garbage self-heals
+        on the next edit. The warnings ride in :attr:`load_warnings` /
+        :meth:`status` / ``GET /api/firewall``.
+        """
         if self._db is None:
             return self._config
         raw = await self._db.get_setting("firewall_config", "")
@@ -746,11 +903,171 @@ class FirewallManager:
             try:
                 data = json.loads(raw)
                 if isinstance(data, dict):
-                    self._config = _merge_defaults(data)
+                    errors = validate_config(data)
+                    if errors:
+                        return await self._quarantine_poison(data, errors)
+                    clean = self.sanitize(data)
+                    self._load_warnings = list(clean.pop("_warnings", []))
+                    self._config = _merge_defaults(clean)
                     return self._config
             except ValueError:
                 log.warning("firewall: ignoring unparseable firewall_config")
-        self._config = _merge_defaults(self._config)
+        clean = self.sanitize(self._config)
+        self._load_warnings = list(clean.pop("_warnings", []))
+        self._config = _merge_defaults(clean)
+        return self._config
+
+    async def _load_stored_good(self, setting: str,
+                                memory: dict[str, Any] | None
+                                ) -> dict[str, Any] | None:
+        """The stored good config under ``setting`` when present AND valid,
+        else None. The DB value is authoritative when valid; otherwise the
+        in-memory copy is tried (a stored candidate is never applied
+        unvalidated — L-88-2)."""
+        if self._db is not None:
+            raw = await self._db.get_setting(setting, "")
+            if raw:
+                try:
+                    good = json.loads(raw)
+                except ValueError:
+                    good = None
+                if isinstance(good, dict) and not validate_config(good):
+                    return good
+        if memory is not None and not validate_config(memory):
+            return memory
+        return None
+
+    async def _load_last_good(self) -> dict[str, Any] | None:
+        """The stored last-good config when present AND valid, else None.
+
+        Last-good is the config that JUST applied successfully — the
+        quarantine fallback — NOT the config before it (M-88-1)."""
+        return await self._load_stored_good("firewall_last_good",
+                                            self._last_good)
+
+    async def _load_prev_good(self) -> dict[str, Any] | None:
+        """The stored pre-apply config when present AND valid, else None.
+
+        Prev-good is the one-step undo target: the config in force
+        immediately before the last successful apply. Only the watchdog
+        auto-revert and manual Revert read it (M-88-1)."""
+        return await self._load_stored_good("firewall_prev_good",
+                                            self._prev_good)
+
+    async def _store_rollback_pair(
+            self, last_good: dict[str, Any],
+            prev_good: dict[str, Any] | None) -> None:
+        """Persist the (last-good, prev-good) pair — DB + in-memory.
+
+        ``last_good`` is the config that just applied (quarantine
+        fallback); ``prev_good`` is the config in force before it (the
+        one-step undo). ``prev_good=None`` clears the undo (a Revert
+        consumes it, so a second Revert cannot toggle back)."""
+        self._last_good = last_good
+        self._prev_good = prev_good
+        if self._db is not None:
+            await self._db.set_setting(
+                "firewall_last_good", json.dumps(last_good, sort_keys=True))
+            if prev_good is None:
+                await self._db.delete_setting("firewall_prev_good")
+            else:
+                await self._db.set_setting(
+                    "firewall_prev_good",
+                    json.dumps(prev_good, sort_keys=True))
+
+    async def _stored_rollback_errors(self) -> list[dict[str, str]]:
+        """Validation errors in the stored rollback targets (prev-good
+        then last-good), for the revert-failure path — ``[]`` when
+        nothing (parseable) is stored."""
+        errors: list[dict[str, str]] = []
+        if self._db is None:
+            return errors
+        seen: set[tuple[str, str, str]] = set()
+        for setting in ("firewall_prev_good", "firewall_last_good"):
+            raw = await self._db.get_setting(setting, "")
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                errors.append({"field": setting, "value": "(unparseable)",
+                               "reason": "invalid"})
+                continue
+            if isinstance(data, dict):
+                for e in validate_config(data):
+                    key = (e["field"], e["value"], e["reason"])
+                    if key not in seen:
+                        seen.add(key)
+                        errors.append(e)
+        return errors
+
+    async def _quarantine_poison(self, data: dict[str, Any],
+                                 errors: list[dict[str, str]]) -> dict[str, Any]:
+        """Quarantine a poisoned stored config; return the replacement good one.
+
+        The poison is renamed, never deleted, in BOTH stores (the DB setting
+        becomes ``firewall_config_quarantined_<UTC ts>`` and the mirror file
+        becomes ``firewall_config.json.quarantined-<ts>`` — quarantining only
+        the DB would re-poison on the next boot via the mirror-restore path).
+        The box then runs ``firewall_last_good`` if present and valid, else
+        factory defaults; the good config is written into both stores.
+        Quarantine happens once per process — a stored poison that survives
+        (e.g. a failed good-config write) is ignored, never re-flushed.
+        """
+        if self._quarantine is not None:
+            return self._config
+        fields = sorted({e["field"] for e in errors})
+        reason = "; ".join(
+            f"{e['field']}: '{e['value']}' is not valid" for e in errors)
+        good = await self._load_last_good()
+        source = "last_good" if good is not None else "factory_defaults"
+        if good is None:
+            good = config_to_dict(FirewallConfig())
+        ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        backup_setting = f"firewall_config_quarantined_{ts}"
+        backup_file: str | None = None
+        poison_raw = json.dumps(data, sort_keys=True)
+        if self._db is not None:
+            await self._db.set_setting(backup_setting, poison_raw)
+            await self._db.set_setting("firewall_config",
+                                       json.dumps(good, sort_keys=True))
+        # Rename the mirror only when ITS content is poison too — a good
+        # mirror must not be renamed away (it is overwritten with the
+        # replacement good config below either way).
+        mirror = self._mirror_path()
+        if mirror is not None and mirror.exists():
+            rename = True
+            try:
+                mirror_data = json.loads(mirror.read_text(encoding="utf-8"))
+                if isinstance(mirror_data, dict) \
+                        and not validate_config(mirror_data):
+                    rename = False
+            except ValueError:
+                rename = True
+            if rename:
+                backup_path = mirror.with_name(
+                    f"firewall_config.json.quarantined-{ts}")
+                try:
+                    mirror.replace(backup_path)
+                    backup_file = str(backup_path)
+                except OSError as exc:
+                    log.warning("firewall: quarantine mirror rename failed: %s",
+                                exc)
+        if mirror is not None:
+            self._write_mirror(json.dumps(good, sort_keys=True))
+        self._quarantine = {"reason": reason, "fields": fields,
+                            "values": [e["value"] for e in errors],
+                            "backup": backup_setting,
+                            "backup_file": backup_file,
+                            "source": source}
+        self._load_warnings = []  # the replacement config is clean; the
+        # quarantine notice itself names what was dropped
+        self._config = _merge_defaults(good)
+        log.warning("firewall: quarantined invalid firewall config (%s); "
+                    "backup in %s", reason, backup_setting)
+        await self._event(
+            f"FW: quarantined invalid firewall config ({reason}); "
+            f"backup: {backup_setting}", "error")
         return self._config
 
     def _mirror_path(self) -> Path | None:
@@ -779,16 +1096,26 @@ class FirewallManager:
         code, _ = self._run_command(["nft", "list", "table", FAMILY, TABLE])
         return code == 0
 
-    async def persist_config(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Sanitize + store a config and make it the runtime master."""
-        clean = self.sanitize(data)
-        stored = {k: v for k, v in clean.items() if not k.startswith("_")}
+    async def _write_config(self, cfg: dict[str, Any]) -> None:
+        """Write step of persistence: DB setting + mirror + runtime master.
+
+        ``cfg`` must already be sanitized/validated; ``_*`` keys are never
+        stored and never kept in the runtime master.
+        """
+        stored = {k: v for k, v in cfg.items() if not k.startswith("_")}
         if self._db is not None:
             await self._db.set_setting("firewall_config",
                                        json.dumps(stored, sort_keys=True))
             self._write_mirror(json.dumps(stored, sort_keys=True))
-        self._config = clean
-        return clean
+        self._config = dict(stored)
+
+    async def persist_config(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Sanitize + store a config and make it the runtime master."""
+        clean = self.sanitize(data)
+        clean.pop("_warnings", None)
+        merged = _merge_defaults(clean)
+        await self._write_config(merged)
+        return merged
 
     def sanitize(self, data: dict[str, Any]) -> dict[str, Any]:
         """Refuse configurations that can lock the admin out.
@@ -814,27 +1141,53 @@ class FirewallManager:
                         if ip_network(net, strict=False).subnet_of(ip_network(pn, strict=False)) \
                                 or ip_network(pn, strict=False).subnet_of(ip_network(net, strict=False)):
                             return True
-                    except ValueError:
+                    except (ValueError, TypeError):
+                        # Mixed address families (a v6 value against a v4
+                        # protected net) raise TypeError, not ValueError —
+                        # a v6 deny used to crash sanitize() with an
+                        # uncaught TypeError -> HTTP 500 (AC1.6).
                         continue
                 for p in protected:
-                    if _as_ip(p) and ip_address(p) in ip_network(net, strict=False):
-                        return True
+                    try:
+                        if _as_ip(p) and ip_address(p) in ip_network(net, strict=False):
+                            return True
+                    except (ValueError, TypeError):
+                        continue
                 return False
             ip = _as_ip(ip_or_cidr)
             return ip is not None and ip in protected
 
         data = dict(data or {})
-        # allow_cidrs / deny_cidrs — drop protected overlaps from DENY only.
+        # allow_cidrs / deny_cidrs — every dropped entry is warned about BY
+        # NAME (P1-9): a silently-dropped entry used to look enforced in the
+        # UI while the kernel never saw it.
+        def _drop_reason(value: str) -> str | None:
+            """Why ``value`` is not a usable v4 CIDR, or None when it is."""
+            if _is_v6(value):
+                return f"{value!r} is IPv6, which the firewall does not support"
+            if _cidr(value) is None:
+                return f"{value!r} is not a valid IPv4 address/CIDR"
+            return None
+
         deny = []
         for c in data.get("deny_cidrs", []) or []:
+            reason = _drop_reason(str(c))
+            if reason is not None:
+                warnings.append(f"deny_cidr {c}: {reason} — ignored")
+                continue
             if is_protected(str(c)):
                 warnings.append(f"deny_cidr {c} covers a protected IP — ignored")
                 continue
             deny.append(str(c))
         data["deny_cidrs"] = deny
-        data["allow_cidrs"] = [
-            str(_cidr(str(c))) for c in data.get("allow_cidrs", []) or []
-            if _cidr(str(c))]
+        allow = []
+        for c in data.get("allow_cidrs", []) or []:
+            reason = _drop_reason(str(c))
+            if reason is not None:
+                warnings.append(f"allow_cidr {c}: {reason} — ignored")
+                continue
+            allow.append(str(_cidr(str(c))))
+        data["allow_cidrs"] = allow
 
         def clean_rule(r: dict[str, Any], kind: str) -> dict[str, Any] | None:
             r = dict(r or {})
@@ -920,10 +1273,18 @@ class FirewallManager:
                 port = 0
             if port and 1 <= port <= 65535 and \
                     str(s.get("protocol", "tcp")).lower() in ("tcp", "udp"):
+                src = str(s.get("source", "0.0.0.0/0") or "0.0.0.0/0")
+                if _cidr(src) is None:
+                    warnings.append(
+                        f"service {s.get('name', '?')}: source {src!r} is "
+                        f"not a valid IPv4 address/CIDR — using 0.0.0.0/0")
+                    src = "0.0.0.0/0"
                 services.append({"name": str(s.get("name", "") or ""),
                                  "protocol": str(s.get("protocol", "tcp")).lower(),
                                  "port": port,
-                                 "source": str(s.get("source", "0.0.0.0/0"))})
+                                 "source": src})
+            else:
+                warnings.append(f"service {s.get('name', '?')}: bad port/protocol — ignored")
         data["services"] = services
 
         forwards = []
@@ -943,10 +1304,58 @@ class FirewallManager:
                                  "source_port": sp,
                                  "target_ip": tip,
                                  "target_port": tp})
+            else:
+                warnings.append(
+                    f"port forward {f.get('name', '?')}: bad target "
+                    f"{f.get('target_ip')!r} / ports — ignored")
         data["port_forwards"] = forwards
 
-        dmz = _as_ip(str(data.get("dmz", "") or ""))
-        data["dmz"] = dmz or ""
+        # Numeric guards were bare Optional[dict]s — a bad value (a string,
+        # a negative rate, a 0 threshold) used to sail through sanitize and
+        # either crash render or persist as poison. Validate each field
+        # against the shared bounds; out-of-range/non-numeric falls back to
+        # the default WITH a warning naming the value.
+        _guard_defaults: dict[str, dict[str, Any]] = {
+            "syn_flood": {"rate": 10, "burst": 20},
+            "brute_force": {"threshold": 10, "ban_seconds": 1800},
+            "scan_detect": {"enabled": True, "syn_threshold": 200,
+                            "ban_seconds": 3600},
+        }
+        for key, fields in _GUARD_BOUNDS.items():
+            defaults = _guard_defaults[key]
+            raw = data.get(key)
+            if is_dataclass(raw) and not isinstance(raw, type):
+                raw = asdict(raw)
+            out = dict(defaults)
+            if isinstance(raw, dict):
+                if key == "scan_detect":
+                    out["enabled"] = bool(raw.get("enabled", True))
+                for fname, (lo, hi) in fields.items():
+                    if fname not in raw or raw[fname] is None:
+                        continue
+                    try:
+                        n = int(raw[fname])  # type: ignore[arg-type]
+                    except (TypeError, ValueError):
+                        warnings.append(
+                            f"{key}.{fname} {raw[fname]!r} is not a number — "
+                            f"using {defaults[fname]}")
+                        continue
+                    if isinstance(raw[fname], bool) or not lo <= n <= hi:
+                        warnings.append(
+                            f"{key}.{fname} {raw[fname]!r} out of range "
+                            f"({lo}-{hi}) — using {defaults[fname]}")
+                        continue
+                    out[fname] = n
+            elif raw is not None:
+                warnings.append(f"{key} is not an object — using defaults")
+            data[key] = out
+
+        raw_dmz = str(data.get("dmz", "") or "")
+        if raw_dmz:
+            reason = _drop_reason(raw_dmz)
+            if reason is not None:
+                warnings.append(f"dmz {raw_dmz}: {reason} — ignored")
+        data["dmz"] = _as_ip(raw_dmz) or ""
 
         try:
             data["watchdog_seconds"] = max(1, int(data.get("watchdog_seconds",
@@ -1014,8 +1423,14 @@ class FirewallManager:
     def apply(self, cfg: dict[str, Any] | None = None) -> bool:
         """Program the kernel ruleset for ``cfg`` (or the current config).
 
-        Sync (subprocess — callers wrap in ``asyncio.to_thread``). Reseeds the
-        delta baselines so a flush never reports stale bytes as events.
+        Sync (subprocess — callers wrap in ``asyncio.to_thread``). The whole
+        rendered ruleset goes through ONE ``nft -f`` script (``--check`` dry
+        run first, then the real apply), so a mid-script failure rolls the
+        whole batch back — including the flush, which used to run first and
+        leave the box fail-open on any later failure (P0-1). The script is a
+        temp file under the state dir (0600, deleted after the apply).
+        Reseeds the delta baselines so a flush never reports stale bytes as
+        events.
         """
         if not self.available:
             return False
@@ -1031,13 +1446,32 @@ class FirewallManager:
             self._last_error = f"render failed: {exc}"
             log.exception("firewall: render failed")
             return False
-        for cmd in cmds:
-            if not self._run(cmd):
+        script_path = self._write_nft_script(cmds)
+        if script_path is None:
+            self._last_apply_ok = False
+            return False
+        try:
+            # Dry run: a validation failure here is a config error, not an
+            # nft outage — do NOT mark the firewall unavailable for it
+            # (hence the direct _run_command call, not _run).
+            code, out = self._run_command(
+                ["nft", "--check", "-f", str(script_path)])
+            if code != 0:
+                self._last_apply_ok = False
+                self._last_error = f"nft --check failed: {out.strip()}"
+                if code in (124, 127):
+                    self._fail(self._last_error)
+                return False
+            if not self._run(["-f", str(script_path)]):
                 self._last_apply_ok = False
                 if not self._last_error:
-                    self._last_error = (f"nft {cmd[0]} {cmd[1]} failed — "
-                                        f"firewall unavailable")
+                    self._last_error = "nft -f apply failed"
                 return False
+        finally:
+            try:
+                script_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         # Runtime-injected ``_*`` keys are per-apply, never part of the stored config.
         self._config = {k: v for k, v in cfg.items() if not k.startswith("_")}
         self._last_apply_ok = True
@@ -1049,77 +1483,177 @@ class FirewallManager:
                  topology, len(cmds))
         return True
 
-    async def safe_apply(self, data: dict[str, Any], reason: str = "dashboard") -> dict[str, Any]:
-        """Sanitize -> snapshot -> apply -> watchdog. Returns a status dict.
+    def _write_nft_script(self, cmds: list[list[str]]) -> Path | None:
+        """Serialize rendered commands to one nft script (0600 temp file).
 
-        The previous good config is preserved as ``firewall_last_good`` (DB)
-        and the pre-apply ruleset snapshot lands in ``data/firewall_snapshots/``.
-        A watchdog task re-verifies reachability after ``watchdog_seconds`` and
-        auto-reverts to the last-good config on failure.
+        Created atomically with ``os.open(O_CREAT | O_EXCL, 0o600)`` so
+        the file is never world-readable, even briefly (write-then-chmod
+        left a 0644 window)."""
+        try:
+            parent = self._state_dir or self._snapshot_dir
+            parent.mkdir(parents=True, exist_ok=True)
+            text = "\n".join(" ".join(c) for c in cmds) + "\n"
+            for attempt in range(3):
+                path = parent / f".fw-apply-{time.time_ns()}-{attempt}.nft"
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                 0o600)
+                except FileExistsError:
+                    continue
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(text)
+                except OSError:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                return path
+            self._last_error = "nft script write failed: name collision"
+            log.warning("firewall: %s", self._last_error)
+            return None
+        except OSError as exc:
+            self._last_error = f"nft script write failed: {exc}"
+            log.warning("firewall: %s", self._last_error)
+            return None
+
+    async def safe_apply(self, data: dict[str, Any], reason: str = "dashboard") -> dict[str, Any]:
+        """Validate -> sanitize -> snapshot -> apply -> persist-on-success.
+
+        Order is the fix (P0-1): nothing is written to disk until the kernel
+        has accepted the new ruleset. A failed apply leaves the DB setting,
+        the mirror file, the in-memory master, ``firewall_last_good`` and
+        ``firewall_prev_good`` all untouched. On success the NEWLY APPLIED
+        config becomes ``firewall_last_good`` (the quarantine fallback) and
+        the config in force BEFORE this apply becomes ``firewall_prev_good``
+        (the one-step undo, read only by the watchdog auto-revert and
+        manual Revert — M-88-1). The previous good config is preserved as
+        ``firewall_prev_good`` (DB) and the pre-apply ruleset snapshot
+        lands in ``data/firewall_snapshots/``. A watchdog task re-verifies
+        reachability after ``watchdog_seconds`` and auto-reverts to the
+        pre-apply config on failure.
         """
+        # Validation is the gate: an IPv6 value or a bad numeric guard is
+        # rejected BEFORE anything is persisted or any nft call runs (P0-1).
+        # The API's Pydantic layer rejects the same inputs with a 422; this
+        # is the second gate for direct callers (reconcile, watchdog).
+        errors = validate_config(data)
+        if errors:
+            first = errors[0]
+            if first["reason"] == "ipv6_not_supported":
+                detail = (f"{first['field']}: '{first['value']}' is not an "
+                          f"IPv4 address/CIDR")
+            else:
+                detail = (f"{first['field']}: invalid value "
+                          f"{first['value']!r}")
+            return {"ok": False, "applied": False, "error": detail,
+                    "code": first["reason"], "field": first["field"],
+                    "value": first["value"], "errors": errors}
         # The config in force BEFORE this apply is the rollback target. It must
-        # be read before persist_config(), which makes the new config the
-        # runtime master (reading it afterwards made the very first apply since
+        # be read before any persist, which makes the new config the runtime
+        # master (reading it afterwards made the very first apply since
         # boot "revert" to itself, and later applies keep reverting to the
         # first one instead of the previous one).
         previous_good = json.loads(json.dumps(self._config)) if self._config else None
-        clean = await self.persist_config(data)
+        clean = self.sanitize(data)
         warnings = clean.pop("_warnings", [])
         if not self.available:
             return {"ok": False, "applied": False, "error": "firewall unavailable",
                     "warnings": warnings}
-        if not clean.get("enabled"):
-            self.apply(clean)
+        merged = _merge_defaults(clean)
+        if not merged.get("enabled"):
+            ok = await asyncio.to_thread(self.apply, merged)
+            if not ok:
+                await self._event(f"FW: apply failed ({reason}) — {self._last_error}", "error")
+                return {"ok": False, "applied": False,
+                        "error": self._last_error, "warnings": warnings}
+            await self._write_config(merged)
+            # Disabling is an apply too: last-good becomes the disabled
+            # config, prev-good the enabled one it replaced (M-88-1).
+            # No known prior config (first apply since boot with an empty
+            # master) clears the undo rather than keeping a stale one.
+            await self._store_rollback_pair(merged, previous_good)
             await self._event(f"FW: firewall disabled ({reason})", "warn")
             return {"ok": True, "applied": True, "warnings": warnings}
 
-        self._snapshot(clean, reason)
+        self._snapshot(merged, reason)
         # Rollback target = the config that was GOOD BEFORE this apply. A
         # failed watchdog must restore the previous working rules — NOT the
         # just-applied ones that locked the admin out (the naive "last good =
         # what I just applied" would revert to the same broken ruleset).
+        # That pre-apply config is kept under firewall_prev_good; the
+        # newly applied config itself becomes firewall_last_good (M-88-1).
         if previous_good is None:
-            previous_good = self._last_good or clean
-        ok = await asyncio.to_thread(self.apply, clean)
+            previous_good = self._last_good or merged
+        ok = await asyncio.to_thread(self.apply, merged)
         if not ok:
             await self._event(f"FW: apply failed ({reason}) — {self._last_error}", "error")
             return {"ok": False, "applied": False,
                     "error": self._last_error, "warnings": warnings}
-        self._last_good = previous_good
-        if self._db is not None:
-            await self._db.set_setting("firewall_last_good",
-                                       json.dumps(previous_good, sort_keys=True))
+        # Persist-on-success only: the applied config becomes the stored
+        # master, the newly applied config becomes last-good (quarantine
+        # fallback), and the PREVIOUS config becomes prev-good (undo).
+        await self._write_config(merged)
+        await self._store_rollback_pair(merged, previous_good)
         await self._event(f"FW: rules applied ({reason}, {self.topology} mode)", "info")
 
-        watchdog = max(1, int(clean.get("watchdog_seconds", DEFAULT_WATCHDOG_SEC)))
+        watchdog = max(1, int(merged.get("watchdog_seconds", DEFAULT_WATCHDOG_SEC)))
         loop = asyncio.get_running_loop()
-        task = loop.create_task(self._watchdog(clean, watchdog, reason))
+        task = loop.create_task(self._watchdog(merged, watchdog, reason))
         self._watchdog_tasks.add(task)
         task.add_done_callback(self._watchdog_tasks.discard)
         return {"ok": True, "applied": True, "watchdog_seconds": watchdog,
                 "warnings": warnings}
 
     async def revert_last_good(self) -> dict[str, Any]:
-        """Re-apply the stored last-good config (manual / watchdog rollback)."""
-        good: dict[str, Any] | None = None
-        if self._db is not None:
-            raw = await self._db.get_setting("firewall_last_good", "")
-            if raw:
-                try:
-                    good = json.loads(raw)
-                except ValueError:
-                    good = None
+        """Re-apply the pre-apply config (manual / watchdog rollback).
+
+        The rollback target is ``firewall_prev_good`` — the config in force
+        immediately before the last successful apply — loaded through the
+        validating loader, never raw from the DB (L-88-2). When no
+        prev-good was ever recorded (e.g. upgraded mid-flight), fall back
+        to ``firewall_last_good``. When a stored rollback target exists
+        but fails validation, fail naming the fields instead of applying
+        anything. When nothing is stored at all, re-apply the current
+        config (a no-op on a fresh box).
+        On success the reverted config becomes the new last-good (a
+        quarantine boot must never resurrect the config just reverted
+        away from) and the undo is consumed, so a second Revert cannot
+        toggle back to it (M-88-1)."""
+        good: dict[str, Any] | None = await self._load_prev_good()
         if good is None:
-            good = self._last_good or self._config
+            good = await self._load_last_good()
+        if good is None:
+            errors = await self._stored_rollback_errors()
+            if errors:
+                reason = "; ".join(
+                    f"{e['field']}: '{e['value']}' is not valid"
+                    for e in errors)
+                await self._event(
+                    "FW: revert failed — stored rollback config is "
+                    f"invalid ({reason})", "error")
+                return {"ok": False, "applied": False,
+                        "error": "stored rollback config is invalid: "
+                                 f"{reason}",
+                        "errors": errors}
+            good = self._config
         if not good.get("enabled", True):
             good = {**good, "enabled": True}
-        await asyncio.to_thread(self.apply, good)
+        ok = await asyncio.to_thread(self.apply, good)
+        if not ok:
+            await self._event(f"FW: revert failed — {self._last_error}", "error")
+            return {"ok": False, "applied": False, "error": self._last_error}
         # The reverted rules become the stored config too, otherwise the next
         # restart (reconcile) would bring the reverted-away rules back.
+        persisted = good
         try:
-            await self.persist_config(good)
+            persisted = await self.persist_config(good)
         except Exception:  # noqa: BLE001 — the kernel is already reverted
             log.exception("firewall: could not persist the reverted config")
+        # The reverted config is now the config in force: it becomes the
+        # last-good, and the undo is consumed (M-88-1).
+        await self._store_rollback_pair(persisted, None)
         await self._event("FW: reverted to last-good firewall config", "warn")
         return {"ok": True, "applied": True}
 
@@ -1202,11 +1736,18 @@ class FirewallManager:
                     return False
             except ValueError:
                 pass
-        seconds = max(60, int(seconds))
+        try:
+            seconds = max(60, int(seconds))
+        except (TypeError, ValueError):
+            return False
+        # Kernel first, memory second: a failed nft call must NOT record a
+        # ban the kernel never saw (P1-10) — and a v6 value recorded in
+        # _bans used to make every later apply's _reseed_bans fail.
+        if not self._run(["add", "element", f"{FAMILY} {TABLE} {SET_BANS}",
+                          f"{{ {ip} timeout {seconds}s }}"]):
+            return False
         self._bans[ip] = {"until": time.time() + seconds, "reason": reason,
                           "seconds": seconds}
-        self._run(["add", "element", f"{FAMILY} {TABLE} {SET_BANS}",
-                   f"{{ {ip} timeout {seconds}s }}"])
         await self._event(
             f"FW: banned {ip} for {seconds}s ({reason})", "warn")
         return True
@@ -1215,10 +1756,12 @@ class FirewallManager:
         ip = _as_ip(str(ip))
         if not ip:
             return False
-        self._bans.pop(ip, None)
         if self.available:
-            self._run(["delete", "element", f"{FAMILY} {TABLE} {SET_BANS}",
-                       f"{{ {ip} }}"])
+            if not self._run(["delete", "element",
+                              f"{FAMILY} {TABLE} {SET_BANS}",
+                              f"{{ {ip} }}"]):
+                return False
+        self._bans.pop(ip, None)
         await self._event(f"FW: unbanned {ip}", "info")
         return True
 
@@ -1367,6 +1910,8 @@ class FirewallManager:
             "applied": self._applied_sig is not None,
             "apply_ok": self._last_apply_ok,
             "last_error": self._last_error,
+            "quarantined": self.quarantine_info,
+            "warnings": list(self._load_warnings),
             "bans": self.list_bans(),
             "counters": self._counter_stats,
             "probe_ip": self.probe_ip(),

@@ -71,6 +71,7 @@ from core.config import WafConfig, WebConfig
 from quota import daily_plan as _dp
 from quota import db as _db
 from quota import dns_rules as _dns_rules
+from quota.firewall import dict_to_config as _firewall_dict_to_config
 from quota.guest_state import is_pending_guest
 from quota.guest_vouchers import VoucherAttemptLimiter, generate_voucher_code
 from quota import totp as _totp
@@ -308,6 +309,49 @@ async def _ensure_admin_password(db: _db.Database) -> None:
 # App factory
 # ---------------------------------------------------------------------------
 
+def _validation_field(loc: Any) -> str:
+    """Pydantic error loc -> ``rules[0].src`` / ``syn_flood.rate`` shape."""
+    out = ""
+    for part in loc or ():
+        if part == "body":
+            continue
+        if isinstance(part, int):
+            out += f"[{part}]"
+        else:
+            out += ("." if out else "") + str(part)
+    return out
+
+
+def _firewall_validation_detail(exc: RequestValidationError) -> dict[str, Any] | None:
+    """First firewall validation error as {code, field, value}, or None.
+
+    The UI maps ``code`` to a translated message instead of showing the raw
+    Pydantic text. Only firewall-path 422s are reshaped; every other 422
+    keeps FastAPI's default list detail.
+    """
+    for err in exc.errors():
+        msg = str(err.get("msg", ""))
+        field = _validation_field(err.get("loc", ()))
+        m = re.search(r"'([^']+)' is not an IPv4 address(?:/CIDR)?", msg)
+        if m:
+            value = m.group(1)
+            try:
+                version = ipaddress.ip_network(value, strict=False).version
+            except ValueError:
+                try:
+                    version = ipaddress.ip_address(value).version
+                except ValueError:
+                    version = 4
+            code = "ipv6_not_supported" if version == 6 else "bad_cidr"
+            return {"code": code, "field": field, "value": value}
+        if err.get("type") in ("int_parsing", "int_from_float",
+                               "greater_than_equal", "less_than_equal",
+                               "greater_than", "less_than"):
+            return {"code": "bad_number", "field": field,
+                    "value": str(err.get("input", ""))}
+    return None
+
+
 def create_app(
     database: _db.Database,
     service: QuotaService,
@@ -376,6 +420,11 @@ def create_app(
             return JSONResponse(
                 status_code=422,
                 content={"detail": {"code": "voucher_request_invalid"}})
+        if request.url.path.startswith("/api/firewall"):
+            structured = _firewall_validation_detail(exc)
+            if structured is not None:
+                return JSONResponse(status_code=422,
+                                    content={"detail": structured})
         return await request_validation_exception_handler(request, exc)
 
     _vpn_manager: VpnManager = (
@@ -1930,6 +1979,8 @@ def create_app(
             "mode": firewall.status().get("mode"),
             "config": cfg_data,
             "status": firewall.status(),
+            "quarantined": firewall.quarantine_info,
+            "warnings": firewall.load_warnings,
             "log": firewall.recent_log(100),
             "geo": geo if isinstance(geo, dict) else {},
         }
@@ -1952,6 +2003,16 @@ def create_app(
                          "them after switching to Strong (WAN) mode")
         result = await firewall.safe_apply(current, reason="dashboard")
         if not result.get("ok"):
+            # A manager-gate validation failure (safe_apply's own
+            # validate_config — the second gate behind Pydantic) keeps its
+            # structured shape: 422 with {code, field, value}, like the
+            # Pydantic 422s the UI maps to translated strings (L-88-1).
+            # Anything else (nft down, apply error) is still a 500.
+            if result.get("code") in ("ipv6_not_supported", "bad_cidr",
+                                      "bad_number"):
+                raise HTTPException(422, {"code": result["code"],
+                                          "field": result.get("field", ""),
+                                          "value": result.get("value", "")})
             raise HTTPException(500, result.get("error", "firewall apply failed"))
         return result
 
@@ -1960,7 +2021,10 @@ def create_app(
         """Re-apply the stored last-good config (manual rollback)."""
         if firewall is None:
             raise HTTPException(404, "firewall disabled in config")
-        return await firewall.revert_last_good()
+        result = await firewall.revert_last_good()
+        if not result.get("ok"):
+            raise HTTPException(500, result.get("error", "firewall revert failed"))
+        return result
 
     @app.post("/api/firewall/ban", dependencies=[Depends(_require_auth)])
     async def ban_firewall(body: FirewallBanRequest) -> dict[str, Any]:
@@ -1970,14 +2034,24 @@ def create_app(
             raise HTTPException(404, "firewall disabled in config")
         ok = await firewall.ban_ip(body.ip, body.seconds, body.reason)
         if not ok:
-            raise HTTPException(400, "refusing to ban the box itself or the client subnet")
+            raise HTTPException(
+                400, "could not ban that address (invalid or IPv6, the box "
+                     "itself / the client subnet, or the firewall is down)")
         return {"ok": True}
 
     @app.post("/api/firewall/unban", dependencies=[Depends(_require_auth)])
     async def unban_firewall(body: FirewallUnbanRequest) -> dict[str, Any]:
         if firewall is None:
             raise HTTPException(404, "firewall disabled in config")
-        await firewall.unban_ip(body.ip)
+        ok = await firewall.unban_ip(body.ip)
+        if not ok:
+            try:
+                valid = ipaddress.ip_address(body.ip).version == 4
+            except ValueError:
+                valid = False
+            if valid:
+                raise HTTPException(500, "firewall unban failed")
+            raise HTTPException(400, "not a valid IPv4 address")
         return {"ok": True}
 
     @app.post("/api/firewall/geo", dependencies=[Depends(_require_auth)])
@@ -4280,10 +4354,20 @@ def create_app(
             # stronger second layer that blocks the attacker's NEW connections
             # entirely, independent of any per-IP app budget).
             if host and firewall is not None:
-                bf = getattr(firewall, "_config", {}) or {}
-                threshold = int((bf.get("brute_force", {}) or {}).get("threshold", 0) or 0)
+                # Typed-model access: the stored config is normalized through
+                # dict_to_config so brute_force is a BruteForceConfig, never
+                # a raw dict read with .get() + int() coercion. A corrupt
+                # stored value must never crash login — it just disables
+                # the kernel ban for this attempt.
+                try:
+                    bf = _firewall_dict_to_config(
+                        getattr(firewall, "_config", {}) or {}).brute_force
+                    threshold = int(getattr(bf, "threshold", 0) or 0)
+                    ban_seconds = int(getattr(bf, "ban_seconds", 0) or 0) or 1800
+                except (TypeError, ValueError):
+                    threshold, ban_seconds = 0, 1800
                 if threshold and login_limiter._fails.get(ip_key, 0) >= threshold:
-                    seconds = int((bf.get("brute_force", {}) or {}).get("ban_seconds", 0) or 0) or 1800
+                    seconds = ban_seconds
                     ban = getattr(firewall, "ban_ip", None)
                     if ban is not None:
                         try:
