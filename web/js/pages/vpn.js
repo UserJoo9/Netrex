@@ -17,7 +17,21 @@ function ensurePolling(ctx) {
     ctx.touch();
   }, 3000);
 }
-const fail = (e) => toast(`${t("vpn.failed")}: ${e.message}`, "bad");
+const fail = (e) => {
+  // Verification failures carry a structured server message ("VPN
+  // verification failed at <check>: <detail> …") — toast its translated
+  // form instead of the raw English text; every other error keeps the
+  // existing "Failed: <message>" toast.
+  const m = String(e.message || "");
+  if (m.startsWith("VPN verification failed at pinning:")) {
+    const host = (m.match(/hostname '([^']+)'/) || [])[1];
+    if (host) return toast(t("vpn.pin_failed").replace("{host}", host), "bad");
+  }
+  if (m.startsWith("VPN verification failed at ")) {
+    return toast(t("vpn.verify_failed").replace("{msg}", m.slice("VPN verification failed at ".length)), "bad");
+  }
+  return toast(`${t("vpn.failed")}: ${m}`, "bad");
+};
 async function act(ctx, key, fn, ok) {
   busy = key; ctx.touch();
   try { await fn(); if (ok) toast(ok, "ok"); } catch (e) { fail(e); }
@@ -69,13 +83,22 @@ function hero(ctx, st) {
   };
   const up = st?.uptime_seconds || 0;
   const mini = (l, v) => h("div", { class: "mini" }, h("div", { class: "l" }, l), h("div", { class: "v num" }, v));
+  // While connecting, verification can take up to 30 s — show the
+  // "verifying…" sub-label in the existing sub line so the hero does not
+  // look stuck on "Connecting…".
+  const nodeLine = st?.active_node_name ? `${st.active_node_name} · ${(st.protocol || "vless").toUpperCase()} · ${st.interface || ""}` : t("vpn.nonode");
+  const sub = state === "connecting" ? (st?.active_node_name ? `${nodeLine} · ${t("vpn.verifying")}` : t("vpn.verifying")) : nodeLine;
   return h("div", { class: "card" },
     h("div", { class: "hero" },
       h("div", { class: "state" }, h("span", { class: "badge-dot " + (on ? "on" : state === "connecting" ? "connecting" : state === "error" ? "error" : "") }),
         h("div", {}, h("h2", {}, label),
-          h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "13px" } },
-            st?.active_node_name ? `${st.active_node_name} · ${(st.protocol || "vless").toUpperCase()} · ${st.interface || ""}` : t("vpn.nonode")))),
+          h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "13px" } }, sub))),
       h("button", { class: "btn " + (on ? "danger" : "primary"), disabled: busy === "hero", onclick: onClick }, busy === "hero" ? t("common.loading") : on ? t("vpn.disconnect") : t("vpn.connect"))),
+    // P0-4 (b): the tunnel is IPv4-only — warn under the Connected label
+    // with the same weight as the last_error warnbox, so the hero never
+    // reads as "everything goes through the VPN". Keep this here: if it is
+    // ever dropped, the "Via VPN" pills below become the lie again.
+    on ? h("div", { class: "warnbox" }, t("vpn.v6warn")) : null,
     st?.last_error ? h("div", { class: "warnbox" }, st.last_error) : null,
     h("div", { class: "grid g-6", style: { "margin-block-start": "16px" } },
       mini(t("vpn.down"), fmtBytes((st?.speed_down_bps || 0) / 8) + t("unit.ps")), mini(t("vpn.up"), fmtBytes((st?.speed_up_bps || 0) / 8) + t("unit.ps")),

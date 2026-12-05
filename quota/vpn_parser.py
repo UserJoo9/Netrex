@@ -554,6 +554,16 @@ def validate_sing_box_config(config_dict: dict[str, Any],
 _NON_PROXY_TYPES = {"direct", "block", "dns", "selector", "urltest"}
 
 
+class PinError(ValueError):
+    """Raised when a VPN server hostname cannot be resolved to an IPv4 address.
+
+    Phase 2 (P0-3): pinning used to warn-and-continue, leaving the hostname
+    in the config so the lookup went into the TUN it was needed to build
+    (DNS loop → "Connected, nothing loads"). An unresolvable server name
+    now fails the connect before sing-box starts.
+    """
+
+
 def _resolve_ipv4(host: str) -> str | None:
     try:
         infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
@@ -570,8 +580,10 @@ def pin_server_hostnames(config: dict[str, Any], resolver=None) -> dict[str, Any
     tunnel it is needed to build and fails (``lookup <name>: REFUSED``), so the
     share shows "Connected" with no internet. Resolving before sing-box starts
     avoids the circle. The original name is kept as TLS SNI / WebSocket Host, so
-    certificates and Reality/CDN setups still match. A failed lookup leaves the
-    config untouched. Returns ``config`` (modified in place).
+    certificates and Reality/CDN setups still match. A failed lookup raises
+    :class:`PinError` naming the hostname (P0-3) — it never leaves the
+    hostname in place. Applies to ANY proxy outbound, not just ``proxy-out``.
+    Returns ``config`` (modified in place).
     """
     resolver = resolver or _resolve_ipv4
     for ob in config.get("outbounds", []):
@@ -587,8 +599,7 @@ def pin_server_hostnames(config: dict[str, Any], resolver=None) -> dict[str, Any
             pass
         ip = resolver(host)
         if not ip:
-            log.warning("could not pre-resolve VPN server %r — leaving the hostname", host)
-            continue
+            raise PinError(f"could not resolve VPN server hostname '{host}'")
         ob["server"] = ip
         tls = ob.get("tls")
         if isinstance(tls, dict):

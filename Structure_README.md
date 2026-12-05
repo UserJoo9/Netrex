@@ -1360,12 +1360,9 @@ automatically — the box provisions the bridge itself:
   silently retrying. `vpn_share.tun2socks: false` skips the manager entirely
   (only needed when a userspace client is ALSO a kernel-TUN client).
 
-**Limits, honestly:** IPv4 only (a provider's IPv6 TUN is not routed); DoH/DoT
-is untouched (DNS stays on dnsmasq, and DNS-layer filtering still applies); if
-the tunnel drops, the subnet is blackholed on purpose — never silently
-re-routed around the quota; while relaying, the box's own internet flows (and
-stays metered into the Gateway user) UNLESS you cut it — the whitelist only
-keeps the VPN-server endpoints reachable under that cut.
+**Limits, honestly:** IPv4 only. VPN share routes the IPv4 client subnet (`192.168.2.0/24`) through the tunnel; it does **not** route IPv6. A dual-stack client keeps its IPv6 path (`fd00:da7a:2::/64`, SLAAC/DHCPv6, NAT66 out the ISP/uplink) while the share is ON, so IPv6 traffic exits with the household's real ISP address and is not hidden by the VPN. IPv6 quota counting and `blocked6` cuts still apply (nftables forward chain); only the tunnel diversion is IPv4-only. The dashboard warns wherever the share is shown as ON. A full IPv6 twin is tracked as follow-up work, gated on a provider-IPv6 probe and a v6 lab. DoH/DoT is untouched (DNS stays on dnsmasq, and DNS-layer filtering still applies); if the tunnel drops, the rule is removed and the subnet falls back to the direct uplink — a dead tunnel never blackholes the household (`reconcile()` removes the rule and reports no-interface; without the rule the clients ride the direct uplink); while relaying, the box's own internet flows (and stays metered into the Gateway user) UNLESS you cut it — the whitelist only keeps the VPN-server endpoints reachable under that cut.
+
+**IPv6 decision (2026-11-29, option (b) — label the leak, owner-approved).** A full v6 twin was costed and rejected for this change: it needs a per-node provider-v6 probe (a v4-only provider + v6 twin = a v6 blackhole, strictly worse than today's direct bypass), a `v6gate` exemption for TUN-bound traffic (today `v6gate` rejects ALL client ULA→internet v6 in the forward chain, including policy-routed packets), a NAT66 interaction check (`quota_nat` may rewrite TUN-bound v6 before sing-box sees it), and per-device v6 bypass (SLAAC privacy addresses rotate; the DB tracks v4 `device.ip` only). So the share stays v4-only and the leak is labelled instead. The warning is shown at all five UI sites, in both languages (`web/js/i18n/en.js` + `ar.js`): the Network share card (`web/js/pages/network.js:156`, `n.share.v6warn` + `n.share.v6warn.d`), the Network live-status VPN line (`network.js:168`, `On (IPv4 only) · <iface>`), the VPN hero warnbox (`web/js/pages/vpn.js:101`, `vpn.v6warn`), the Internet v6 card (`web/js/pages/internet.js:121`, `i.v6.notunneled` — this page now loads share state, it previously loaded only v6 + Tailscale), and the Overview VPN tile (`web/js/pages/overview.js:158`, same `vpn.v6warn` key). The short form always carries BOTH halves ("IPv4 only" AND "IPv6 bypasses/exits directly") — a bare "IPv4 only" reads as jargon, not a leak. `config.yaml` carries the same note as a comment above `vpn_share:` ("IPv4 only — IPv6 is not routed"). Interim mitigation for users who need full hiding: disable IPv6 entirely (`dhcp.ipv6_enable: false`) — at the cost of all v6, including the instant-v4-fallback benefit of `v6gate`. The v4-only behaviour is pinned by a guard test so a future half-twin cannot land silently: `tests/test_vpnshare.py::test_share_on_programs_no_ipv6_rule` asserts `reconcile(True)` issues zero argv starting `["ip", "-6", …]` (scoped to `reconcile()` argv — the legitimate `ip -6` calls in `ipv6_probe.py` and `startup_health.py` must not trip it). The follow-up (option (a)) stays gated on (1) a per-node provider-v6 probe and (2) a netns v6 lab proving `ip -6 rule` + `v6gate` exemption + NAT66 + sing-box egress.
 
 ---
 
@@ -1400,7 +1397,158 @@ desktop or mobile VPN clients on end-user devices.
     state and automatically spins up the tunnel in the background.
   - A background health check monitors `proc.returncode`. If the process unexpectedly
     exits (e.g., remote server crash or network drop), the daemon logs an error and
-    initiates an automatic reconnect backoff sequence.
+    initiates an automatic reconnect backoff sequence (see the verification
+    section below for the gating — reconnect only ever fires after a
+    *previously-verified* tunnel drops).
+
+#### Verification before "Connected" (P0-2/P0-3, 2026-11-29)
+
+Before this fix `connect()` set `STATE_CONNECTED` ~0.5 s after spawning
+sing-box, on process-alive alone (`quota/vpn_manager.py` pre-fix) — a node
+with wrong credentials, or a hostname that never resolved, still showed
+"Connected" while nothing loaded. Now `STATE_CONNECTED` is set only after a
+verification sequence passes, and the state stays `CONNECTING` through it
+(the UI already had a `connecting` label, `web/js/pages/vpn.js:76`).
+
+**The sequence (`VpnManager.connect()`, `quota/vpn_manager.py:622`; gates in
+`_verify_connection()`, `:531`).** One shared 30 s budget
+(`DEFAULT_VERIFY_BUDGET = 30.0`, tunable per manager via the `verify_budget`
+constructor argument, owner-confirmed) starts at `connect()` entry, so gate 0
+counts against it too — verification itself is capped at 30 s, but the
+teardown after a failed connect (`_stop_process()`: terminate-wait 2 s,
+kill-wait 2 s, stale-process sweep 2 s) runs outside the budget, so the
+whole connect call can take up to ~36 s.
+Every gate is capped by both its own timeout AND the shared deadline, which
+always wins; a gate that would run past the deadline fails fast with the
+deadline named.
+
+- **Gate 0 — pinning, fail-fast, before spawn.** `pin_server_hostnames`
+  (`quota/vpn_parser.py:575`) resolves every non-direct outbound's server
+  hostname (kept injectable via `resolver=` for tests) and raises
+  `PinError` (`vpn_parser.py:557`) naming the unresolvable hostname; on
+  success the outbound's `server` becomes the IP while `tls.server_name`
+  and the WS/httpupgrade `Host` keep the original hostname. A `PinError`
+  (or a resolver timeout, capped at ~5 s inside the deadline) fails the
+  connect before sing-box is spawned — `mgr._proc is None`. This is the
+  P0-3 fix: the old code only `log.warning(...)` + `continue`d, and
+  `connect()` never checked, so the lookup later went through the TUN
+  (`auto_route: true` captures the box's own traffic, including that
+  lookup) and looped forever. The probe target itself is pre-resolved
+  before spawn too (`_probe_target_ip`, `:752`) for the same reason — the
+  verdict probe (gate 4) connects to the pre-resolved IP by design.
+- **Pre-spawn config check.** Between pinning and spawn, the generated
+  config is validated with `sing-box check` (bounded 10 s, inside the
+  shared deadline); a gate that would exceed the remaining budget fails
+  fast with the deadline named.
+- **Gate 1 — process alive (≤2 s).** The old immediate-exit check is kept
+  and extended: poll `returncode is None` for up to 2 s after spawn
+  (`PROCESS_ALIVE_TIMEOUT = 2.0`).
+- **Gate 2 — TUN interface exists and is UP (≤5 s).** Poll until
+  `/sys/class/net/quota-vpn/operstate` reads `up` AND `ip -o addr show dev
+  quota-vpn` contains `172.19.0.1/30` (`TUN_UP_TIMEOUT = 5.0`,
+  `TUN_ADDRESS = "172.19.0.1/30"`). This check was entirely absent before.
+- **Gate 3 — Clash control plane reachable (≤5 s).** Poll `GET
+  http://127.0.0.1:9090/connections` for HTTP 200 (`CLASH_UP_TIMEOUT =
+  5.0`). A gate, not the verdict — zero Clash traffic on an idle line is
+  normal and deliberately NOT a failure.
+- **Gate 4 — end-to-end TUN-bound HTTPS probe (the verdict, 10 s + one
+  retry PER TARGET).** `GET https://connectivitycheck.gstatic.com/generate_204`
+  (owner-confirmed target; purpose-built, empty 204, anycast, no auth).
+  Primary mechanism (`_probe_tunnel_sync()`, `:405`): a plain Python
+  socket bound to the TUN source address `172.19.0.1` — source-address
+  selection needs no privileges and the kernel routes the socket through
+  the TUN — TLS to the pre-resolved IP with SNI set to the real hostname;
+  success is an HTTP 204. Fallback: `curl --interface quota-vpn`
+  (`SO_BINDTODEVICE`; may need privileges on the box). One retry per
+  target, each attempt capped by the remaining budget. **Second host
+  (maintainer fix 2026-12-03):** if the primary target fails (attempt +
+  retry), gate 4 tries `https://cp.cloudflare.com/generate_204` — the
+  same generate_204 endpoint on a second provider's anycast — before
+  declaring failure (`PROBE_TARGETS`, tried in order, all inside the
+  shared 30 s budget; `last_error` names every target tried). Only the
+  primary is pre-resolved before spawn; the fallback resolves live
+  through the TUN (`fresh_dns=True`, the same mechanism gate 5 relies
+  on). If the node's egress blocks a target by policy the check
+  false-negatives for that host — that is the known cost of a fixed probe
+  target, and why two independent hosts are tried.
+- **Diagnostic split (not a gate).** On gate-4 failure, a second probe
+  runs via the mixed-in proxy (`127.0.0.1:2081`, `_probe_mixed_in()`,
+  `:496`) to the same target, budget permitting: mixed-in success + TUN
+  failure = "outbound works, TUN/routing broken"; both failing =
+  "outbound/handshake broken" (with the mixed-in detail appended).
+- **Gate 5 — DNS through the tunnel (≤10 s).** Runs AFTER the verdict
+  probe, so a passing transport verdict can still fail the connect when
+  post-TUN DNS is broken. `_probe_dns_through_tunnel()` (`:485`) fetches
+  `https://cp.cloudflare.com/generate_204` with `fresh_dns=True`: the
+  hostname is resolved NOW, through whatever DNS the TUN provides — the
+  pre-resolved verdict IP is ignored. The verdict probe proves TUN +
+  routing + handshake but NOT post-TUN DNS; this gate closes exactly that
+  hole (the P0-2/P0-3 failure class: DNS broken after the TUN comes up).
+  `cp.cloudflare.com` was chosen over `example.com` as the second target:
+  a purpose-built `generate_204` endpoint, so the two gates do not share
+  one hostname's fate.
+
+**Failure behaviour (`_fail_connect()`, `:332`).** On any gate failing:
+sing-box is killed, `state = STATE_ERROR`, `last_error` names the failed
+check + value + node (e.g. `VPN verification failed at tunnel-probe: no
+response from <target> in 10s (node 'main', server yax.ddns.net)`),
+`connect()` returns `(False, msg)`, and NOTHING is persisted —
+`vpn_share_enabled` / `vpn_share_interface` / `vpn_active_node_id` /
+`vpn_auto_connect` move to `_persist_share_settings()` (`:325`), which
+runs only after verification passes. A failed connect KEEPS the admin's
+saved share/auto-connect settings (maintainer override 2026-12-03 — the
+original design cleared them; a temporary outage must not silently
+disable the saved setup, so only the error state is recorded).
+`_clear_persisted_share_settings()` is now called only on user-initiated
+disconnect, never on a failed connect — so a dead node CAN be
+auto-connected on the next boot retry (that is the accepted cost of
+keeping the setup: a failed boot auto-restore now schedules the same
+capped, backed-off reconnect — see the reconnect note below — bounded by
+the 5-attempt cap and the `vpn_auto_connect` re-check). `POST /api/vpn/connect` already surfaces
+the `(False, msg)` as `HTTPException(400, msg)` (`api/app.py:3815-3824`) —
+no route change was needed. Surfacing needs no new UI component: the hero
+warnbox already renders `st.last_error` (`vpn.js:102`, polled every 3 s);
+new i18n strings are `vpn.verify_failed` / `vpn.pin_failed` (en + ar) plus
+a `vpn.verifying` sub-label while connecting.
+
+**Monitor demotion + reconnect gating (`:963-1096`).** The monitor
+(`_poll_monitor_loop()`) NEVER promotes `CONNECTING → CONNECTED` — that
+promotion (`:441-442` pre-fix) is removed; only `connect()`'s verification
+sequence sets `CONNECTED`. It demotes `CONNECTED → ERROR` (with
+`last_error`) when the process dies or Clash is unreachable for 3
+consecutive polls (6 s nominal, up to ~12 s if the endpoint hangs — each
+miss can cost a 2 s fetch timeout plus the 2 s sleep, `CLASH_MISS_LIMIT = 3`, 2 s poll interval) via
+`_handle_verified_drop()`, which kills the process and schedules a capped
+auto-reconnect. Auto-reconnect (`_schedule_reconnect()`) fires after a
+previously-verified tunnel drops (`was_verified` gate) OR after a
+boot-time auto_restore fails (`boot` gate, follow-up 2026-12-05): backoff
+3 s, doubling, max 60 s, cap 5 attempts on the SHARED counter;
+`_reconnect_attempts` is reset only by a verified connect, and the pending
+task re-checks the `vpn_auto_connect` setting before dialling. A failed
+attempt chains the next rung — without chaining, "5 attempts" would only
+count across separate drops and a boot outage would get a single retry.
+A verification failure from a direct/manual `connect()` still never
+schedules anything (that would replay a broken node forever); the boot
+path is the exception because the saved settings say the VPN should be
+on and there is no monitor/drop event to re-trigger it. The chain stops
+early if the admin turns auto-connect off (the re-check) or if a connect
+succeeds (counter reset). **Reconnect
+self-cancellation bug (found in review, fixed):** `connect()` cancels any
+pending `_reconnect_task` at its head, and `disconnect()` does the same —
+but an auto-reconnect `connect()` runs *inside* that very task, so a naive
+cancel kills itself. Both sites skip cancellation when the pending task
+IS the current task (`_reconnect_task is not asyncio.current_task()`), and
+the task clears its own reference in a `finally` only when it is still the
+current task. **httpx `NO_PROXY` crash (found in review, fixed):**
+`_fetch_clash()` builds its client with `trust_env=False` (`:366`) —
+httpx client construction itself raises `InvalidURL` on some `NO_PROXY`
+values (e.g. bracketed `[::1]`), which would otherwise fail every poll
+silently; the same pattern (`trust_env=False`) is applied in
+`_probe_mixed_in()` (`:506`). Note: the same unguarded pattern may exist
+in other httpx clients elsewhere in the repo — follow-up, not audited
+here. `ping_node` (TCP latency to the node's endpoint) is explicitly NOT
+verification — a reachable TCP port proves reachability, not a working
+tunnel (`tests/test_vpn.py::test_tcp_ping_is_not_verification`).
 
 ### Configuration Synthesis & Parser Engine (`quota/vpn_parser.py`)
 
@@ -1419,9 +1567,12 @@ desktop or mobile VPN clients on end-user devices.
     and interface address allocations.
 - **Inbound TUN Configuration (`quota-vpn`)**:
   - Type: `tun`, Interface name: `quota-vpn`.
-  - **Stack: `gvisor`**: The network stack is explicitly configured to `gvisor` with MTU `1500`.
-    This userspace TCP/IP stack eliminates kernel TUN fragmentation bugs, MTU clipping,
-    and connection freezes on high-bandwidth links.
+  - **Stack: `system` on POSIX (`gvisor` only elsewhere); MTU `1400`**: the
+    generated config sets `stack: "system" if os.name == "posix" else "gvisor"`
+    with `mtu: 1400` (`quota/vpn_parser.py`) — on the Linux gateway the TUN
+    uses the kernel stack, not gvisor; gvisor is only the non-POSIX fallback.
+    The 1400 MTU avoids outer VLESS/TLS/TCP packet fragmentation on physical
+    WAN interfaces.
   - `auto_route: true`, `strict_route: false`.
     Enabling `auto_route: true` ensures that local sockets originating on the gateway box itself are routed through the VPN tunnel, while `strict_route: false` prevents restrictive reverse path filtering from clipping forwarded packets. Outbound tunnel sockets are marked via sing-box's routing mark to bypass recursive routing loops.
 - **Preventing Network Blackholing & Route Loops**:
@@ -1971,6 +2122,10 @@ breaking-change baseline.
   tab. (Before the fix, a deleted GUEST kept its lease with no device row and
   no counter rule until it disconnected; a deleted NORMAL user's device
   re-registered every 15 s tick.)
+- **VPN share is IPv4-only — IPv6 bypasses the tunnel while the share is ON**
+  (see VPN share limits). The dashboard warns wherever the share is shown as
+  ON, and a full IPv6 twin is tracked as follow-up work, gated on a
+  provider-IPv6 probe and a v6 lab.
 
 **Performance (no timing telemetry exists — drift/stall is unquantifiable):**
 - **On-loop subprocess storms.** `shaper.update_state` rebuilds the tc tree via
@@ -2015,6 +2170,9 @@ breaking-change baseline.
   under forwarded routing topologies. Standardizing on `gvisor` user-space TCP/IP
   stack with MTU 1500 resolved packet loss and allowed concurrent LAN-to-VPN
   routing without kernel interface lockups.
+  (Correction 2026-11-29: the generated config has since moved on — it now
+  sets `stack: "system"` on POSIX with MTU 1400, `gvisor` surviving only as
+  the non-POSIX fallback; see "Inbound TUN Configuration" above.)
 - **Forwarded Packet Process-Search Log Flood**:
   Gateway routing forwards packets from `192.168.2.0/24` that lack local Linux socket
   owners. Sing-box's default router emitted repeated `router: failed to search process:
