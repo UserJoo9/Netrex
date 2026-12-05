@@ -1757,9 +1757,17 @@ class FirewallManager:
         if not ip:
             return False
         if self.available:
-            if not self._run(["delete", "element",
-                              f"{FAMILY} {TABLE} {SET_BANS}",
-                              f"{{ {ip} }}"]):
+            # Call the runner directly: an element that is already gone (its
+            # kernel timeout expired between the dashboard listing the ban
+            # and the admin clicking unban) makes nft exit non-zero with
+            # "No such file or directory". The goal (not banned) is met, so
+            # that is success — and it must NOT go through _run(), which
+            # would mark the whole firewall unavailable (golden rule 3).
+            code, out = self._run_command(
+                ["nft", "delete", "element", f"{FAMILY} {TABLE} {SET_BANS}",
+                 f"{{ {ip} }}"])
+            if code != 0 and "No such file or directory" not in out:
+                self._fail(f"nft delete failed: {out.strip()}")
                 return False
         self._bans.pop(ip, None)
         await self._event(f"FW: unbanned {ip}", "info")

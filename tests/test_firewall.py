@@ -1491,6 +1491,25 @@ def test_ban_while_nft_down_reports_failure(env):
         assert r.status_code == 400, r.text
 
 
+def test_unban_of_already_expired_ban_is_success_and_keeps_firewall_up(env):
+    """A ban that expired through its kernel timeout is already gone: nft
+    answers "No such file or directory" to the delete. That is success, and
+    it must not flip the firewall to unavailable (regression for #88 review)."""
+    _run(env.fw.reconcile())
+    _run(env.fw.ban_ip("203.0.113.9", 1800, "manual"))
+    real = env.fw._run_command
+
+    def gone(argv):
+        if argv[:3] == ["nft", "delete", "element"]:
+            return 1, "Error: Could not process rule: No such file or directory"
+        return real(argv)
+
+    env.fw._run_command = gone
+    assert _run(env.fw.unban_ip("203.0.113.9")) is True
+    assert env.fw.available is True
+    assert env.fw.list_bans() == []
+
+
 def test_unban_while_nft_down_reports_failure(env):
     _run(env.fw.reconcile())
     _run(env.fw.ban_ip("203.0.113.9", 1800, "manual"))
