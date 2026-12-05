@@ -932,16 +932,100 @@ def test_failed_reconnect_leaves_error_state(tmp_path, monkeypatch):
             clash.up = True
             mgr._probe_tunnel = _phase2_probe_fail
             mgr._probe_mixed_in = _phase2_probe_fail
-            attempted = False
+            # Follow-up 2026-12-05 (maintainer): a failed attempt chains the
+            # next backoff rung (same capped ladder) instead of stopping —
+            # wait for the chain to advance past the first scheduled attempt.
+            chained = False
             for _ in range(60):
                 loop.run_until_complete(_asyncio.sleep(0.25))
-                task = getattr(mgr, "_reconnect_task", None)
-                if task is None or task.done():
-                    attempted = True
+                if mgr._reconnect_attempts >= 2:
+                    chained = True
                     break
-            assert attempted, "reconnect task never ran/finished within ~15 s"
+            assert chained, "failed reconnect did not schedule the next backoff rung within ~15 s"
             assert mgr.state == "error", f"failed reconnect left state {mgr.state!r}, expected 'error'"
             assert "tunnel-probe" in mgr.last_error
+            task = getattr(mgr, "_reconnect_task", None)
+            assert task is not None and not task.done(), \
+                "no follow-up reconnect attempt pending after a failed attempt"
+    finally:
+        _phase2_cleanup(loop, mgr)
+
+
+def test_boot_auto_restore_retries_with_backoff_then_succeeds(tmp_path, monkeypatch):
+    """Follow-up 2026-12-05 (maintainer, PR #80): a failed boot-time
+    auto_restore schedules the same capped, backed-off reconnect (3 s
+    doubling to 60 s, 5 attempts), re-checking vpn_auto_connect before
+    each try. Leg 1: the probe fails twice, then succeeds -> the gateway
+    comes back up on its own. Leg 2 (fresh manager): vpn_auto_connect
+    flipped off mid-retry -> no further attempt is made."""
+    # -- Leg 1: fail twice, then succeed. ---------------------------------
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4",
+                                        db_name="boot1.db")
+    mgr._probe_tunnel = _phase2_probe_fail
+    mgr._probe_mixed_in = _phase2_probe_fail
+    try:
+        with _FakeClash():
+            loop.run_until_complete(database.set_setting("vpn_auto_connect", "1"))
+            loop.run_until_complete(database.set_setting("vpn_active_node_id", str(node.id)))
+            loop.run_until_complete(mgr.auto_restore())
+            assert mgr.state == "error", f"boot connect unexpectedly left state {mgr.state!r}"
+            assert mgr._reconnect_attempts == 1, \
+                "failed boot auto_restore did not schedule a reconnect"
+            # Retry 1 (after 3 s) must run, fail, and CHAIN the next rung.
+            chained = False
+            for _ in range(60):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                if mgr._reconnect_attempts >= 2:
+                    chained = True
+                    break
+            assert chained, "boot retry 1 never ran / did not chain the next rung within ~15 s"
+            # The ISP is back: retry 2 (after 6 s) must succeed.
+            mgr._probe_tunnel = _phase2_probe_ok
+            mgr._probe_mixed_in = _phase2_probe_ok
+            recovered = False
+            for _ in range(80):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+                if mgr.state == "connected":
+                    recovered = True
+                    break
+            assert recovered, "boot auto-reconnect did not restore connected within ~20 s"
+            assert mgr._verified is True
+            assert mgr._reconnect_attempts == 0, \
+                "verified connect did not reset the reconnect counter"
+    finally:
+        _phase2_cleanup(loop, mgr)
+    # -- Leg 2: auto-connect flipped off mid-retry stops the chain. --------
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4",
+                                        db_name="boot2.db")
+    calls: list[str] = []
+
+    async def _counting_probe(target, timeout=10.0, **kwargs):
+        calls.append(target)
+        return await _phase2_probe_fail(target, timeout, **kwargs)
+
+    mgr._probe_tunnel = _counting_probe
+    mgr._probe_mixed_in = _phase2_probe_fail
+    try:
+        with _FakeClash():
+            loop.run_until_complete(database.set_setting("vpn_auto_connect", "1"))
+            loop.run_until_complete(database.set_setting("vpn_active_node_id", str(node.id)))
+            loop.run_until_complete(mgr.auto_restore())
+            assert mgr.state == "error"
+            assert mgr._reconnect_attempts == 1, \
+                "failed boot auto_restore did not schedule a reconnect"
+            before = len(calls)
+            assert before > 0, "boot connect never probed the tunnel"
+            # Admin turns auto-connect off while the 3 s retry is pending.
+            loop.run_until_complete(database.set_setting("vpn_auto_connect", "0"))
+            for _ in range(20):
+                loop.run_until_complete(_asyncio.sleep(0.25))
+            assert len(calls) == before, \
+                f"reconnect attempted after auto-connect was turned off ({before} -> {len(calls)} probe calls)"
+            assert mgr.state == "error"
+            assert mgr._reconnect_attempts == 1, \
+                "a cancelled retry still advanced the reconnect counter"
     finally:
         _phase2_cleanup(loop, mgr)
 

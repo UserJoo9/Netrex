@@ -26,6 +26,7 @@ Fixed:
 - The VPN page could show "Via VPN" next to people and devices whose traffic was actually going direct, because the VPN was off or VPN sharing was off. The label now shows where traffic really goes, and the page says why when it is direct.
 - The Overview page showed two different usage totals — one for the current bundle period, one for the last 30 days — without saying which was which, so they looked contradictory. Each number now states the period it covers, and the daily averages say whether they are for this period or the last 30 days.
 - The VPN no longer says 'Connected' until the tunnel is actually verified.
+- If the gateway starts while the internet is still down, the VPN now retries on its own a few times with growing pauses instead of staying off until you press Connect.
 - VPN share now says clearly it covers IPv4 only — IPv6 traffic was never going through the tunnel.
 
 ## [0.6.0] — 2026-11-27

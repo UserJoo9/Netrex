@@ -1488,13 +1488,13 @@ deadline named.
   a purpose-built `generate_204` endpoint, so the two gates do not share
   one hostname's fate.
 
-**Failure behaviour (`_fail_connect()`, `:313`).** On any gate failing:
+**Failure behaviour (`_fail_connect()`, `:332`).** On any gate failing:
 sing-box is killed, `state = STATE_ERROR`, `last_error` names the failed
 check + value + node (e.g. `VPN verification failed at tunnel-probe: no
 response from <target> in 10s (node 'main', server yax.ddns.net)`),
 `connect()` returns `(False, msg)`, and NOTHING is persisted —
 `vpn_share_enabled` / `vpn_share_interface` / `vpn_active_node_id` /
-`vpn_auto_connect` move to `_persist_share_settings()` (`:306`), which
+`vpn_auto_connect` move to `_persist_share_settings()` (`:325`), which
 runs only after verification passes. A failed connect KEEPS the admin's
 saved share/auto-connect settings (maintainer override 2026-12-03 — the
 original design cleared them; a temporary outage must not silently
@@ -1502,15 +1502,16 @@ disable the saved setup, so only the error state is recorded).
 `_clear_persisted_share_settings()` is now called only on user-initiated
 disconnect, never on a failed connect — so a dead node CAN be
 auto-connected on the next boot retry (that is the accepted cost of
-keeping the setup: each boot/auto-restore attempt fails cleanly with
-STATE_ERROR and never schedules a reconnect loop). `POST /api/vpn/connect` already surfaces
+keeping the setup: a failed boot auto-restore now schedules the same
+capped, backed-off reconnect — see the reconnect note below — bounded by
+the 5-attempt cap and the `vpn_auto_connect` re-check). `POST /api/vpn/connect` already surfaces
 the `(False, msg)` as `HTTPException(400, msg)` (`api/app.py:3815-3824`) —
 no route change was needed. Surfacing needs no new UI component: the hero
 warnbox already renders `st.last_error` (`vpn.js:102`, polled every 3 s);
 new i18n strings are `vpn.verify_failed` / `vpn.pin_failed` (en + ar) plus
 a `vpn.verifying` sub-label while connecting.
 
-**Monitor demotion + reconnect gating (`:892-1010`).** The monitor
+**Monitor demotion + reconnect gating (`:963-1096`).** The monitor
 (`_poll_monitor_loop()`) NEVER promotes `CONNECTING → CONNECTED` — that
 promotion (`:441-442` pre-fix) is removed; only `connect()`'s verification
 sequence sets `CONNECTED`. It demotes `CONNECTED → ERROR` (with
@@ -1518,15 +1519,20 @@ sequence sets `CONNECTED`. It demotes `CONNECTED → ERROR` (with
 consecutive polls (6 s nominal, up to ~12 s if the endpoint hangs — each
 miss can cost a 2 s fetch timeout plus the 2 s sleep, `CLASH_MISS_LIMIT = 3`, 2 s poll interval) via
 `_handle_verified_drop()`, which kills the process and schedules a capped
-auto-reconnect. Auto-reconnect (`_schedule_reconnect()`) fires ONLY after
-a previously-verified tunnel drops (`was_verified` gate): backoff 3 s,
-doubling, max 60 s, cap 5 attempts; `_reconnect_attempts` is reset only by
-a verified connect, and the pending task re-checks the
-`vpn_auto_connect` setting before dialling — so a verification failure
-can never replay a broken node forever (no reconnect is ever scheduled
-after a verification failure; the surviving `vpn_auto_connect=1` only
-matters to boot auto-restore, which retries the saved node once per
-boot and fails cleanly with STATE_ERROR). **Reconnect
+auto-reconnect. Auto-reconnect (`_schedule_reconnect()`) fires after a
+previously-verified tunnel drops (`was_verified` gate) OR after a
+boot-time auto_restore fails (`boot` gate, follow-up 2026-12-05): backoff
+3 s, doubling, max 60 s, cap 5 attempts on the SHARED counter;
+`_reconnect_attempts` is reset only by a verified connect, and the pending
+task re-checks the `vpn_auto_connect` setting before dialling. A failed
+attempt chains the next rung — without chaining, "5 attempts" would only
+count across separate drops and a boot outage would get a single retry.
+A verification failure from a direct/manual `connect()` still never
+schedules anything (that would replay a broken node forever); the boot
+path is the exception because the saved settings say the VPN should be
+on and there is no monitor/drop event to re-trigger it. The chain stops
+early if the admin turns auto-connect off (the re-check) or if a connect
+succeeds (counter reset). **Reconnect
 self-cancellation bug (found in review, fixed):** `connect()` cancels any
 pending `_reconnect_task` at its head, and `disconnect()` does the same —
 but an auto-reconnect `connect()` runs *inside* that very task, so a naive

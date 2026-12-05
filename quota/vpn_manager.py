@@ -249,6 +249,15 @@ class VpnManager:
                     log.info("Persistent VPN connection restored to node #%d", node_id)
                 else:
                     log.warning("Failed to auto-restore VPN connection: %s", msg)
+                    # Follow-up 2026-12-05 (maintainer): a gateway that boots
+                    # while the ISP is still down must not stay without VPN
+                    # until the admin presses Connect — schedule the same
+                    # capped, backed-off reconnect the verified-drop path
+                    # uses (3 s doubling to 60 s, 5 attempts), re-checking
+                    # vpn_auto_connect before each try. The saved settings
+                    # survive the failure (maintainer override 2026-12-03),
+                    # so the retry has a node to restore to.
+                    self._schedule_reconnect(was_verified=False, boot=True)
         except Exception as e:
             log.warning("VPN auto_restore failed: %s", e)
 
@@ -951,13 +960,24 @@ class VpnManager:
         except Exception as e:
             log.debug("Log reader exception: %s", e)
 
-    def _schedule_reconnect(self, *, was_verified: bool) -> None:
-        """Schedule an auto-reconnect after a previously-verified tunnel
-        drops (P0-2 §2.5), with backoff (3 s, doubling, max 60 s) and a cap
-        (5 attempts). Never scheduled after a verification failure: the
-        task re-checks the vpn_auto_connect setting, and
-        _reconnect_attempts is only reset by a verified connect."""
-        if not was_verified:
+    def _schedule_reconnect(self, *, was_verified: bool, boot: bool = False) -> None:
+        """Schedule an auto-reconnect with backoff (3 s, doubling, max 60 s)
+        and a cap (5 attempts). Admitted from two origins only:
+        - a previously-verified tunnel drops (was_verified=True), or
+        - a boot-time auto_restore fails (boot=True, follow-up 2026-12-05:
+          a gateway booting while the ISP is down has no monitor/drop event
+          to re-trigger it, so without this it would stay without VPN until
+          the admin presses Connect even though the settings say it should
+          be on).
+        Never scheduled after a verification failure from a direct/manual
+        connect() — that would replay a broken node forever. A failed
+        attempt chains the next rung (same ladder, same cap): the docstring
+        promise "5 attempts" only holds within one outage if the chain
+        continues, and the maintainer's fail-twice-then-succeed test
+        requires it. The task re-checks the vpn_auto_connect setting before
+        each attempt, and _reconnect_attempts is only reset by a verified
+        connect."""
+        if not (was_verified or boot):
             return
         if self._reconnect_task and not self._reconnect_task.done():
             return
@@ -970,6 +990,10 @@ class VpnManager:
         self._append_log(f"[WARN] Auto-reconnecting VPN tunnel in {delay:g} seconds...")
 
         async def _do() -> None:
+            # Set only by the failed-connect branch: chain the next rung.
+            # Early returns (setting off / no node / already connected) and
+            # cancellation do NOT chain — only a failed attempt does.
+            retry = False
             try:
                 await asyncio.sleep(delay)
                 auto_conn = await self.db.get_setting("vpn_auto_connect", "0")
@@ -981,10 +1005,17 @@ class VpnManager:
                 ok, msg = await self.connect(int(node_id_str))
                 if not ok:
                     log.warning("VPN auto-reconnect failed: %s", msg)
+                    retry = True
             except asyncio.CancelledError:
                 pass
             except Exception as ex:
-                log.debug("VPN auto-reconnect error: %s", ex)
+                # An unexpected exception (e.g. a DB error in the settings
+                # re-check, or an exception escaping connect()) must not
+                # silently kill the chain: chain the next rung like a failed
+                # attempt — still bounded by the cap — and say so at warning
+                # level, because an exception here is never routine.
+                log.warning("VPN auto-reconnect error: %s", ex)
+                retry = True
             finally:
                 # Clear only our own reference, and only once finished.
                 # Clearing before the connect() call would clobber the
@@ -994,6 +1025,12 @@ class VpnManager:
                 # keeps _schedule_reconnect's guard honest.
                 if self._reconnect_task is asyncio.current_task():
                     self._reconnect_task = None
+                if retry:
+                    # Chain BEFORE returning: the guard above would refuse
+                    # a re-schedule while this task is still the referenced
+                    # one, so the reference must be cleared first. The cap
+                    # check inside _schedule_reconnect bounds the chain.
+                    self._schedule_reconnect(was_verified=was_verified, boot=boot)
 
         self._reconnect_task = asyncio.create_task(_do())
 
