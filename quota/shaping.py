@@ -300,6 +300,13 @@ class TcShaper:
         self._warned = False
         #: last-applied state signature (None = not applied / needs rebuild).
         self._last_signature: Any = None
+        #: True while this process may have tc state to remove (an apply was
+        #: attempted since the last teardown). While shaping is off the tick
+        #: calls update_state every 15 s — without this gate it re-ran four
+        #: `tc qdisc del` commands each time and logged a warning for every
+        #: one that found nothing to delete (golden rule 2: idempotent,
+        #: cache-gated). start() clears stale rules from a previous process.
+        self._tree_dirty = False
         self._rate_map: list[dict[str, Any]] = []
         self._enabled = False
         self._fair_sharing = False
@@ -453,13 +460,15 @@ class TcShaper:
             # next tick. A direction whose total is 0 is UNLIMITED (0 means no
             # cap), so "0" for one direction must NOT tear down the other
             # direction's tree — see _build_cmds for the per-direction build.
-            self._teardown()
+            if self._tree_dirty:
+                self._teardown()
             self._last_signature = None
             return
         sig = self._state_signature()
         if sig == self._last_signature:
             return  # nothing changed — leave the kernel alone
         self._teardown()
+        self._tree_dirty = True
         if not self._apply():
             self._last_signature = None
             return
@@ -986,10 +995,18 @@ class TcShaper:
         """Remove the trees we own (best-effort — del errors when absent)."""
         if not self.iface:
             return
-        for argv in ([["tc", "qdisc", "del", "dev", self.iface, "root"],
-                      ["tc", "qdisc", "del", "dev", self.iface, "ingress"],
-                      ["tc", "qdisc", "del", "dev", self.ifb, "root"],
-                      ["tc", "qdisc", "del", "dev", self.wan_ifb, "root"]]):
+        self._tree_dirty = False
+        argvs = [["tc", "qdisc", "del", "dev", self.iface, "root"],
+                 ["tc", "qdisc", "del", "dev", self.iface, "ingress"],
+                 ["tc", "qdisc", "del", "dev", self.ifb, "root"]]
+        # ifb1 only exists once the WAN/VPN outer-download policer was set up;
+        # in plain LAN mode deleting its qdisc just logged "Cannot find
+        # device ifb1" on every teardown.
+        code, _ = self._run_command(["ip", "link", "show", "dev",
+                                     self.wan_ifb])
+        if code == 0:
+            argvs.append(["tc", "qdisc", "del", "dev", self.wan_ifb, "root"])
+        for argv in argvs:
             self._run_best_effort(argv)
         if self._ppp_dev_shaped:
             for argv in (["tc", "qdisc", "del", "dev", self._ppp_dev_shaped,
