@@ -14,6 +14,7 @@ Added:
 - **Login protection settings** (Security → Firewall). You can now choose how many wrong sign-in attempts lock the sign-in, and for how long, instead of the fixed 12 attempts and 30 minutes. The lockout still guards the dashboard against password guessing, and the sign-in page now tells you how long to wait when it locks.
 
 Fixed:
+- With speed limits switched off, the gateway no longer re-runs its speed-limit clean-up every few seconds and fills the log with warnings; in a LAN-only setup it also no longer complains about a missing second virtual network card.
 - Unbanning an address whose temporary ban had just expired no longer fails with an error or switches the firewall off.
 - Signing in on a second device, signing out or changing the password now ends the older dashboard session right away. Before, the older screen kept showing live data until you refreshed it, even though it was no longer signed in; now it returns to the sign-in page by itself.
 - A typo in a firewall rule could switch the whole firewall off until it was fixed; bad rules are now rejected before anything is applied.

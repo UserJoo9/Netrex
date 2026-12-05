@@ -1010,8 +1010,18 @@ def test_vpn_outer_policer_falls_back_to_htb_without_sch_cake():
                     "fq_codel")
 
 
+class FakeTcIfb1Exists(FakeTcWithAddrs):
+    """ifb1 exists (the VPN outer-download policer was set up earlier)."""
+
+    def __call__(self, argv):
+        if argv[:4] == ["ip", "link", "show", "dev"] and argv[4] == "ifb1":
+            self.calls.append(argv)
+            return 0, ""
+        return super().__call__(argv)
+
+
 def test_vpn_toggle_rebuilds_and_teardown_clears_ifb1():
-    fake, shaper = _vpn_shaper()
+    fake, shaper = _vpn_shaper(FakeTcIfb1Exists())
     fake.calls.clear()
     shaper.update_state([entry("192.168.2.100", 1, 1)], True, 100, 20,
                         lan_rate_mbps=1000, fair_sharing=True,
@@ -1128,3 +1138,34 @@ def test_new_ipv6_address_rebuilds_the_tree():
     e2 = dict(e, ip6=["fd00:da7a:2::100"])
     shaper.update_state([e2], True, 100.0, 20.0, True)
     assert shaper._last_signature != sig1
+
+
+def test_lan_mode_teardown_does_not_touch_missing_ifb1():
+    """Issue #87: in plain LAN mode ifb1 never exists, and deleting its
+    qdisc logged 'Cannot find device ifb1' on every teardown."""
+    fake = FakeTcWithAddrs()
+    shaper = TcShaper(make_cfg(), run_command=fake)
+    shaper.start()
+    shaper.update_state([entry("192.168.2.100", 1, 1)], True, 100.0, 20.0)
+    assert not fake.has("tc", "qdisc", "del", "dev", "ifb1")
+    assert fake.has("tc", "qdisc", "del", "dev", "ifb0", "root")
+
+
+def test_shaping_off_does_not_retear_down_every_tick():
+    """Issue #87: while shaping is off the tick calls update_state every
+    15 s; the teardown must run once, not on every call."""
+    fake = FakeTc()
+    shaper = TcShaper(make_cfg(), run_command=fake)
+    shaper.start()
+    fake.calls.clear()
+    for _ in range(3):
+        shaper.update_state([entry("192.168.2.100", 1, 1)], False, 100.0, 20.0)
+    assert fake.count("tc", "qdisc", "del") == 0
+    # Turning it on and off again tears down exactly once more.
+    shaper.update_state([entry("192.168.2.100", 1, 1)], True, 100.0, 20.0)
+    fake.calls.clear()
+    shaper.update_state([entry("192.168.2.100", 1, 1)], False, 100.0, 20.0)
+    assert fake.count("tc", "qdisc", "del") >= 2
+    fake.calls.clear()
+    shaper.update_state([entry("192.168.2.100", 1, 1)], False, 100.0, 20.0)
+    assert fake.count("tc", "qdisc", "del") == 0
