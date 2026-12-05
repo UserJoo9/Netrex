@@ -3495,3 +3495,179 @@ def test_signing_in_again_on_the_same_browser_is_not_a_takeover(client):
     first = _new_session(c)
     assert c.post("/api/login", json={"password": "admin"}).status_code == 200  # cookie kept
     assert "replaced_by" not in _me_state(c, first)
+
+# ---------------------------------------------------------------------------
+# 9a: DNS-history writer health is observable in the dashboard payload.
+# (RED: on the base create_app takes no dnslog_health_getter and the gateway
+# section carries no "dnslog" key at all.)
+# ---------------------------------------------------------------------------
+
+def test_dns_health_exposed_when_writer_stale(tmp_path):
+    """A stale/dead writer surfaces in GET /api/dashboard's gateway section —
+    the payload the Insights banner reads."""
+    from quota.service import QuotaService
+
+    database = _db.Database(tmp_path / "dns-health.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0,
+                                                  tzinfo=TZ))
+    holder = SnapshotHolder()
+    stale = {"enabled": True, "running": False,
+             "last_write_at": "2026-11-29T13:08:00+03:00",
+             "last_error": "database locked", "error_count": 3,
+             "queue_depth": 0}
+
+    async def _init():
+        await database.connect()
+
+    _get_loop().run_until_complete(_init())
+    app = create_app(database, service, holder,
+                     dnslog_health_getter=lambda: dict(stale))
+    try:
+        with TestClient(app) as c:
+            _login(c)
+            r = c.get("/api/dashboard")
+            assert r.status_code == 200, r.text
+            assert r.json()["gateway"]["dnslog"] == stale
+    finally:
+        _get_loop().run_until_complete(database.close())
+
+
+def test_dns_health_defaults_to_none_without_getter(client):
+    """Without a health getter (tests / degraded boot) the gateway section
+    still carries the key — as None — so the UI can tell 'unknown' from
+    'stale' instead of guessing."""
+    c, _, _ = client
+    _login(c)
+    r = c.get("/api/dashboard")
+    assert r.status_code == 200, r.text
+    assert r.json()["gateway"]["dnslog"] is None
+
+
+def test_dns_health_probe_failure_returns_none(tmp_path):
+    """A raising dnslog health probe must surface as None ('unknown'), not
+    as {"enabled": False, ...} — the UI treats enabled=False as 'disabled'
+    and renders NO banner, so a failed probe was reported as
+    healthy-by-configuration. (RED: the except returned the disabled dict.)"""
+    from quota.service import QuotaService
+
+    database = _db.Database(tmp_path / "dns-health-probe.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0,
+                                                  tzinfo=TZ))
+    holder = SnapshotHolder()
+
+    def _boom():
+        raise RuntimeError("health probe exploded")
+
+    async def _init():
+        await database.connect()
+
+    _get_loop().run_until_complete(_init())
+    app = create_app(database, service, holder,
+                     dnslog_health_getter=_boom)
+    try:
+        with TestClient(app) as c:
+            _login(c)
+            r = c.get("/api/dashboard")
+            assert r.status_code == 200, r.text
+            assert r.json()["gateway"]["dnslog"] is None, \
+                "a failed probe must read as unknown (None), not disabled"
+    finally:
+        _get_loop().run_until_complete(database.close())
+
+
+# --- 8a: "Via VPN" pill must show the EFFECTIVE state (Phase 2, TDD red) ---
+
+def _routing_user(client, name="Alice", vpn_bypass=False):
+    _, db, _ = client
+    return _get_loop().run_until_complete(
+        db.create_user(name=name, vpn_bypass=vpn_bypass))
+
+
+def _set_vpn_share(client, enabled: bool):
+    _, db, _ = client
+    _get_loop().run_until_complete(
+        db.set_setting("vpn_share_enabled", "1" if enabled else "0"))
+
+
+def _set_vpn_state(client, state: str):
+    c, _, _ = client
+    c.app.state.vpn_manager.state = state
+
+
+def _get_routing(client):
+    c, _, _ = client
+    _login(c)
+    r = c.get("/api/vpn/routing")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_routing_effective_false_when_disconnected(client):
+    """Intent true + VPN disconnected + share on -> pill must read Direct."""
+    _routing_user(client)
+    _set_vpn_share(client, True)
+    _set_vpn_state(client, "disconnected")
+    body = _get_routing(client)
+    assert body["vpn"] == {"connected": False, "share_enabled": True}
+    row = body["users"][0]
+    assert row["route_vpn"] is True
+    assert row["route_vpn_effective"] is False
+
+
+def test_routing_effective_false_when_share_off(client):
+    """Intent true + VPN connected + share off -> pill must read Direct."""
+    _routing_user(client)
+    _set_vpn_share(client, False)
+    _set_vpn_state(client, "connected")
+    body = _get_routing(client)
+    assert body["vpn"] == {"connected": True, "share_enabled": False}
+    row = body["users"][0]
+    assert row["route_vpn"] is True
+    assert row["route_vpn_effective"] is False
+
+
+def test_routing_effective_true_when_connected_and_share_on(client):
+    """Intent true + connected + share on -> the only Via VPN case."""
+    _routing_user(client)
+    _set_vpn_share(client, True)
+    _set_vpn_state(client, "connected")
+    body = _get_routing(client)
+    assert body["vpn"] == {"connected": True, "share_enabled": True}
+    row = body["users"][0]
+    assert row["route_vpn"] is True
+    assert row["route_vpn_effective"] is True
+
+
+def test_routing_effective_false_when_intent_false_even_if_connected(client):
+    """Intent false gates effective: no free upgrade when connected."""
+    _routing_user(client, name="Bob", vpn_bypass=True)
+    _set_vpn_share(client, True)
+    _set_vpn_state(client, "connected")
+    body = _get_routing(client)
+    assert body["vpn"] == {"connected": True, "share_enabled": True}
+    row = body["users"][0]
+    assert row["route_vpn"] is False
+    assert row["route_vpn_effective"] is False
+
+
+def test_routing_tolerates_status_probe_failure(client):
+    """A raising manager status probe must not 500 the routing tab:
+    it reads as not-connected (debug-logged), rows stay Direct."""
+    _routing_user(client)
+    _set_vpn_share(client, True)
+    c, _, _ = client
+    mgr = c.app.state.vpn_manager
+
+    async def _boom():
+        raise RuntimeError("status probe exploded")
+
+    orig = mgr.get_status
+    mgr.get_status = _boom
+    try:
+        body = _get_routing(client)
+    finally:
+        mgr.get_status = orig
+    assert body["vpn"] == {"connected": False, "share_enabled": True}
+    assert body["users"][0]["route_vpn_effective"] is False

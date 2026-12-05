@@ -93,7 +93,7 @@ from quota.local_share import (
 from quota.service import GB, QuotaService
 from quota.vendor import vendor_for
 from quota.version import __version__
-from quota.vpn_manager import VpnManager
+from quota.vpn_manager import STATE_CONNECTED, VpnManager
 from quota.vpn_parser import generate_sing_box_config, parse_vpn_link, validate_sing_box_config
 
 log = logging.getLogger("quota.api")
@@ -321,6 +321,7 @@ def create_app(
     dns_apply: Optional[Callable[[], object]] = None,
     vpn_apply: Optional[Callable[[], object]] = None,
     vpn_status_getter: Optional[Callable[[], dict]] = None,
+    dnslog_health_getter: Optional[Callable[[], dict]] = None,
     wan_renew: Optional[Callable[[], object]] = None,
     shaping_state_getter: Optional[Callable[[], dict]] = None,
     active_ips_getter: Optional[Callable[[], Optional[set[str]]]] = None,
@@ -666,6 +667,23 @@ def create_app(
                 cfg["status"] = {"state": "error", "message": "status probe failed"}
         return cfg
 
+    def _dnslog_health_payload() -> dict[str, Any] | None:
+        """DNS-history writer health for the WS snapshot (gateway section).
+
+        In-memory reads only (the getter does no DB/IO) — a failing probe
+        must never 500 the dashboard. None when no getter is wired (tests /
+        degraded boot) AND when the probe itself raises: the UI treats that
+        as 'unknown', not 'stale' — and, crucially, not as 'disabled' (an
+        {"enabled": False, ...} payload would hide the banner entirely and
+        report a failed probe as healthy-by-configuration).
+        """
+        if dnslog_health_getter is None:
+            return None
+        try:
+            return dnslog_health_getter()
+        except Exception:  # noqa: BLE001 — a health probe must never 500 the panel
+            return None
+
     def _daily_user_view(u: _db.User, dst: dict[str, Any] | None,
                          feature_on: bool) -> dict[str, Any]:
         """The person's daily plan (settings) + today's live numbers."""
@@ -877,6 +895,11 @@ def create_app(
                     getattr(live, "engine_available", True)),
                 "engine_sync_error": str(
                     getattr(live, "engine_sync_error", "") or ""),
+                # DNS-history writer health (9a): the writer used to go
+                # silently dead for hours with no signal anywhere. The exact
+                # live root cause of a stop is UNKNOWN without live checks;
+                # this only exposes what this process saw.
+                "dnslog": _dnslog_health_payload(),
             },
             "wan": live.wan_status,
             # The VPN-share switch + live kernel state ride the WS snapshot so
@@ -4044,6 +4067,19 @@ def create_app(
 
     @app.get("/api/vpn/routing", dependencies=[Depends(_require_auth)])
     async def get_vpn_routing() -> dict[str, Any]:
+        # Effective routing is computed server-side (single source of truth):
+        # "Via VPN" only when the row's intent is true AND the VPN is
+        # connected AND the share is enabled — the same predicate the
+        # kernel enforcement uses (state == STATE_CONNECTED). The pill
+        # must never re-derive this in JS, or it lies again the next
+        # time the rule changes.
+        try:
+            connected = (await _vpn_manager.get_status()).state == STATE_CONNECTED
+        except Exception as ex:  # noqa: BLE001 — a status probe must never 500 the panel
+            logging.getLogger("api").debug(
+                "VPN routing: status probe failed, treating as disconnected: %s", ex)
+            connected = False
+        share_enabled = (await service.get_vpn_config())["enabled"]
         users = await database.list_users()
         devices = await database.list_devices()
         rules = await database.get_vpn_routing_rules()
@@ -4056,6 +4092,7 @@ def create_app(
                 "id": u.id,
                 "name": u.name or f"User #{u.id}",
                 "route_vpn": route_vpn,
+                "route_vpn_effective": route_vpn and connected and share_enabled,
             })
 
         devices_list = []
@@ -4067,11 +4104,13 @@ def create_app(
                 "mac": d.mac,
                 "user_id": d.user_id,
                 "route_vpn": route_vpn,
+                "route_vpn_effective": route_vpn and connected and share_enabled,
             })
 
         return {
             "users": users_list,
             "devices": devices_list,
+            "vpn": {"connected": connected, "share_enabled": share_enabled},
         }
 
     @app.post("/api/vpn/routing", dependencies=[Depends(_require_auth)])

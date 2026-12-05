@@ -239,3 +239,115 @@ def test_passkey_ui_is_wired_and_degrades_without_the_server_feature():
     assert "signInWithPasskey" in main and "hasLocalPasskey()" in main
     # a rejected passkey is a failed login, not an expired session
     assert '!path.startsWith("/api/passkeys/login")' in (web / "core" / "api.js").read_text(encoding="utf-8")
+
+
+def test_insights_dns_stale_banner_keys_exist():
+    """The Insights stale-writer banner keys exist in BOTH locales (the
+    banner text names the problem + the last-write time via {x})."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("ins.dns.stale", "ins.dns.never", "ins.dns.lastwrite"):
+        assert key in en, f"{key} missing in en"
+        assert key in ar, f"{key} missing in ar"
+    assert "{x}" in (UI / "js" / "i18n" / "en.js").read_text(encoding="utf-8")
+
+
+def test_insights_page_renders_dns_stale_banner():
+    """insights.js reads the dashboard gateway.dnslog health and renders a
+    warn banner (existing .warnbox class only) on the history page."""
+    page = (UI / "js" / "pages" / "insights.js").read_text(encoding="utf-8")
+    assert "gateway" in page and "dnslog" in page
+    assert 't("ins.dns.stale")' in page
+    assert 'class: "warnbox"' in page
+    assert ".warnbox{" in (UI / "css" / "components.css").read_text(
+        encoding="utf-8")
+
+
+def test_routing_pill_keys_exist():
+    """8a: the routing-card note keys exist in both locales and vpn.js
+    renders the pill from the server-side effective field."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("vpn.routing.note.off", "vpn.routing.note.shareoff"):
+        assert key in en, f"missing in en: {key}"
+        assert key in ar, f"missing in ar: {key}"
+    page = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
+    assert "route_vpn_effective" in page
+    assert 't("vpn.routing.note.off")' in page
+    assert 't("vpn.routing.note.shareoff")' in page
+
+
+def test_vpn_poll_and_act_refresh_routing():
+    """8a follow-up: the 3 s poll AND the connect/disconnect handler both
+    reload routing, so the pills + note track a VPN state change while the
+    page is open. Before this fix the poll refreshed only status + logs and
+    act() refreshed only status + nodes + logs, so after a disconnect the
+    hero said "disconnected" while the pills still said "Via VPN"."""
+    page = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
+    poll = re.search(
+        r"function ensurePolling.*?Promise\.allSettled\(\[(.*?)\]\)", page, re.S
+    )
+    assert poll, "ensurePolling refresh not found in vpn.js"
+    assert "loadRouting" in poll.group(1), (
+        "ensurePolling must reload routing so pills refresh within one poll"
+    )
+    act = re.search(
+        r"async function act.*?Promise\.allSettled\(\[(.*?)\]\)", page, re.S
+    )
+    assert act, "act() refresh not found in vpn.js"
+    assert "loadRouting" in act.group(1), (
+        "act() must reload routing so hero connect/disconnect flips pills at once"
+    )
+
+
+def test_overview_disambiguated_average_keys_exist():
+    """1a AC1.2: the two "Daily average" labels no longer share identical
+    words — each carries its own window qualifier, in BOTH locales."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("ov.avg.period", "ov.chart.avg30"):
+        assert key in en, f"missing in en: {key}"
+        assert key in ar, f"missing in ar: {key}"
+    en_txt = (UI / "js" / "i18n" / "en.js").read_text(encoding="utf-8")
+    ar_txt = (UI / "js" / "i18n" / "ar.js").read_text(encoding="utf-8")
+    assert "Daily average · this period" in en_txt
+    assert "Daily average · last 30 days" in en_txt
+    assert "المتوسط اليومي · هذه الفترة" in ar_txt
+    assert "المتوسط اليومي · آخر 30 يوم" in ar_txt
+
+
+def test_overview_hero_used_number_carries_its_window():
+    """1a AC1.1: the hero gauge sub wires the existing-but-unused ov.used
+    key + the period start date, so the used number states its window.
+    The chip (resets/since) is untouched — this checks the g-sub line."""
+    en, ar = _keys("en"), _keys("ar")
+    assert "ov.used" in en and "ov.used" in ar
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    hero = page[page.index("function hero"):page.index("function yLabels")]
+    gsub = next(line for line in hero.splitlines() if '"g-sub"' in line)
+    assert 't("ov.used")' in gsub, "g-sub must label the used number's window"
+    assert "b.period_start" in gsub, "g-sub must carry the period start date"
+    # F1 (reviewer NO-GO fix): the old "X of Y" total segment is the only
+    # explicit bundle-total statement on Overview — it must survive
+    # alongside the window, so the total cannot silently disappear again.
+    assert 't("ov.of")' in gsub, "g-sub must keep the bundle total ('X of Y')"
+    assert "b.total_gb" in gsub, "g-sub must render the bundle total"
+
+
+def test_overview_hero_average_is_period_labelled_two_decimals():
+    """1a AC1.2/AC1.3 (hero): the hero average uses the disambiguated
+    period key and renders with 2 decimals."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    hero = page[page.index("function hero"):page.index("function yLabels")]
+    assert 't("ov.avg.period")' in hero
+    assert "num(avg, 2)" in hero
+
+
+def test_overview_chart_sumrow_names_series_and_avg_two_decimals():
+    """1a AC1.3/AC1.4/AC1.5 (chart): the days-tab sumrow keeps the
+    "Last 30 days" total, relabels the average with the 30-day key at
+    2 decimals, and names the WAN/LAN series it totals."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    days = page[page.index('chartTab === "days"'):]
+    sumrow = days[days.index('"sumrow"'):days.index('class: "chart"')]
+    assert 't("ov.chart.total30")' in sumrow, "total keeps its Last 30 days label"
+    assert 't("ov.chart.avg30")' in sumrow
+    assert "num(total / dd.length, 2)" in sumrow
+    assert '"ov.net.wan"' in sumrow and '"ov.net.lan"' in sumrow
