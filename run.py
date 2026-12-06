@@ -461,6 +461,12 @@ class Gateway:
         #: so a no-shaper boot (shaping off) never shows a stale warning.
         self._shaping_applied = True
         self._shaping_available = False
+        #: why speed caps would do nothing (None = they work, or shaping is
+        #: not available at all): "off" (shaping switched off) or "line"
+        #: (switched on but no line speed set). The dashboard shows a hint
+        #: next to every speed-limit field instead of letting an admin set
+        #: caps that silently never apply (issue #87).
+        self._shaping_idle_reason: str | None = None
         #: injectable `ip` runner for the source-interface (neighbor table)
         #: collector — tests fake it; defaults to the module runner.
         self._ip_run: Callable[[list[str]], tuple[int, str]] = _default_run_command
@@ -2439,6 +2445,13 @@ class Gateway:
                         if total_up <= 0:
                             total_up = 10.0
 
+                if not shaping_enabled:
+                    self._shaping_idle_reason = "off"
+                elif total_down <= 0 and total_up <= 0:
+                    self._shaping_idle_reason = "line"
+                else:
+                    self._shaping_idle_reason = None
+
                 # A tree rebuild runs ~70-115+ sequential `tc` subprocesses
                 # (~1.5-5 s). Keep it OFF the event loop (WS pushes + API
                 # requests starve during the rebuild otherwise). The lock
@@ -2507,6 +2520,7 @@ class Gateway:
         return {
             "available": self._shaping_available,
             "applied": self._shaping_applied,
+            "idle_reason": self._shaping_idle_reason,
         }
 
     async def _sync_dns_rules(self) -> None:

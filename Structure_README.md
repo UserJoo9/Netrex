@@ -847,6 +847,7 @@ Two engine-side details worth knowing:
 
 - **Definitive Anti-Starvation & Fair Sharing Architecture (`fair_sharing=True`)**:
   When Fair Sharing is enabled (automatic whenever VPN connects):
+  0. **Caps that cannot apply are flagged.** `_sync_shaping` records `_shaping_idle_reason` (`"off"` = shaping switched off, `"line"` = on but no line speed, `None` = caps work) and `_shaping_state()` exposes it as `shaping.idle_reason` in the WS snapshot. The Network page and the speed-limit fields in the person/device drawers show a warning from it, so per-person/device limits never silently do nothing (issue #87: limits set, Line Speed left empty). The condition mirrors `TcShaper.update_state` (`enabled and (total_down > 0 or total_up > 0)`, after the VPN baseline is applied).
   1. **Robust VPN State Detection**: In `run.py`, `_sync_shaping` evaluates `vpn_manager.state == "connected"`, `vpn_manager.is_connected`, `vpn_share.applied`, and `vpn_share_enabled` DB setting. When active, it automatically enables shaping with `fair_sharing=True`.
   2. **Every active device receives an individual HTB leaf class**: Each device IP maps to `1:<0x8000+devid>` with a dedicated `tc filter` matching `ip dst` (download) and `ip src` (upload).
   3. **Guaranteed Base Rate**: `fair_base_rate = max(0.256, round(direction_total / total_active_devices, 3))`. This guarantees each device its fair $1/N$ share of the bandwidth (minimum 256 Kbps floor for instant DNS/ACK exchange).

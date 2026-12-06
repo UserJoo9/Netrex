@@ -10,7 +10,7 @@ const armed = new Set(); // destructive buttons armed by a first tap (confirm-by
 
 
 // Editable settings block shared by person + device cards: speed caps, allowance, quota exemption, VPN bypass, DNS.
-function settingsBlock(kind, o, run, withQuota) {
+function settingsBlock(kind, o, run, withQuota, idleReason) {
   const isUser = kind === "user";
   const num_ = (v) => h("input", { class: "input", type: "number", min: "0", step: "any", value: String(v || 0), inputmode: "decimal" });
   const down = num_(o.limit_down_mbps), up = num_(o.limit_up_mbps), dns = h("input", { class: "input ltr", value: o.dns_server || "", placeholder: "1.1.1.1", spellcheck: "false", "aria-label": t("dr.dns") });
@@ -31,6 +31,7 @@ function settingsBlock(kind, o, run, withQuota) {
     h("h4", {}, t("dr.limits")),
     h("div", { class: "form-row" }, h("div", { class: "field" }, h("label", {}, t("dr.limit.down")), down), h("div", { class: "field" }, h("label", {}, t("dr.limit.up")), up)),
     h("span", { class: "sub" }, t("dr.limit.hint")),
+    idleReason ? h("div", { class: "warnbox" }, t(idleReason === "off" ? "dr.limit.idle.off" : "dr.limit.idle.line")) : null,
     withQuota ? [h("h4", {}, t("dr.quota")), h("div", { class: "form-row" }, h("div", { class: "field" }, h("label", {}, t("dr.quota.mode")), mode), h("div", { class: "field" }, h("label", {}, t("dr.quota.gb")), gb))] : null,
     row(t("dr.unlimited"), t("dr.unlimited.sub"), exempt, flag(isUser ? "exempt_quota" : "bypass", !exempt)),
     row(t("dr.vpnbypass"), t("dr.vpnbypass.sub"), o.vpn_bypass, flag("vpn_bypass", !o.vpn_bypass)),
@@ -132,7 +133,7 @@ export function openDeviceDrawer(userId, deviceId, getDashboard, refresh) {
       d.ip ? h("div", {}, h("span", { class: "k" }, t("dr.ip")), h("span", { class: "v mono" }, iso(d.ip))) : null,
       d.ip6 ? h("div", {}, h("span", { class: "k" }, t("dr.ip6")), h("span", { class: "v mono" }, iso(d.ip6))) : null,
       d.vendor ? h("div", {}, h("span", { class: "k" }, t("dr.vendor")), h("span", { class: "v" }, d.vendor)) : null)));
-    if (!d.gateway) body.push(settingsBlock("device", d, run, false));
+    if (!d.gateway) body.push(settingsBlock("device", d, run, false, (getDashboard()?.shaping || {}).idle_reason));
     const ds = d.gateway ? null : deviceShare(d, u, run); if (ds) body.push(ds);
     body.push(deviceDetails(d, u, users, run, danger));
     return { icon: devIcon(d), title: d.name || d.mac, sub: `${t("dr.dev.sub")} · ${u.name}`, body, footer: [] };
@@ -169,7 +170,7 @@ export function openUserDrawer(userId, getDashboard, refresh) {
       a.push(danger(`rej${u.id}`, t("dr.reject"), () => actions.rejectGuest(u.id)));
       body.push(h("div", { class: "fa" }, a));
     }
-    body.push(settingsBlock("user", u, run, true));
+    body.push(settingsBlock("user", u, run, true, (getDashboard()?.shaping || {}).idle_reason));
     const dq = dailySection(u, getDashboard() || {}, run); if (dq) body.push(dq);
     if (!u.protected) body.push(userDetails(u, run));
     if (!u.protected) body.push(h("div", { class: "dr-sec" }, h("h4", {}, t("dr.danger")),

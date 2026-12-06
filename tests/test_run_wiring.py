@@ -1514,6 +1514,41 @@ def test_shaper_applies_vpn_fair_sharing_with_vpn_manager_and_zero_totals(tmp_pa
         _get_loop().run_until_complete(gw.shutdown())
 
 
+def test_shaping_state_reports_why_speed_caps_would_do_nothing(tmp_path):
+    """Issue #87: per-person/device caps only apply with shaping ON and a line
+    speed set. The snapshot carries the reason so the dashboard can say so."""
+    cfg = _cfg(tmp_path)
+    gw = Gateway(cfg, internet_probe=lambda: True)
+    _get_loop().run_until_complete(gw.startup())
+    _cancel_maintenance(gw)
+    try:
+        mac1 = "aa:bb:cc:dd:ee:01"
+        _get_loop().run_until_complete(gw._persist_lease(mac1, "192.168.2.101"))
+
+        class _MockShaper:
+            available = True
+            applied = True
+            def start(self): pass
+            def stop(self): pass
+            def update_state(self, *a, **k): pass
+
+        gw.shaper = _MockShaper()
+        gw.vpn_core = None
+        gw.vpn_manager = None
+        ips = {"192.168.2.101": mac1}
+
+        def reason(**kw):
+            _get_loop().run_until_complete(gw.service.set_shaping(**kw))
+            _get_loop().run_until_complete(gw._sync_shaping(ips))
+            return gw._shaping_state()["idle_reason"]
+
+        assert reason(enabled=False, total_down_mbps=100.0, total_up_mbps=20.0) == "off"
+        assert reason(enabled=True, total_down_mbps=0.0, total_up_mbps=0.0) == "line"
+        assert reason(enabled=True, total_down_mbps=100.0, total_up_mbps=0.0) is None
+    finally:
+        _get_loop().run_until_complete(gw.shutdown())
+
+
 # --------------------------------------------------------------------------- #
 # v18 WAN-mode wiring: the dashboard toggle persists a topology preference that
 # applies on the NEXT restart (mirrors bundle_source). The override must land
