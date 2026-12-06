@@ -8,6 +8,8 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-06
+
 Added:
 - **Speed limits now tell you when they cannot work.** Limits set for a person or a device only apply when speed shaping is switched on and the line speed (total download / upload) is filled in under Network. If either is missing, the limit fields and the Network page now say so, instead of the limits silently doing nothing.
 - **You are told who signed you out.** The dashboard allows one signed-in device at a time. If someone else signs in with the admin password and your session ends, your sign-in screen now says who took over: their IP address, MAC address and device name (when the gateway knows them) and the time, so you can tell whether it was you or someone who has the password. Only the device that was signed out sees this, and the Activity log records the sign-in too. If it was not you, change the admin password.
