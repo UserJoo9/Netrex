@@ -10,7 +10,7 @@ Name:           netrex
 Version:        __VERSION__
 Release:        1
 Summary:        Fair-split metered-internet quota gateway
-License:        MIT
+License:        Apache-2.0
 URL:            https://github.com/UserJoo9/Netrex
 BuildArch:      noarch
 Obsoletes:      quota-manager < 0.6.0

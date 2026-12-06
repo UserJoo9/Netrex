@@ -11,7 +11,7 @@
   <a href="https://github.com/UserJoo9/Netrex/releases/latest"><img src="https://img.shields.io/badge/release-latest-2563EB?style=for-the-badge&labelColor=0B1220" alt="آخر إصدار"></a>
   <a href="https://github.com/UserJoo9/Netrex/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-CI-16A34A?style=for-the-badge&labelColor=0B1220" alt="الاختبارات"></a>
   <a href="https://github.com/UserJoo9/Netrex/stargazers"><img src="https://img.shields.io/badge/GitHub-star%20us-22D3EE?style=for-the-badge&logo=github&logoColor=white&labelColor=0B1220" alt="النجوم"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22D3EE?style=for-the-badge&labelColor=0B1220" alt="رخصة MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-22D3EE?style=for-the-badge&labelColor=0B1220" alt="رخصة Apache 2.0"></a>
 </p>
 
 <p align="center">
@@ -53,6 +53,16 @@
 <p align="center">
   <img src="docs/screenshots/people-ar.png" alt="الأشخاص والأجهزة" width="100%">
 </p>
+
+<table dir="rtl">
+  <tr>
+    <td width="50%"><img src="docs/screenshots/schedule-ar.png" alt="مواعيد الإنترنت"></td>
+    <td width="50%"><img src="docs/screenshots/network-ar.png" alt="الشبكة وحدود السرعة"></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/security-ar.png" alt="الأمان وجدار الحماية"></td>
+  </tr>
+</table>
 
 <div dir="rtl">
 
@@ -309,6 +319,6 @@ sudo python3 -c "import sqlite3; sqlite3.connect('/var/lib/quota-gateway/quota.d
 
 ---
 
-**للمطورين:** [Structure_README.md](Structure_README.md) · **الرخصة:** [MIT](LICENSE) · غير تابع لأي مزود إنترنت.
+**للمطورين:** [Structure_README.md](Structure_README.md) · **الرخصة:** [Apache 2.0](LICENSE) · غير تابع لأي مزود إنترنت.
 
 </div>

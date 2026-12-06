@@ -11,7 +11,7 @@
 .g-center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
 .g-num{font-size:34px;font-weight:700;letter-spacing:-.03em;line-height:1}
 :root[dir=rtl] .g-num,:root[dir=rtl] .kpi-big{letter-spacing:0}
-.g-sub{font-size:12px;color:var(--text-3);margin-top:4px}
+.g-sub{font-size:11px;color:var(--text-3);margin-top:4px;max-width:118px;text-align:center;line-height:1.35}
 .hero-stats{flex:1 1 200px;display:flex;flex-direction:column;gap:18px;min-width:0}
 .kpi-big{font-size:38px;font-weight:700;letter-spacing:-.03em;line-height:1.05}
 .kpi-big small,.kpi-grid small{font-size:13px;font-weight:500;color:var(--text-3);margin-inline-start:4px;letter-spacing:0}

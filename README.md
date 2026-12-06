@@ -11,7 +11,7 @@
   <a href="https://github.com/UserJoo9/Netrex/releases/latest"><img src="https://img.shields.io/badge/release-latest-2563EB?style=for-the-badge&labelColor=0B1220" alt="Latest release"></a>
   <a href="https://github.com/UserJoo9/Netrex/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-CI-16A34A?style=for-the-badge&labelColor=0B1220" alt="Tests"></a>
   <a href="https://github.com/UserJoo9/Netrex/stargazers"><img src="https://img.shields.io/badge/GitHub-star%20us-22D3EE?style=for-the-badge&logo=github&logoColor=white&labelColor=0B1220" alt="Stars"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22D3EE?style=for-the-badge&labelColor=0B1220" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-22D3EE?style=for-the-badge&labelColor=0B1220" alt="Apache 2.0 license"></a>
 </p>
 
 <p align="center">
@@ -49,6 +49,16 @@
 <p align="center">
   <img src="docs/screenshots/people-en.png" alt="People and devices" width="100%">
 </p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/schedule-en.png" alt="Internet schedule"></td>
+    <td width="50%"><img src="docs/screenshots/network-en.png" alt="Network and speed limits"></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/security-en.png" alt="Security and firewall"></td>
+  </tr>
+</table>
 
 ---
 
@@ -292,4 +302,4 @@ Don't just copy `quota.db` with `cp` while the gateway runs: recent changes may 
 
 ---
 
-**Developers:** see [Structure_README.md](Structure_README.md) · **License:** [MIT](LICENSE) · Not affiliated with any ISP.
+**Developers:** see [Structure_README.md](Structure_README.md) · **License:** [Apache 2.0](LICENSE) · Not affiliated with any ISP.

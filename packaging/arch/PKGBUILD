@@ -13,7 +13,7 @@ pkgrel=1
 pkgdesc='Fair-split metered-internet quota gateway'
 arch=('any')
 url='https://github.com/UserJoo9/Netrex'
-license=('MIT')
+license=('Apache-2.0')
 depends=('python>=3.10' 'python-pip' 'dnsmasq' 'nftables' 'iproute2' 'kmod' 'ppp' 'ca-certificates')
 install=netrex.install
 source=("netrex-${pkgver}.tar.gz")

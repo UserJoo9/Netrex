@@ -2568,7 +2568,7 @@ QuotaManager/
 ├── docs/legacy-system-audit-v0.2.1.md  # the old (historical) deep audit
 ├── README.md                 # end-user quick-start docs
 ├── Structure_README.md       # this file — developer docs
-├── LICENSE                   # MIT license
+├── LICENSE                   # Apache-2.0 license
 ├── CHANGELOG.md              # release changelog (newest first)
 ├── .github/workflows/
 │   └── release.yml           # builds the .deb on a version tag -> GitHub Releases
