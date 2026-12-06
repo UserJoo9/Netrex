@@ -8,6 +8,13 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+Changed:
+- **Netrex is now released under the Apache License 2.0** (it was MIT). Versions up to 0.6.1 stay available under the MIT terms they were released with. See `LICENSE` and `NOTICE`.
+- The README screenshots (English and Arabic) show the current dashboard.
+
+Fixed:
+- The small text under the usage ring on Overview no longer spills outside the ring.
+
 ## [0.6.1] — 2026-12-06
 
 Added:
