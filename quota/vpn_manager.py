@@ -1195,11 +1195,11 @@ class VpnManager:
         devices = await self.db.list_devices()
         users = {u.id: u for u in await self.db.list_users()}
         try:
-            static_leases = {
-                sl["mac"].lower(): sl["ip"]
-                for sl in await self.db.list_static_leases()
-                if sl.get("ip") and sl.get("mac")
-            }
+            # a device may hold several reserved IPs: bypass all of them
+            static_leases: dict[str, list[str]] = {}
+            for sl in await self.db.list_static_leases():
+                if sl.get("ip") and sl.get("mac"):
+                    static_leases.setdefault(sl["mac"].lower(), []).append(sl["ip"])
         except Exception:
             static_leases = {}
 
@@ -1207,8 +1207,7 @@ class VpnManager:
         for d in devices:
             user = users.get(d.user_id) if d.user_id is not None else None
             if d.vpn_bypass or (user is not None and user.vpn_bypass):
-                if d.mac.lower() in static_leases:
-                    excluded.add(static_leases[d.mac.lower()])
+                excluded.update(static_leases.get(d.mac.lower(), []))
                 if getattr(d, "ip", None):
                     excluded.add(d.ip)
         return sorted(excluded)

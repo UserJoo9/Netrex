@@ -402,6 +402,31 @@ def device_tag(device_id: int) -> str:
     return f"qmdev{device_id}"
 
 
+def _static_entries(val: Any) -> list[tuple[str, str]]:
+    """Normalize one MAC's static reservation value to ``[(ip4, ip6), ...]``.
+
+    Accepts the single forms (``ip``, ``(ip, ip6)``, ``{"ip":…, "ip6":…}``)
+    and a LIST of them (a device holding several reservations; the first one
+    is its primary).
+    """
+    def one(v: Any) -> tuple[str, str]:
+        if isinstance(v, dict):
+            return (str(v.get("ip") or "").strip(), str(v.get("ip6") or "").strip())
+        if isinstance(v, (tuple, list)):
+            return (str(v[0] if len(v) > 0 else "").strip(),
+                    str(v[1] if len(v) > 1 else "").strip())
+        return (str(v or "").strip(), "")
+
+    if isinstance(val, list) and val and isinstance(val[0], (dict, tuple, list)):
+        return [one(v) for v in val]
+    return [one(val)]
+
+
+def hold_tag(ip4: str) -> str:
+    """Client-id that keeps an EXTRA reserved IPv4 out of the dynamic pool."""
+    return f"id:qmhold-{ip4}"
+
+
 def render_tags(devices: Iterable[Any],
                 static_leases: Optional[dict[str, Any]] = None) -> str:
     """Bind every known MAC to its own DHCP tag (``qmdev<id>``), and assign
@@ -409,28 +434,49 @@ def render_tags(devices: Iterable[Any],
 
     This is what makes per-device rules possible at all: dnsmasq selects
     config lines by tag, and a tag is assigned per-MAC via ``dhcp-host``.
-    If a static IP is reserved for that MAC (from ``static_leases``: mac->ip or mac->(ip, ip6)),
+    If a static IP is reserved for that MAC (from ``static_leases``: mac->ip,
+    mac->(ip, ip6), or mac->[(ip, ip6), ...] for several reservations),
     dnsmasq allows specifying the tag and IPs together:
     ``dhcp-host=<mac>,set:qmdev<id>,<ip>,[<ip6>]``.
     Static leases for arbitrary MACs not yet in ``devices`` are also rendered
     as ``dhcp-host=<mac>,<ip>,[<ip6>]``.
+
+    A device with SEVERAL reserved IPv4 addresses: a DHCP client only ever
+    gets one IPv4 lease per network card, and dnsmasq's result is undefined
+    when two ``dhcp-host`` lines for one MAC sit in the same subnet. So the
+    PRIMARY (first) address goes on the MAC's line (with every reserved
+    IPv6 — a dhcp-host may carry several), and each extra IPv4 is held on
+    its own ``dhcp-host=id:qmhold-<ip>,<ip>`` line: no real client sends that
+    client-id, so dnsmasq never hands the address to another device, and the
+    device may still use it (e.g. set by hand) — the gateway counts it.
     """
     lines = [
         "# Quota Manager — generated, do not edit by hand.",
         "# Binds every known device MAC to its own dnsmasq tag and optional static IP reservation.",
     ]
-    # static_leases can be {mac: ip} or {mac: {"ip": ip, "ip6": ip6}} or {mac: (ip, ip6)}
-    static_map: dict[str, tuple[str, str]] = {}
+    static_map: dict[str, list[tuple[str, str]]] = {}
     if static_leases:
         for m, val in static_leases.items():
-            if isinstance(val, dict):
-                static_map[m.lower()] = (str(val.get("ip") or "").strip(), str(val.get("ip6") or "").strip())
-            elif isinstance(val, (tuple, list)):
-                static_map[m.lower()] = (str(val[0] if len(val) > 0 else "").strip(),
-                                         str(val[1] if len(val) > 1 else "").strip())
-            else:
-                static_map[m.lower()] = (str(val or "").strip(), "")
+            entries = [(ip4, ip6) for ip4, ip6 in _static_entries(val) if ip4 or ip6]
+            if entries:
+                static_map[m.lower()] = entries
 
+    def ip_parts_for(entries: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
+        """(parts for the MAC's own line, extra IPv4s to hold)."""
+        parts: list[str] = []
+        extras: list[str] = []
+        ip4s = [ip4 for ip4, _ in entries if ip4 and _is_safe_config_token(ip4)]
+        if ip4s:
+            parts.append(ip4s[0])
+            extras = ip4s[1:]
+        for _, ip6 in entries:
+            if ip6 and _is_safe_config_token(ip6):
+                clean_ip6 = ip6 if (ip6.startswith("[") and ip6.endswith("]")) else f"[{ip6}]"
+                if clean_ip6 not in parts:
+                    parts.append(clean_ip6)
+        return parts, extras
+
+    holds: list[str] = []
     seen_macs: set[str] = set()
 
     for dev in devices:
@@ -440,15 +486,8 @@ def render_tags(devices: Iterable[Any],
             continue
         mac_lower = mac.lower()
         seen_macs.add(mac_lower)
-        static_entry = static_map.get(mac_lower)
-        ip_parts = []
-        if static_entry:
-            ip4, ip6 = static_entry
-            if ip4 and _is_safe_config_token(ip4):
-                ip_parts.append(ip4)
-            if ip6 and _is_safe_config_token(ip6):
-                clean_ip6 = ip6 if (ip6.startswith("[") and ip6.endswith("]")) else f"[{ip6}]"
-                ip_parts.append(clean_ip6)
+        ip_parts, extras = ip_parts_for(static_map.get(mac_lower, []))
+        holds.extend(extras)
 
         if ip_parts:
             lines.append(f"dhcp-host={mac},set:{device_tag(dev_id)},{','.join(ip_parts)}")
@@ -456,16 +495,16 @@ def render_tags(devices: Iterable[Any],
             lines.append(f"dhcp-host={mac},set:{device_tag(dev_id)}")
 
     # Unmanaged or standalone static leases (MACs not registered as quota devices)
-    for mac_lower, (ip4, ip6) in sorted(static_map.items()):
+    for mac_lower, entries in sorted(static_map.items()):
         if mac_lower not in seen_macs and _is_safe_config_token(mac_lower):
-            ip_parts = []
-            if ip4 and _is_safe_config_token(ip4):
-                ip_parts.append(ip4)
-            if ip6 and _is_safe_config_token(ip6):
-                clean_ip6 = ip6 if (ip6.startswith("[") and ip6.endswith("]")) else f"[{ip6}]"
-                ip_parts.append(clean_ip6)
+            ip_parts, extras = ip_parts_for(entries)
+            holds.extend(extras)
             if ip_parts:
                 lines.append(f"dhcp-host={mac_lower},{','.join(ip_parts)}")
+
+    # Extra reserved IPv4s: kept out of the pool, never offered to others.
+    for ip4 in holds:
+        lines.append(f"dhcp-host={hold_tag(ip4)},{ip4}")
 
     return "\n".join(lines) + "\n"
 

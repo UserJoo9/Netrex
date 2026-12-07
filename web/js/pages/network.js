@@ -55,10 +55,13 @@ export default function network(ctx) {
       content: [f(t("n.lease.mac"), mac), list, h("div", { class: "form-row" }, f(t("n.lease.ip"), ip), f(t("n.lease.ip6"), ip6)), f(t("n.lease.host"), host)],
       onSubmit: async () => { await api.post("/api/network/static-leases", { mac: mac.value.trim(), ip: ip.value.trim(), ip6: ip6.value.trim(), hostname: host.value.trim() }); await load(ctx, true); toast(t("n.saved")); return true; } });
   }
+  // One row per reserved IP (a device may hold several): delete only that IP.
   const delLease = (l) => h("button", { type: "button", class: "btn danger sm", onclick: async (ev) => {
-    if (armedDel !== l.mac) { armedDel = l.mac; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { if (armedDel === l.mac) armedDel = null; }, 4000); return; }
-    armedDel = null; await run(() => api.del(`/api/network/static-leases/${encodeURIComponent(l.mac)}`), t("dr.done"))();
+    const key = `${l.mac}|${l.ip}`;
+    if (armedDel !== key) { armedDel = key; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { if (armedDel === key) armedDel = null; }, 4000); return; }
+    armedDel = null; await run(() => api.del(`/api/network/static-leases/${encodeURIComponent(l.mac)}?ip=${encodeURIComponent(l.ip)}`), t("dr.done"))();
   } }, icon("x", 15));
+  const leaseCount = net.leases.reduce((m, l) => m.set(l.mac, (m.get(l.mac) || 0) + 1), new Map());
 
 
   const MAC = /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
@@ -185,6 +188,6 @@ export default function network(ctx) {
       net.leases.length ? h("div", {}, net.leases.map((l) => h("div", { class: "crow", style: { "grid-template-columns": "36px minmax(140px,1fr) minmax(160px,1.2fr) auto" } },
         h("span", { class: "d-ic" }, icon("network", 16)),
         h("div", { class: "c-name" }, l.device_name || l.hostname || iso(l.mac), h("span", { class: "mono" }, iso(l.mac))),
-        h("div", { class: "c-name" }, h("span", { class: "mono", style: { color: "var(--text)" } }, iso(l.ip)), l.ip6 ? h("span", { class: "mono" }, iso(l.ip6)) : null), delLease(l))))
+        h("div", { class: "c-name" }, h("span", { class: "mono", style: { color: "var(--text)" } }, iso(l.ip), leaseCount.get(l.mac) > 1 ? h("span", { style: { "margin-inline-start": "8px" } }, chip(l.primary ? "ok" : "", t(l.primary ? "n.lease.primary" : "n.lease.extra"))) : null), l.ip6 ? h("span", { class: "mono" }, iso(l.ip6)) : null), delLease(l))))
         : h("div", { class: "empty" }, t("n.leases.none")))));
 }

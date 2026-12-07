@@ -8,7 +8,11 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+Added:
+- **More than one fixed IP for the same device.** Under Network → Fixed IP addresses you can now reserve several addresses for one device. Adding a new address no longer replaces the one it already had. The first address is the one the device gets automatically; the others stay held for that device only, so no other device is ever given them, and any traffic from them is counted on that device. Each address has its own delete button.
+
 Fixed:
+- After reserving an IP for a device that was already connected, the Persons & Devices page could keep switching the device between its old and its new address. It now shows one address and stays on it.
 - The small text under the usage ring on Overview no longer spills outside the ring.
 
 ## [0.6.1] — 2026-12-06

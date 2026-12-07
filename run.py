@@ -1390,6 +1390,7 @@ class Gateway:
             return
         await self._purge_phantom_devices()
         seen: set[str] = set()
+        candidates: dict[str, list[tuple[int, str]]] = {}
         for line in text.splitlines():
             parts = line.split()
             # format: <expiry-epoch> <mac> <ip> [hostname] [clientid]
@@ -1401,10 +1402,24 @@ class Gateway:
             # registered phantom "Guest" devices named "0" / "415503221".
             if ":" in ip or not _LEASE_MAC_RE.match(mac):
                 continue
-            if mac in seen:
-                continue
+            try:
+                expiry = int(parts[0])
+            except ValueError:
+                expiry = 0
+            candidates.setdefault(mac, []).append((expiry, ip))
+        reserved: dict[str, list[str]] = {}
+        if any(len(c) > 1 for c in candidates.values()):
+            try:
+                reserved = {
+                    m: [r["ip"] for r in rows]
+                    for m, rows in _db.static_leases_by_mac(
+                        await self.database.list_static_leases()).items()}
+            except Exception:  # noqa: BLE001 - fall back to newest lease
+                reserved = {}
+        for mac, cands in candidates.items():
             seen.add(mac)
-            await self._persist_lease(mac, ip)
+            await self._persist_lease(
+                mac, self._pick_lease_ip(cands, reserved.get(mac.lower(), [])))
         # Prune DB bindings for MACs dnsmasq no longer knows about (their lease
         # expired and wasn't renewed). Guarded on `seen` being non-empty so a
         # transiently empty lease file (dnsmasq just restarted) never wipes
@@ -1427,6 +1442,25 @@ class Gateway:
             self._new_devices_detected = False
             self._last_latency_sweep = 0
             log.debug("new device detected — scheduling immediate ARP sweep")
+
+    @staticmethod
+    def _pick_lease_ip(cands: list[tuple[int, str]], reserved: list[str]) -> str:
+        """One IPv4 per MAC when dnsmasq's lease file lists the MAC twice.
+
+        That happens right after a reservation (the old dynamic lease lingers
+        next to the new one) and its line order changes on every rewrite, so
+        "first line wins" made the dashboard flip between the two addresses.
+        Deterministic instead: the device's reserved IP (primary first), else
+        the lease that expires last (the one most recently handed out).
+        """
+        if len(cands) == 1:
+            return cands[0][1]
+        ips = {ip for _, ip in cands}
+        for ip in reserved:
+            if ip in ips:
+                return ip
+        # expiry 0 = an infinite lease in dnsmasq's file: newest of all
+        return max(cands, key=lambda c: (c[0] == 0, c[0], c[1]))[1]
 
     async def _collect_neigh_active(self) -> None:
         """Read the kernel neighbor table: IPv4 presence + IPv6 address map.
@@ -2192,9 +2226,18 @@ class Gateway:
         # ULA addresses learned from the neighbor table).
         ip_to_mac_all = dict(ip_to_mac)
         for s_row in await self.database.list_static_leases():
+            s_mac = (s_row.get("mac") or "").lower()
+            if s_mac not in state:
+                continue
             ip6 = (s_row.get("ip6") or "").strip().lower()
-            if ip6 and s_row["mac"].lower() in state:
-                ip_to_mac_all[ip6] = s_row["mac"].lower()
+            if ip6:
+                ip_to_mac_all[ip6] = s_mac
+            # A device may hold several reserved IPv4s: each one it uses is
+            # counted/cut as that device (the live lease of another MAC wins;
+            # dnsmasq never hands a reserved IP to someone else anyway).
+            ip4 = (s_row.get("ip") or "").strip()
+            if ip4 and ip4 not in ip_to_mac_all:
+                ip_to_mac_all[ip4] = s_mac
         ip_to_mac_all.update(self._tracked_ipv6({m.lower() for m in state}))
         self._last_ip_to_mac = ip_to_mac_all  # for an immediate shaping re-sync
         blocked = {mac: v["blocked"] for mac, v in state.items()}
@@ -2567,8 +2610,9 @@ class Gateway:
                     if dev.dns_server:
                         dns_servers.append((_db.DNS_SCOPE_DEVICE, dev.id, dev.dns_server))
                 static_leases_list = await self.database.list_static_leases()
-                static_map = {r["mac"]: (r.get("ip", ""), r.get("ip6", ""))
-                              for r in static_leases_list}
+                static_map = {
+                    mac: [(r.get("ip", ""), r.get("ip6", "")) for r in rows]
+                    for mac, rows in _db.static_leases_by_mac(static_leases_list).items()}
                 schedule_sites = await self.service.schedule_sites()
                 await asyncio.to_thread(
                     manager.apply, devices, rules, dns_servers, device_ids_by_user,
