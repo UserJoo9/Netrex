@@ -56,6 +56,8 @@ function tipBlock(ctx, { over, warn, elapsed, avg, b, forecastLeft }) {
     actions ? h("p", { class: "tip-note" }, t("ov.tip.note")) : null);
 }
 
+// Big used-GB number shrinks for long values so it never touches the ring.
+const numSize = (txt) => { const n = String(txt).replace(/[^\d.,]/g, "").length; return n > 8 ? " xl" : n > 6 ? " long" : ""; };
 function hero(d, ctx) {
   const b = d.bundle, pct = b.total_gb > 0 ? (b.used_gb / b.total_gb) * 100 : 0;
   const { elapsed, total } = period(b);
@@ -70,9 +72,12 @@ function hero(d, ctx) {
   return h("section", { class: "card c5" },
     h("header", { class: "card-h" }, h("h3", {}, t("side.bundle")), chip("", chipText)),
     h("div", { class: "hero-body" },
-      h("div", { class: "gauge" }, gauge(pct, fPct), h("div", { class: "g-center" },
-        h("div", { class: "g-num" }, num(b.used_gb)),
-        h("div", { class: "g-sub" }, `${t("common.gb")} ${t("ov.of")} ${num(b.total_gb)} ${t("common.gb")} · ${t("ov.used")} · ${t("ov.since")} ${iso(b.period_start || "—")}`))),
+      h("div", { class: "gauge-wrap" },
+        h("div", { class: "gauge" }, gauge(pct, fPct), h("div", { class: "g-center" },
+          h("div", { class: "g-num" + numSize(num(b.used_gb)) }, num(b.used_gb)),
+          h("div", { class: "g-sub" }, `${t("common.gb")} ${t("ov.of")} ${num(b.total_gb)} ${t("common.gb")}`)),
+          h("div", { class: "g-pct" + (over ? " over" : "") }, `${num(pct, 0)}%`)),
+        h("div", { class: "g-cap" }, `${t("ov.used")} · ${t("ov.since")} ${iso(b.period_start || "—")}`)),
       h("div", { class: "hero-stats" },
         h("div", {}, h("span", { class: "lbl" }, t("ov.remaining")), h("div", { class: "kpi-big" }, num(Math.max(0, b.remaining_gb)), h("small", {}, t("common.gb")))),
         h("div", { class: "kpi-grid" },
