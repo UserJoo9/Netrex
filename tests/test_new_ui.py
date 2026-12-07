@@ -322,8 +322,11 @@ def test_overview_hero_used_number_carries_its_window():
     page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
     hero = page[page.index("function hero"):page.index("function yLabels")]
     gsub = next(line for line in hero.splitlines() if '"g-sub"' in line)
-    assert 't("ov.used")' in gsub, "g-sub must label the used number's window"
-    assert "b.period_start" in gsub, "g-sub must carry the period start date"
+    # The window label + start date used to sit inside the ring too and
+    # overflowed it; they now live in the g-cap caption right under the ring.
+    gcap = next(line for line in hero.splitlines() if '"g-cap"' in line)
+    assert 't("ov.used")' in gcap, "g-cap must label the used number's window"
+    assert "b.period_start" in gcap, "g-cap must carry the period start date"
     # F1 (reviewer NO-GO fix): the old "X of Y" total segment is the only
     # explicit bundle-total statement on Overview — it must survive
     # alongside the window, so the total cannot silently disappear again.
@@ -434,3 +437,18 @@ def test_overview_vpn_tile_shows_ipv6_warning():
     same hero warning key qualifies it."""
     page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
     assert 't("vpn.v6warn")' in page
+
+
+def test_overview_hero_ring_text_is_short_and_contained():
+    """The text inside the gauge ring must stay short (number + "X of Y GB")
+    and be clipped to the ring's inner circle; the long window caption goes
+    under the ring (it overflowed the ring in Arabic)."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    hero = page[page.index("function hero"):page.index("function yLabels")]
+    gsub = next(line for line in hero.splitlines() if '"g-sub"' in line)
+    assert 't("ov.used")' not in gsub and 't("ov.since")' not in gsub
+    css = (UI / "css" / "components.css").read_text(encoding="utf-8")
+    center = next(line for line in css.splitlines() if line.startswith(".g-center{"))
+    assert "overflow:hidden" in center and "inset:26px" in center
+    sub = next(line for line in css.splitlines() if line.startswith(".g-sub{"))
+    assert "white-space:nowrap" in sub and "text-overflow:ellipsis" in sub
