@@ -877,6 +877,18 @@ by default, alongside `quota-gateway.conf` and `quota-dnslog.conf`):
   restart (issue #41). Per-person / per-device **domain** rules are therefore
   saved but never rendered (the render logs a warning; the dashboard shows
   "Not applied").
+  The same file carries the **static IP reservations** (`static_leases`, one row
+  per reserved IP, so a device may hold several; the oldest row is its
+  primary): the primary IPv4 and every reserved IPv6 go on the MAC's own line
+  (`dhcp-host=<mac>,set:qmdev<id>,<ip>,[<ip6>]…`). A DHCP client gets ONE IPv4
+  per NIC and dnsmasq's choice between two same-subnet `dhcp-host` lines for one
+  MAC is undefined, so each EXTRA IPv4 is held on its own
+  `dhcp-host=id:qmhold-<ip>,<ip>` line (a client-id nobody sends): dnsmasq never
+  hands it to another device. The tick puts every reserved IP of a known device
+  into `ip_to_mac`, so traffic from an extra address is counted/cut as that
+  device. When dnsmasq's lease file lists one MAC twice (old dynamic lease next
+  to the reserved one), `Gateway._pick_lease_ip` keeps the reserved IP (else the
+  newest lease) instead of "first line wins", which flipped the dashboard IP.
 - **`quota-domains.conf`** — the global rules only: `address=/domain/target`
   (block/redirect) or `server=/domain/#` (allow-list override), plus a global
   `server=<ip>` upstream override. Per-user/per-device upstream DNS servers
@@ -2503,6 +2515,8 @@ sets a session cookie. The dashboard client uses the same endpoints.
 | POST | `/api/guest/vouchers/{code}/revoke` | **Admin session required** — revoke an unused voucher without deleting its history; `404` if missing, `409` if already used or revoked |
 | POST | `/api/guest/voucher/redeem` | **Captive guest** — redeem `{"code": "..."}`. The gateway derives the device from the request IP and current lease snapshot; it requires an eligible pending guest. Success returns `{ok, status: "approved", quota_gb}`. Invalid code returns `400`; malformed requests return `422`; policy/identity failures return `403`; per-device cooldown returns `429` with `Retry-After`. Submitted codes are not echoed in validation errors |
 | GET/POST | `/api/network` | speed-shaping settings: `enabled`, `total_down_mbps`, `total_up_mbps`, `aqm` — plus `vpn_share: {enabled, interface, status?}` from the DB (status = the cached applied state, present only when a manager is wired — `vpn_share.enabled: false` in config.yaml means boot without one) and `decline_random_macs` (a brand-new device with a randomized MAC is **refused at the DHCP level** — `dhcp-host=<mac>,ignore`, no device row; the POST accepts a one-shot `decline_random_macs_existing: true` to sweep devices already joined — only MACs with no vendor OUI, so legacy locally-administered products are never touched) |
+| GET/POST | `/api/network/static-leases` | static IP reservations. GET lists one row per reserved IP (`id`, `mac`, `ip`, `ip6`, `hostname`, `primary`, `device_id`, `device_name`). POST `{mac, ip, ip6?, hostname?}` ADDS a reservation (a device may hold several; re-posting an IP it already holds updates that row; 400 if the IPv4/IPv6 belongs to another reservation) and returns `primary` + `reserved_ips` |
+| DELETE | `/api/network/static-leases/{mac}` | removes all of a MAC's reservations, or only one with `?ip=<ipv4>` (404 if none, 422 for a bad IP) |
 | GET/POST | `/api/mac-lists` | the operator MAC whitelist/blacklist: `{"allow": [...], "deny": [...]}` (each key optional, MACs lowercased/deduped/sorted on save, stored in the `mac_lists` table with a `(mac, kind)` key so a MAC can sit in BOTH lists). Enforcement is resolved, never persisted: `resolve_device_state` precedence = **deny list > user admin cut > device admin cut > allow list > quota (unless bypass) > ok** — a blacklisted MAC is always blocked even with `bypass` or an allow-list entry; a whitelisted MAC is never quota-blocked (manual cuts still win). Removing a MAC from a list restores it on the next 15 s tick. **Deletes write to the deny list**: `DELETE /api/users/{id}` / `DELETE /api/devices/{id}` blacklist every involved MAC permanently (see the quota-model section) |
 | GET/POST | `/api/updates` | self-update state + toggles: read `{enabled, auto_install, checked_at, latest_version, error, changelog, last_install}` / write `{enabled}` (`set_enabled` — a disabled box never dials GitHub, even a forced check refuses; re-enabling clears the last error). **404 when the updater isn't wired** (`updates.enabled: false` in config.yaml) |
 | POST | `/api/updates/check` | forced release check now (still refuses when checks are disabled); returns the latest version + new changelog sections. 404 when unwired |

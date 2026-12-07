@@ -760,11 +760,11 @@ def create_app(
         leases = {l.mac: l.ip for l in await database.list_leases()}
         active_ips = active_ips_getter() if active_ips_getter else None
         static_leases = await database.list_static_leases()
-        static_ip6_map = {
-            s["mac"].lower(): s["ip6"]
-            for s in static_leases
-            if s.get("ip6")
-        }
+        static_ip6_map: dict[str, str] = {}
+        for _s_mac, _s_rows in _db.static_leases_by_mac(static_leases).items():
+            _ip6 = next((r["ip6"] for r in _s_rows if r.get("ip6")), "")
+            if _ip6:
+                static_ip6_map[_s_mac] = _ip6
         dynamic_ip6_map = ipv6_map_getter() if ipv6_map_getter else {}
         direct_macs = set(ipv6_direct_getter()) if ipv6_direct_getter else set()
         allowances = bundle.allowances
@@ -3822,6 +3822,7 @@ def create_app(
     @app.get("/api/network/static-leases", dependencies=[Depends(_require_auth)])
     async def get_static_leases() -> list[dict[str, Any]]:
         leases = await database.list_static_leases()
+        primary_ids = {rows[0]["id"] for rows in _db.static_leases_by_mac(leases).values()}
         devices = await database.list_devices()
         dev_by_mac = {d.mac.lower(): d for d in devices}
         result = []
@@ -3829,11 +3830,15 @@ def create_app(
             mac_key = item["mac"].lower()
             dev = dev_by_mac.get(mac_key)
             result.append({
+                "id": item.get("id"),
                 "mac": item["mac"],
                 "ip": item["ip"],
                 "ip6": item.get("ip6") or "",
                 "hostname": item.get("hostname") or "",
                 "created_at": item.get("created_at"),
+                # A device may hold several reservations: the primary one is
+                # what DHCP hands out, the others are held for the device.
+                "primary": item.get("id") in primary_ids,
                 "device_id": dev.id if dev else None,
                 "device_name": dev.name if dev else "",
             })
@@ -3850,36 +3855,52 @@ def create_app(
         if existing and existing["mac"].lower() != mac:
             raise HTTPException(400, f"IPv4 {ip} is already assigned to MAC {existing['mac']}")
 
-        # Check if IPv6 is already assigned to a DIFFERENT MAC
+        # Check if IPv6 is already assigned to a DIFFERENT reservation
         if ip6:
             existing6 = await database.get_static_lease_by_ip6(ip6)
-            if existing6 and existing6["mac"].lower() != mac:
-                raise HTTPException(400, f"IPv6 {ip6} is already assigned to MAC {existing6['mac']}")
+            if existing6 and (existing6["mac"].lower() != mac or existing6["ip"] != ip):
+                owner = existing6["mac"] if existing6["mac"].lower() != mac else existing6["ip"]
+                raise HTTPException(400, f"IPv6 {ip6} is already assigned to {owner}")
 
+        # Several reservations per device: a new IP is ADDED, never replacing
+        # the device's existing ones (delete one explicitly to change it).
         saved = await database.set_static_lease(mac, ip, body.hostname or "", ip6=ip6)
+        all_for_mac = await database.list_static_leases_for_mac(mac)
+        primary = bool(all_for_mac) and all_for_mac[0].get("ip") == saved.get("ip", ip)
         dev = await database.get_device(mac=mac)
         label = dev.name if (dev and dev.name) else (body.hostname or mac)
         msg_ips = f"{ip}" + (f" + {ip6}" if ip6 else "")
         await database.add_event(f"Static IP reservation set: {label} ({mac}) -> {msg_ips}", "info")
         _schedule_dns_apply()
         return {
+            "id": saved.get("id"),
             "mac": saved.get("mac", mac),
             "ip": saved.get("ip", ip),
             "ip6": saved.get("ip6", ip6),
             "hostname": saved.get("hostname", body.hostname or ""),
+            "primary": primary,
+            "reserved_ips": [r["ip"] for r in all_for_mac],
             "device_id": dev.id if dev else None,
             "device_name": dev.name if dev else "",
         }
 
     @app.delete("/api/network/static-leases/{mac}", dependencies=[Depends(_require_auth)])
-    async def delete_static_lease(mac: str) -> dict[str, Any]:
+    async def delete_static_lease(mac: str, ip: Optional[str] = None) -> dict[str, Any]:
+        """Remove a device's reservations: all of them, or only ``?ip=``."""
         clean_mac = mac.strip().lower().replace("-", ":")
-        deleted = await database.delete_static_lease(clean_mac)
+        clean_ip = (ip or "").strip()
+        if clean_ip:
+            try:
+                ipaddress.IPv4Address(clean_ip)
+            except ValueError:
+                raise HTTPException(422, "Invalid IPv4 address") from None
+        deleted = await database.delete_static_lease(clean_mac, clean_ip or None)
         if not deleted:
             raise HTTPException(404, "Static lease not found")
-        await database.add_event(f"Static IP reservation removed: {clean_mac}", "info")
+        what = f"{clean_mac} ({clean_ip})" if clean_ip else clean_mac
+        await database.add_event(f"Static IP reservation removed: {what}", "info")
         _schedule_dns_apply()
-        return {"mac": clean_mac, "deleted": True}
+        return {"mac": clean_mac, "ip": clean_ip or None, "deleted": True}
 
     # -- IPv6 Dual-Stack Subsystem ---------------------------------------------
 

@@ -31,6 +31,21 @@ from typing import Any, Optional
 
 log = logging.getLogger("quota.db")
 
+
+def static_leases_by_mac(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Group static reservation rows per MAC, PRIMARY (oldest id) first.
+
+    A device may hold several reserved IPs; every consumer that needs "the"
+    address of a MAC (dnsmasq's dhcp-host line, the dashboard IPv6) takes the
+    first row, the others are extra addresses held for the same device.
+    """
+    out: dict[str, list[dict[str, Any]]] = {}
+    for r in sorted(rows, key=lambda r: (r.get("id") or 0, r.get("ip") or "")):
+        mac = (r.get("mac") or "").lower()
+        if mac:
+            out.setdefault(mac, []).append(r)
+    return out
+
 import aiosqlite
 
 from quota.engine import GATEWAY_MAC
@@ -465,9 +480,12 @@ CREATE TABLE IF NOT EXISTS dns_presets (
     updated_at   REAL NOT NULL DEFAULT 0
 );
 
--- Static DHCP reservations (MAC <-> fixed IP mapping)
+-- Static DHCP reservations (MAC <-> fixed IP mapping). A device may hold
+-- SEVERAL reservations (one row each); its first one (lowest id) is the
+-- primary address dnsmasq hands out, the others are held for it.
 CREATE TABLE IF NOT EXISTS static_leases (
-    mac        TEXT PRIMARY KEY,
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    mac        TEXT NOT NULL,
     ip         TEXT NOT NULL UNIQUE,
     ip6        TEXT NOT NULL DEFAULT '',
     hostname   TEXT NOT NULL DEFAULT '',
@@ -738,9 +756,55 @@ class Database:
             except Exception:  # noqa: BLE001  (duplicate column on existing DBs)
                 pass
         await self._migrate_domain_rules_scope_key()
+        await self._migrate_static_leases_multi()
         await self._backfill_users()
         await self._seed_gateway()
         await self._conn.commit()
+
+    async def _migrate_static_leases_multi(self) -> None:
+        """Rebuild a pre-multi-IP ``static_leases`` table (``mac`` was the
+        PRIMARY KEY, so a second reservation silently replaced the first).
+
+        The new shape keys rows by ``id`` and keeps ``ip`` UNIQUE, so one MAC
+        can hold several reservations. Every existing row is copied as-is
+        (each becomes that device's primary). Runs in one transaction and
+        never raises: a gateway that does not start counts and blocks nobody,
+        and the old table still works for the single-IP case.
+        """
+        try:
+            cols = await self.conn.execute_fetchall(
+                "PRAGMA table_info(static_leases)")
+            if cols and not any(c["name"] == "id" for c in cols):
+                log.info("static_leases: migrating to multi-IP reservations")
+                await self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    await self._conn.execute(
+                        "ALTER TABLE static_leases RENAME TO static_leases_old")
+                    await self._conn.execute("""CREATE TABLE static_leases (
+                        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                        mac        TEXT NOT NULL,
+                        ip         TEXT NOT NULL UNIQUE,
+                        ip6        TEXT NOT NULL DEFAULT '',
+                        hostname   TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL
+                    )""")
+                    await self._conn.execute("""
+                        INSERT INTO static_leases (mac, ip, ip6, hostname, created_at)
+                        SELECT mac, ip, COALESCE(ip6, ''), COALESCE(hostname, ''),
+                               created_at
+                        FROM static_leases_old ORDER BY created_at, mac""")
+                    await self._conn.execute("DROP TABLE static_leases_old")
+                    await self._conn.commit()
+                except Exception:
+                    await self._conn.rollback()
+                    raise
+            await self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_static_leases_mac "
+                "ON static_leases(mac)")
+            await self._conn.commit()
+        except Exception:  # noqa: BLE001 - never stop startup over it
+            log.exception("static_leases multi-IP migration failed — keeping "
+                          "the old single-IP table")
 
     async def _migrate_domain_rules_scope_key(self) -> None:
         """One-time repair for a ``domain_rules`` table created by a
@@ -1333,17 +1397,28 @@ class Database:
 
     # -- static DHCP reservations (MAC <-> IP) ------------------------------
 
+    _STATIC_COLS = "id, mac, ip, ip6, hostname, created_at"
+
     async def list_static_leases(self) -> list[dict[str, Any]]:
         """Return all static lease reservations ordered by IP."""
         rows = await self.conn.execute_fetchall(
-            "SELECT mac, ip, ip6, hostname, created_at FROM static_leases ORDER BY ip"
+            f"SELECT {self._STATIC_COLS} FROM static_leases ORDER BY ip"
+        )
+        return [dict(r) for r in rows]
+
+    async def list_static_leases_for_mac(self, mac: str) -> list[dict[str, Any]]:
+        """All reservations of one MAC, primary (oldest) first."""
+        rows = await self.conn.execute_fetchall(
+            f"SELECT {self._STATIC_COLS} FROM static_leases WHERE mac=? ORDER BY id",
+            (mac.lower().strip(),),
         )
         return [dict(r) for r in rows]
 
     async def get_static_lease(self, mac: str) -> dict[str, Any] | None:
-        """Get static lease reservation for a MAC address."""
+        """The PRIMARY static reservation of a MAC (its first one)."""
         row = await self._fetch_one(
-            "SELECT mac, ip, ip6, hostname, created_at FROM static_leases WHERE mac=?",
+            f"SELECT {self._STATIC_COLS} FROM static_leases WHERE mac=? "
+            "ORDER BY id LIMIT 1",
             (mac.lower(),),
         )
         return dict(row) if row else None
@@ -1351,7 +1426,7 @@ class Database:
     async def get_static_lease_by_ip(self, ip: str) -> dict[str, Any] | None:
         """Get static lease reservation for an IP address (conflict check)."""
         row = await self._fetch_one(
-            "SELECT mac, ip, ip6, hostname, created_at FROM static_leases WHERE ip=?",
+            f"SELECT {self._STATIC_COLS} FROM static_leases WHERE ip=?",
             (ip.strip(),),
         )
         return dict(row) if row else None
@@ -1362,13 +1437,19 @@ class Database:
         if not clean:
             return None
         row = await self._fetch_one(
-            "SELECT mac, ip, ip6, hostname, created_at FROM static_leases WHERE LOWER(ip6)=?",
+            f"SELECT {self._STATIC_COLS} FROM static_leases WHERE LOWER(ip6)=?",
             (clean,),
         )
         return dict(row) if row else None
 
     async def set_static_lease(self, mac: str, ip: str, hostname: str = "", ip6: str = "") -> dict[str, Any]:
-        """Insert or update a static lease reservation (IPv4 and optional IPv6)."""
+        """Add a static reservation for ``mac`` (IPv4 and optional IPv6).
+
+        A MAC may hold several reservations: a new IP is ADDED next to the
+        existing ones, never replacing them. Re-saving an IP the MAC already
+        holds updates that row (IPv6/name). The caller checks that the IP is
+        not reserved for a DIFFERENT MAC.
+        """
         mac_clean = mac.lower().strip()
         ip_clean = ip.strip()
         ip6_clean = ip6.strip().lower()
@@ -1376,23 +1457,33 @@ class Database:
         await self.conn.execute(
             """INSERT INTO static_leases (mac, ip, ip6, hostname, created_at)
                VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(mac) DO UPDATE SET ip=excluded.ip,
+               ON CONFLICT(ip) DO UPDATE SET mac=excluded.mac,
                  ip6=excluded.ip6,
                  hostname=excluded.hostname""",
             (mac_clean, ip_clean, ip6_clean, hostname.strip(), now),
         )
-        # Also update the active lease table so it reflects immediately
-        await self.set_lease(mac_clean, ip_clean)
+        # A device that has no binding yet shows its reserved IP right away.
+        # One that is ONLINE keeps the address it really holds until its next
+        # DHCP renew: overwriting it here made the dashboard flip between the
+        # stored IP and the one in dnsmasq's lease file every tick.
+        if await self.get_ip_for_mac(mac_clean) is None:
+            await self.set_lease(mac_clean, ip_clean)
         await self.conn.commit()
-        row = await self._fetch_one("SELECT * FROM static_leases WHERE mac=?", (mac_clean,))
+        row = await self._fetch_one(
+            f"SELECT {self._STATIC_COLS} FROM static_leases WHERE ip=?", (ip_clean,))
         return dict(row) if row else {}
 
-    async def delete_static_lease(self, mac: str) -> bool:
-        """Remove a static lease reservation."""
-        cur = await self.conn.execute(
-            "DELETE FROM static_leases WHERE mac=?",
-            (mac.lower().strip(),),
-        )
+    async def delete_static_lease(self, mac: str, ip: str | None = None) -> bool:
+        """Remove a MAC's static reservations: all of them, or only ``ip``."""
+        mac_clean = mac.lower().strip()
+        if ip:
+            cur = await self.conn.execute(
+                "DELETE FROM static_leases WHERE mac=? AND ip=?",
+                (mac_clean, ip.strip()),
+            )
+        else:
+            cur = await self.conn.execute(
+                "DELETE FROM static_leases WHERE mac=?", (mac_clean,))
         await self.conn.commit()
         return cur.rowcount > 0
 
