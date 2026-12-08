@@ -451,7 +451,7 @@ def render_tags(devices: Iterable[Any],
     device may still use it (e.g. set by hand) — the gateway counts it.
     """
     lines = [
-        "# Netrex — generated, do not edit by hand.",
+        "# Quota Manager — generated, do not edit by hand.",
         "# Binds every known device MAC to its own dnsmasq tag and optional static IP reservation.",
     ]
     static_map: dict[str, list[tuple[str, str]]] = {}
@@ -564,7 +564,7 @@ def render_rules(rules: Iterable[Any], dns_servers: Iterable[tuple[str, Optional
     specific rule regardless of file order.
     """
     lines = [
-        "# Netrex — generated, do not edit by hand.",
+        "# Quota Manager — generated, do not edit by hand.",
         "# Domain rules (block/allow/redirect) + per-client DNS-server overrides.",
     ]
 
@@ -724,7 +724,7 @@ def render_schedule_sites(sites: Iterable[str]) -> str:
             continue  # never write a token dnsmasq could reject
         if d not in clean:
             clean.append(d)
-    lines = ["# Managed by Netrex: sites allowed while an internet "
+    lines = ["# Managed by QuotaManager: sites allowed while an internet "
              "schedule is on. Do not edit."]
     for i in range(0, len(clean), _NFTSET_CHUNK):
         chunk = clean[i:i + _NFTSET_CHUNK]

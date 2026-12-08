@@ -30,7 +30,7 @@ def _proc(tmp_path: Path, all_off: str = "0") -> Path:
 
 def test_fragment_contents():
     assert dnsmasq_fragment(PREFIX, GW) == (
-        "# Netrex — IPv6 dual-stack (generated, do not edit by hand).\n"
+        "# Quota Manager — IPv6 dual-stack (generated, do not edit by hand).\n"
         "enable-ra\n"
         "dhcp-range=fd00:da7a:2::100,fd00:da7a:2::ffff,slaac,ra-names,12h\n"
         "dhcp-option=option6:dns-server,[fd00:da7a:2::1]\n")

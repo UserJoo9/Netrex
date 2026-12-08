@@ -50,7 +50,7 @@ def dnsmasq_fragment(prefix: str, gateway: str) -> str:
     net = ipaddress.ip_network(prefix, strict=False)
     base = str(net.network_address)               # "fd00:da7a:2::"
     return (
-        "# Netrex — IPv6 dual-stack (generated, do not edit by hand).\n"
+        "# Quota Manager — IPv6 dual-stack (generated, do not edit by hand).\n"
         "enable-ra\n"
         f"dhcp-range={base}100,{base}ffff,slaac,ra-names,12h\n"
         f"dhcp-option=option6:dns-server,[{gateway}]\n"
@@ -59,7 +59,7 @@ def dnsmasq_fragment(prefix: str, gateway: str) -> str:
 
 def sysctl_fragment(iface: str) -> str:
     lines = [
-        "# Netrex — IPv6 dual-stack (generated, do not edit by hand).",
+        "# Quota Manager — IPv6 dual-stack (generated, do not edit by hand).",
         "net.ipv6.conf.all.disable_ipv6 = 0",
         "net.ipv6.conf.default.disable_ipv6 = 0",
         "net.ipv6.conf.all.forwarding = 1",
@@ -210,7 +210,7 @@ def disable_ipv6_host_config(
             dns_file.unlink()
             out["dnsmasq_changed"] = True
         if sysctl_file.exists():
-            off = ("# Netrex — IPv6 disabled (dhcp.ipv6_enable: false).\n"
+            off = ("# Quota Manager — IPv6 disabled (dhcp.ipv6_enable: false).\n"
                    "net.ipv6.conf.all.disable_ipv6 = 1\n"
                    "net.ipv6.conf.default.disable_ipv6 = 1\n")
             if _write_if_changed(sysctl_file, off):
