@@ -6,6 +6,11 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [Unreleased]
+
+Added:
+- **Tags for unlimited and VPN-exempt people and devices.** On the Persons & Devices page, a person or device with unlimited usage now shows an **Unlimited** tag, and one exempted from VPN sharing shows a **Skips VPN share** tag. A person who has such a device inside gets **Has an unlimited device** / **Has a device that skips VPN share**, and when you expand the person you can see which devices carry the tag.
+
 ## [0.6.2] — 2026-12-08
 
 **Important: if you are on 0.6.1, your VPN is broken until you install this version.** In 0.6.1 the VPN refuses to connect ("TUN interface quota-vpn is not up") even with a perfectly good config. Update to 0.6.2 as soon as you can; nothing else needs to be done (issue #94).
