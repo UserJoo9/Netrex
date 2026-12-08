@@ -68,7 +68,7 @@ from api import waf as _waf
 _MAC_RE_API = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 from core import passwords as _passwords
 from core import timeutil
-from core.config import WafConfig, WebConfig
+from core.config import WafConfig, WebConfig, atomic_write_text
 from quota import daily_plan as _dp
 from quota import db as _db
 from quota import dns_rules as _dns_rules
@@ -2232,9 +2232,9 @@ def create_app(
             web_sec["tls_certfile"] = str(cert_path)
             web_sec["tls_keyfile"] = str(key_path)
             web_sec["secure_cookies"] = True
-            cfg_path.write_text(
-                yaml.safe_dump(data, sort_keys=False, default_flow_style=None),
-                encoding="utf-8")
+            atomic_write_text(
+                cfg_path,
+                yaml.safe_dump(data, sort_keys=False, default_flow_style=None))
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
                 500, f"could not update config.yaml: {exc}")
@@ -2300,9 +2300,9 @@ def create_app(
             web_sec.pop("tls_certfile", None)
             web_sec.pop("tls_keyfile", None)
             web_sec["secure_cookies"] = False
-            cfg_path.write_text(
-                yaml.safe_dump(data, sort_keys=False, default_flow_style=None),
-                encoding="utf-8")
+            atomic_write_text(
+                cfg_path,
+                yaml.safe_dump(data, sort_keys=False, default_flow_style=None))
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
                 500, f"could not update config.yaml: {exc}")

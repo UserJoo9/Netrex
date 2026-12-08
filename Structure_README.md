@@ -2660,6 +2660,8 @@ QuotaManager/
 ├── run.py                    # gateway wiring: fast core boot (startup_core) + concurrent subsystems + uvicorn
 ├── requirements-linux.txt    # Linux deps (fastapi, uvicorn, aiosqlite, PyYAML + test deps)
 ├── scripts/
+│   ├── config_carry.py       # re-run of the setup script keeps the admin's network + tunables
+│   │                         # (reads the old config.yaml, merges nested keys back; stdlib only)
 │   ├── setup_gateway_kali.sh # Linux: sysctl, client-subnet NAT, dnsmasq, ifb,
 │   │                         #   dnslog fragment + logrotate, systemd unit
 │   ├── topology.sh           # runtime LAN/WAN applier (panel-invoked, env-fed)
