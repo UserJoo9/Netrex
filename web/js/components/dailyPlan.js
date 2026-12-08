@@ -28,7 +28,7 @@ export function dailySection(u, dash, run) {
   if (u.exempt_quota) return h("div", { class: "dr-sec" }, head, h("p", { class: "sub" }, t("dq.exempt")));
   if (!dash.daily_enabled) return h("div", { class: "dr-sec" }, head, h("p", { class: "sub" }, t("dq.disabled")));
 
-  const hasEnd = !!(dash.bundle && dash.bundle.period_end);
+  const hasEnd = !!(dash.bundle && (dash.bundle.period_end || dash.bundle.forecast_end));
   const opt = (v, label, cur, dis) => h("option", { value: v, selected: cur === v, disabled: !!dis }, label);
   const mode = h("select", { class: "select" }, [opt("off", t("dq.mode.off"), q.mode), opt("fixed", t("dq.mode.fixed"), q.mode), opt("spread", t("dq.mode.spread") + (hasEnd ? "" : ` (${t("dq.mode.spread.need")})`), q.mode, !hasEnd)]);
   const gb = h("input", { class: "input", type: "number", min: "0", step: "any", value: String(q.gb || 0), inputmode: "decimal", "aria-label": t("dq.gb") });

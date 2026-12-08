@@ -42,6 +42,7 @@ from typing import Callable, Optional
 import yaml
 
 from core import config as cfg_mod
+from core.config import atomic_write_text
 from quota import db as _db
 from quota.lan_interface import LanRequest, LanSelection, resolve_lan
 
@@ -397,7 +398,7 @@ class TopologyManager:
         path = self.config_path
         if path is None:
             raise RuntimeError("config path unknown — cannot persist topology")
-        path.write_text(text, encoding="utf-8")
+        atomic_write_text(path, text)
         log.info("config.yaml rewritten for topology")
 
     # --------------------------------------------------------------- applier
@@ -621,7 +622,7 @@ class TopologyManager:
         if old_existed:
             if old_config is not None and self.config_path is not None:
                 try:
-                    self.config_path.write_text(old_config, encoding="utf-8")
+                    atomic_write_text(self.config_path, old_config)
                 except OSError as exc:
                     log.error("rollback: could not restore config.yaml: %s", exc)
             else:
