@@ -359,11 +359,18 @@ class VpnManager:
         return False, msg
 
     def _tun_interface_up(self) -> bool:
-        """Gate 2: quota-vpn exists, is UP, and holds 172.19.0.1/30."""
+        """Gate 2: quota-vpn exists, is UP, and holds 172.19.0.1/30.
+
+        A live TUN device reports operstate ``unknown``, not ``up``: the tun
+        driver has no link-state detection, so the kernel never moves it to
+        IF_OPER_UP (same as WireGuard/OpenVPN tun0; see #94). Requiring
+        ``up`` failed every real connect. Accept ``up`` or ``unknown``; a
+        TUN that is really down reports ``down`` (or is missing), and the
+        address check below still has to pass."""
         try:
             with open(os.path.join(self._sysfs_root, self.tun_interface, "operstate"),
                       encoding="utf-8") as f:
-                if f.read().strip() != "up":
+                if f.read().strip() not in ("up", "unknown"):
                     return False
         except OSError:
             return False

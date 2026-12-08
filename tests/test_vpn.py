@@ -525,11 +525,11 @@ class _FakeClash:
         return False
 
 
-def _phase2_fake_tun(mgr, tmp_path, up=True):
+def _phase2_fake_tun(mgr, tmp_path, up=True, operstate=None):
     """Fake the TUN gate: sysfs operstate + `ip addr show` output."""
     sysdir = tmp_path / "sys" / "quota-vpn"
     sysdir.mkdir(parents=True, exist_ok=True)
-    (sysdir / "operstate").write_text("up" if up else "down")
+    (sysdir / "operstate").write_text(operstate or ("up" if up else "down"))
     addr_out = (
         "2: quota-vpn: <POINTOPOINT,MULTICAST,UP,LOWER_UP> mtu 1400\n"
         "    inet 172.19.0.1/30 scope global quota-vpn\n"
@@ -1513,3 +1513,29 @@ def test_probe_tunnel_sync_fresh_dns_ignores_pre_resolved_ip(tmp_path, monkeypat
         assert ok is True, detail
     finally:
         _phase2_cleanup(loop, mgr)
+
+
+def test_tun_gate_accepts_operstate_unknown(tmp_path):
+    """#94: a real, attached TUN reports operstate 'unknown' (the tun driver
+    has no link detection), never 'up'. Gate 2 must accept it, otherwise
+    every real connect fails at tun-interface."""
+    mgr = _phase2_make_mgr_for_tun_gate(tmp_path)
+    _phase2_fake_tun(mgr, tmp_path, up=True, operstate="unknown")
+    assert mgr._tun_interface_up() is True
+    _phase2_fake_tun(mgr, tmp_path, up=True, operstate="up")
+    assert mgr._tun_interface_up() is True
+
+
+def test_tun_gate_rejects_down_or_missing_address(tmp_path):
+    mgr = _phase2_make_mgr_for_tun_gate(tmp_path)
+    _phase2_fake_tun(mgr, tmp_path, up=True, operstate="down")
+    assert mgr._tun_interface_up() is False
+    # 'unknown' but without the 172.19.0.1/30 address is still not ready.
+    _phase2_fake_tun(mgr, tmp_path, up=False)
+    (tmp_path / "sys" / "quota-vpn" / "operstate").write_text("unknown")
+    assert mgr._tun_interface_up() is False
+
+
+def _phase2_make_mgr_for_tun_gate(tmp_path):
+    # _tun_interface_up only reads sysfs + `ip addr`; no database needed.
+    return _VpnManager(db=None)
