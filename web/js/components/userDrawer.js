@@ -5,6 +5,7 @@ import { openDrawer, closeDrawer } from "./drawer.js";
 import { toast } from "./toast.js";
 import { bar, sw, chip, userStatus, devIcon, netSplit, clock } from "./ui.js";
 import { dailySection, deviceShare } from "./dailyPlan.js";
+import { openClearHistory } from "./clearHistory.js";
 
 const armed = new Set(); // destructive buttons armed by a first tap (confirm-by-second-tap)
 
@@ -67,6 +68,13 @@ function deviceDetails(d, u, users, run, danger) {
     d.gateway ? null : h("div", { class: "danger-z" },
       h("div", { class: "dz-r" }, h("div", {}, h("b", {}, t("dr.kick")), h("span", {}, t("dr.kick.sub"))), danger(`dkick${d.id}`, t("dr.kick"), () => actions.kickDevice(d.id))),
       h("div", { class: "dz-r" }, h("div", {}, h("b", {}, t("dr.blacklist")), h("span", {}, t("dr.bl.sub"))), danger(`dbl${d.id}`, t("dr.blacklist"), () => actions.blacklistDevice(d.id)))));
+}
+
+// "Delete records" row: opens the period picker + two-step confirmation dialog.
+function recordsSection(kind, id, name, refresh) {
+  return h("div", { class: "dr-sec" }, h("h4", {}, t("ch.section")),
+    h("div", { class: "dz-r" }, h("div", {}, h("b", {}, t("ch.title")), h("span", {}, t(kind === "user" ? "ch.sub.user" : "ch.sub.device"))),
+      h("button", { type: "button", class: "btn danger sm", onclick: () => openClearHistory({ kind, id, name, onDone: refresh }) }, t("ch.open"))));
 }
 
 const mkRun = (refresh) => (fn, okMsg) => async () => {
@@ -135,6 +143,7 @@ export function openDeviceDrawer(userId, deviceId, getDashboard, refresh) {
       d.vendor ? h("div", {}, h("span", { class: "k" }, t("dr.vendor")), h("span", { class: "v" }, d.vendor)) : null)));
     if (!d.gateway) body.push(settingsBlock("device", d, run, false, (getDashboard()?.shaping || {}).idle_reason));
     const ds = d.gateway ? null : deviceShare(d, u, run); if (ds) body.push(ds);
+    body.push(recordsSection("device", d.id, d.name || d.mac, refresh));
     body.push(deviceDetails(d, u, users, run, danger));
     return { icon: devIcon(d), title: d.name || d.mac, sub: `${t("dr.dev.sub")} · ${u.name}`, body, footer: [] };
   });
@@ -173,6 +182,7 @@ export function openUserDrawer(userId, getDashboard, refresh) {
     body.push(settingsBlock("user", u, run, true, (getDashboard()?.shaping || {}).idle_reason));
     const dq = dailySection(u, getDashboard() || {}, run); if (dq) body.push(dq);
     if (!u.protected) body.push(userDetails(u, run));
+    body.push(recordsSection("user", u.id, u.name, refresh));
     if (!u.protected) body.push(h("div", { class: "dr-sec" }, h("h4", {}, t("dr.danger")),
       h("div", { class: "danger-z" },
         h("div", { class: "dz-r" }, h("div", {}, h("b", {}, t("dr.kick")), h("span", {}, t("dr.kick.sub"))), danger(`kick${u.id}`, t("dr.kick"), () => actions.kickUser(u.id), true)),
