@@ -156,6 +156,27 @@ class TopUpRequest(BaseModel):
     extra_gb: float = Field(..., gt=0)
 
 
+class HistoryDelete(BaseModel):
+    """Delete a person's / device's browsing records for a chosen period.
+
+    ``period``: ``24h`` | ``7d`` | ``30d`` | ``all`` | ``custom``. ``custom``
+    needs ``start`` and ``end`` as local ``YYYY-MM-DDTHH:MM`` (an
+    ``<input type="datetime-local">`` value), both inclusive to the minute.
+    ``dry_run`` only counts what would be deleted (the confirmation step).
+    """
+    period: str
+    start: Optional[str] = None
+    end: Optional[str] = None
+    dry_run: bool = False
+
+    @field_validator("period")
+    @classmethod
+    def _period(cls, v: str) -> str:
+        if v not in ("24h", "7d", "30d", "all", "custom"):
+            raise ValueError("period must be 24h, 7d, 30d, all or custom")
+        return v
+
+
 class BundleUpdate(BaseModel):
     total_gb: Optional[float] = Field(None, gt=0)
     #: 0 => never auto-reset (bundle is recharged manually mid-month).

@@ -452,3 +452,24 @@ def test_overview_hero_ring_text_is_short_and_contained():
     assert "overflow:hidden" in center and "inset:26px" in center
     sub = next(line for line in css.splitlines() if line.startswith(".g-sub{"))
     assert "white-space:nowrap" in sub and "text-overflow:ellipsis" in sub
+
+
+def test_clear_history_dialog_two_step_and_wired():
+    """Deleting browsing records: the dialog offers 24h/7d/30d/custom/all,
+    counts first (dry_run) and only deletes on the second press, says the
+    quota is unchanged, and is reachable from the person card, the device
+    card and the Insights page (specific device)."""
+    comp = (UI / "js" / "components" / "clearHistory.js").read_text(encoding="utf-8")
+    for p in ("24h", "7d", "30d", "custom", "all"):
+        assert f'"{p}"' in comp
+    assert "dry_run: true" in comp
+    assert "/history/delete" in comp
+    assert 't("ch.quota.note")' in comp
+    drawer = (UI / "js" / "components" / "userDrawer.js").read_text(encoding="utf-8")
+    assert 'recordsSection("user"' in drawer and 'recordsSection("device"' in drawer
+    page = (UI / "js" / "pages" / "insights.js").read_text(encoding="utf-8")
+    assert "openClearHistory" in page
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("ch.title", "ch.open", "ch.confirm", "ch.quota.note",
+                "ch.p.24h", "ch.p.7d", "ch.p.30d", "ch.p.custom", "ch.p.all"):
+        assert key in en and key in ar, key

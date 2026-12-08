@@ -50,6 +50,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          FirewallGeoUpdate, FirewallUnbanRequest,
                          UpnpConfigUpdate, UpnpRemove,
                          GuestUpdate, GuestVoucherCreate, GuestVoucherRedeem,
+                         HistoryDelete,
                          LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
                          NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, RechargeCreate, SetupComplete,
@@ -2734,6 +2735,75 @@ def create_app(
         if result is None:
             raise HTTPException(404, "device not found")
         return result
+
+    # -- delete browsing records for a period ------------------------------------
+    _HISTORY_PERIODS = {"24h": _dt.timedelta(hours=24),
+                        "7d": _dt.timedelta(days=7),
+                        "30d": _dt.timedelta(days=30)}
+
+    def _history_bounds(body: HistoryDelete) -> tuple[str | None, str | None]:
+        """(since, until) local minute buckets for a delete request, inclusive.
+
+        ``dns_history.bucket_minute`` is the box's local "%Y-%m-%d %H:%M", so
+        the bounds are built in the same clock and compare as strings."""
+        fmt = "%Y-%m-%d %H:%M"
+        if body.period == "all":
+            return None, None
+        if body.period in _HISTORY_PERIODS:
+            return (_now() - _HISTORY_PERIODS[body.period]).strftime(fmt), None
+        try:
+            start = _dt.datetime.fromisoformat((body.start or "").strip())
+            end = _dt.datetime.fromisoformat((body.end or "").strip())
+        except ValueError:
+            raise HTTPException(400, "custom range needs a valid start and end")
+        if start > end:
+            raise HTTPException(400, "start must be before end")
+        return start.strftime(fmt), end.strftime(fmt)
+
+    async def _delete_history(scope: str, label: str, device_ids: list[int],
+                              body: HistoryDelete, *, user_id: int | None = None,
+                              device_id: int | None = None) -> dict[str, Any]:
+        since, until = _history_bounds(body)
+        n = await database.delete_dns_history_range(
+            device_ids, since, until, dry_run=body.dry_run)
+        if not body.dry_run:
+            span = ("all time" if body.period == "all" else
+                    f"{since} to {until}" if body.period == "custom" else
+                    f"last {body.period}")
+            await database.add_event(
+                f"Browsing records deleted for {scope} '{label}' ({span}): "
+                f"{n} record(s). Data usage and quota are unchanged.",
+                "info", device_id=device_id, user_id=user_id)
+        return {"deleted": 0 if body.dry_run else n,
+                "matched": n, "dry_run": body.dry_run,
+                "since": since, "until": until,
+                # Explicit contract for the UI: usage bytes are never touched.
+                "usage_changed": False}
+
+    @app.post("/api/devices/{device_id}/history/delete",
+              dependencies=[Depends(_require_auth)])
+    async def delete_device_history(device_id: int,
+                                    body: HistoryDelete) -> dict[str, Any]:
+        """Delete one device's browsing records (DNS history) for a period.
+        Data usage (GB) and quota totals are NOT changed."""
+        dev = await database.get_device(device_id)
+        if dev is None:
+            raise HTTPException(404, "device not found")
+        return await _delete_history("device", dev.name or dev.mac, [dev.id],
+                                     body, device_id=dev.id, user_id=dev.user_id)
+
+    @app.post("/api/users/{user_id}/history/delete",
+              dependencies=[Depends(_require_auth)])
+    async def delete_user_history(user_id: int,
+                                  body: HistoryDelete) -> dict[str, Any]:
+        """Delete the browsing records of every device of one person for a
+        period. Data usage (GB) and quota totals are NOT changed."""
+        user = await database.get_user(user_id)
+        if user is None:
+            raise HTTPException(404, "user not found")
+        ids = [d.id for d in await database.list_devices(user_id=user_id)]
+        return await _delete_history("person", user.name or str(user_id), ids,
+                                     body, user_id=user_id)
 
     # -- daily quota (optional) -------------------------------------------------
 

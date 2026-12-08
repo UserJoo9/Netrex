@@ -3671,3 +3671,137 @@ def test_routing_tolerates_status_probe_failure(client):
         mgr.get_status = orig
     assert body["vpn"] == {"connected": False, "share_enabled": True}
     assert body["users"][0]["route_vpn_effective"] is False
+
+
+# ---------------------------------------------------------------------------
+# Delete browsing records for a period (POST /api/{users,devices}/{id}/history/delete)
+# ---------------------------------------------------------------------------
+
+def _hist_count(database, dev_id):
+    async def _q():
+        rows = await database.conn.execute_fetchall(
+            "SELECT COUNT(*) FROM dns_history WHERE device_id=?", (dev_id,))
+        return rows[0][0]
+    return _get_loop().run_until_complete(_q())
+
+
+def test_history_delete_requires_auth(client):
+    c, _, _ = client
+    assert c.post("/api/devices/1/history/delete",
+                  json={"period": "24h"}).status_code == 401
+    assert c.post("/api/users/1/history/delete",
+                  json={"period": "24h"}).status_code == 401
+
+
+def test_history_delete_device_last_24h_keeps_older_and_usage(client):
+    """24h deletes only buckets inside the last day; older history, other
+    devices and the usage bytes (what the quota is computed from) survive."""
+    c, database, service = client
+    _login(c)
+    dev = _seed_history_device(database, service, "del-24h", "192.168.2.90")
+    other = _seed_history_device(database, service, "del-24h-b", "192.168.2.91")
+    now_minute = _now_str()
+    run = _get_loop().run_until_complete
+    run(database.batch_add_dns_history([
+        (dev, now_minute, "new.com", 3),
+        (dev, _hours_ago(now_minute, 5), "mid.com", 2),
+        (dev, _hours_ago(now_minute, 48), "old.com", 1),
+        (other, now_minute, "keep.com", 1),
+    ]))
+    today = service._now().date().isoformat()
+    run(database.add_usage(dev, today, 2 * GB, 3 * GB))
+
+    def _used():
+        users = c.get("/api/dashboard").json()["users"]
+        return next(u["used_gb"] for u in users if u["name"] == "del-24h")
+    used_before = _used()
+    assert used_before > 0
+    before_usage = run(database.conn.execute_fetchall(
+        "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM usage_daily"))[0][0]
+
+    # Confirmation step: a dry run counts but deletes nothing.
+    r = c.post(f"/api/devices/{dev}/history/delete",
+               json={"period": "24h", "dry_run": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["matched"] == 2 and r.json()["deleted"] == 0
+    assert _hist_count(database, dev) == 3
+
+    r = c.post(f"/api/devices/{dev}/history/delete", json={"period": "24h"})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["deleted"] == 2
+    assert data["usage_changed"] is False
+    rows = run(database.conn.execute_fetchall(
+        "SELECT domain FROM dns_history WHERE device_id=?", (dev,)))
+    assert [x[0] for x in rows] == ["old.com"]
+    assert _hist_count(database, other) == 1
+    after_usage = run(database.conn.execute_fetchall(
+        "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM usage_daily"))[0][0]
+    assert after_usage == before_usage
+    assert _used() == used_before  # quota/consumed totals unchanged
+    # The action lands in the audit log.
+    ev = run(database.list_events(10))
+    assert any("Browsing records deleted" in e["message"] for e in ev)
+
+
+def test_history_delete_user_all_covers_every_device_only(client):
+    c, database, service = client
+    _login(c)
+    run = _get_loop().run_until_complete
+
+    async def _seed():
+        u = await database.create_user("del-user", _db.QUOTA_FIXED, 10.0)
+        a = await database.upsert_device("de:ad:be:ef:10:01", name="A", user_id=u.id)
+        b = await database.upsert_device("de:ad:be:ef:10:02", name="B", user_id=u.id)
+        return u.id, a.id, b.id
+    uid, a, b = run(_seed())
+    stranger = _seed_history_device(database, service, "del-stranger", "192.168.2.92")
+    now_minute = _now_str()
+    run(database.batch_add_dns_history([
+        (a, now_minute, "x.com", 1),
+        (a, _hours_ago(now_minute, 24 * 60), "ancient.com", 1),
+        (b, now_minute, "y.com", 1),
+        (stranger, now_minute, "z.com", 1),
+    ]))
+    r = c.post(f"/api/users/{uid}/history/delete", json={"period": "all"})
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted"] == 3
+    assert _hist_count(database, a) == 0 and _hist_count(database, b) == 0
+    assert _hist_count(database, stranger) == 1
+
+
+def test_history_delete_custom_range_inclusive(client):
+    c, database, service = client
+    _login(c)
+    dev = _seed_history_device(database, service, "del-custom", "192.168.2.93")
+    run = _get_loop().run_until_complete
+    run(database.batch_add_dns_history([
+        (dev, "2026-08-01 09:59", "before.com", 1),
+        (dev, "2026-08-01 10:00", "start.com", 1),
+        (dev, "2026-08-01 12:30", "end.com", 1),
+        (dev, "2026-08-01 12:31", "after.com", 1),
+    ]))
+    r = c.post(f"/api/devices/{dev}/history/delete", json={
+        "period": "custom", "start": "2026-08-01T10:00", "end": "2026-08-01T12:30"})
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted"] == 2
+    rows = run(database.conn.execute_fetchall(
+        "SELECT domain FROM dns_history WHERE device_id=? ORDER BY domain", (dev,)))
+    assert [x[0] for x in rows] == ["after.com", "before.com"]
+
+
+def test_history_delete_validation(client):
+    c, database, service = client
+    _login(c)
+    dev = _seed_history_device(database, service, "del-bad", "192.168.2.94")
+    assert c.post(f"/api/devices/{dev}/history/delete",
+                  json={"period": "1y"}).status_code == 422
+    assert c.post(f"/api/devices/{dev}/history/delete",
+                  json={"period": "custom"}).status_code == 400
+    assert c.post(f"/api/devices/{dev}/history/delete", json={
+        "period": "custom", "start": "2026-08-02T10:00",
+        "end": "2026-08-01T10:00"}).status_code == 400
+    assert c.post("/api/devices/999999/history/delete",
+                  json={"period": "all"}).status_code == 404
+    assert c.post("/api/users/999999/history/delete",
+                  json={"period": "all"}).status_code == 404

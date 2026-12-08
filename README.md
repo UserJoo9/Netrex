@@ -235,7 +235,7 @@ Many internet lines block or drop connections coming from outside, so opening a 
 | **Internet** | Line status, public IP, direct PPPoE mode, remote access with Tailscale |
 | **Security** | Firewall, ad & content blocking, UPnP, HTTPS |
 | **VPN** | Add servers, choose who goes through the VPN |
-| **Insights** | Daily usage, top devices, most visited domains |
+| **Insights** | Daily usage, top devices, most visited domains; delete a device's browsing records for a period |
 | **Share** | Send files and folders between devices, even straight to a nearby device; share a hard disk with every device |
 | **System** | Language, light/dark, colour themes, password and 2FA, updates, logs; restart, factory reset, turn off |
 

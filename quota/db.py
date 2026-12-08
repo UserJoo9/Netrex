@@ -1994,6 +1994,40 @@ class Database:
         await self.conn.commit()
         return cur.rowcount
 
+    async def delete_dns_history_range(
+            self, device_ids: list[int], since_minute: str | None = None,
+            until_minute: str | None = None, dry_run: bool = False) -> int:
+        """Delete (or, with ``dry_run``, only count) the browsing-history rows
+        of ``device_ids`` whose bucket falls in ``[since_minute, until_minute]``.
+
+        Both bounds are local ``"%Y-%m-%d %H:%M"`` strings and inclusive;
+        ``None`` leaves that side open (both ``None`` = everything). Returns the
+        number of rows (minute buckets per domain) removed or that would be.
+
+        Only ``dns_history`` is touched: usage bytes (``usage_daily``) are what
+        the quota is computed from, so clearing a person's records never hands
+        GB back to them or to the bundle.
+        """
+        ids = [int(i) for i in device_ids]
+        if not ids:
+            return 0
+        where = f"device_id IN ({','.join('?' * len(ids))})"
+        params: list[Any] = list(ids)
+        if since_minute is not None:
+            where += " AND bucket_minute >= ?"
+            params.append(since_minute)
+        if until_minute is not None:
+            where += " AND bucket_minute <= ?"
+            params.append(until_minute)
+        if dry_run:
+            row = await self._fetch_one(
+                f"SELECT COUNT(*) AS n FROM dns_history WHERE {where}", tuple(params))
+            return int(row["n"]) if row else 0
+        cur = await self.conn.execute(
+            f"DELETE FROM dns_history WHERE {where}", params)
+        await self.conn.commit()
+        return cur.rowcount
+
     # -- daily quota -----------------------------------------------------------
 
     async def get_daily_cap(self, user_id: int, date: str) -> dict[str, Any] | None:
