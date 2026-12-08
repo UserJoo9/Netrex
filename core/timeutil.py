@@ -93,3 +93,26 @@ def is_reset_instant(now: _dt.datetime, reset_day: int) -> bool:
     """True if ``now`` is (exactly) the boundary where a period rolls over."""
     start, _ = period_bounds(now, reset_day)
     return now == start
+
+
+#: Cycle length used to estimate a renewal date when none is configured
+#: (manual period: ``reset_day <= 0``). The ISP bundles this gateway meters
+#: are monthly, so 30 days from the last manual reset is the best guess.
+ESTIMATED_CYCLE_DAYS = 30
+
+
+def estimated_period_end(period_start: str, today: _dt.date,
+                         days: int = ESTIMATED_CYCLE_DAYS) -> tuple[str, int]:
+    """(ISO end date, days left) for a period with no configured renewal.
+
+    The cycle starts at the last manual reset (``period_start``) and is assumed
+    to last ``days`` days. Returns ``("", -1)`` when there is no start date.
+    Days left is never negative (a cycle that ran past the estimate shows 0).
+    """
+    try:
+        start = _dt.date.fromisoformat(period_start)
+    except (TypeError, ValueError):
+        return "", -1
+    end = start + _dt.timedelta(days=days)
+    return end.isoformat(), max((end - today).days, 0)
+

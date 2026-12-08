@@ -95,6 +95,8 @@ export default {
   "ov.avg": "Daily average",
   "ov.avg.period": "Daily average · this period",
   "ov.forecast": "Projected at renewal",
+  "ov.forecast.est": "Projected at renewal (est.)",
+  "ov.est.note": "Estimate only: no renewal date is set, so this assumes a 30-day cycle from your last manual reset on {s} (about {d} days left).",
   "ov.period.manual": "Manual period",
   "ov.viewall": "View all",
   "ov.pct": "used",

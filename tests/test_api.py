@@ -536,6 +536,31 @@ def test_bundle_reset_day_0_disables_auto_reset(client):
     dash = c.get("/api/dashboard").json()
     assert dash["bundle"]["days_left"] == -1
     assert dash["bundle"]["period_end"] == ""
+    # no renewal date: the forecast falls back to a 30-day estimate
+    b = dash["bundle"]
+    assert b["forecast_estimated"] is True
+    assert b["forecast_end"]
+    assert 0 <= b["forecast_days_left"] <= 30
+
+
+def test_dashboard_forecast_not_estimated_with_renewal_day(client):
+    c, _, _ = client
+    _login(c)
+    assert c.post("/api/bundle", json={"reset_day": 10}).status_code == 200
+    b = c.get("/api/dashboard").json()["bundle"]
+    assert b["forecast_estimated"] is False
+    assert b["forecast_end"] == b["period_end"]
+    assert b["forecast_days_left"] == b["days_left"]
+
+
+def test_estimated_period_end():
+    import datetime as dt
+    from core import timeutil
+    d = dt.date(2026, 12, 8)
+    assert timeutil.estimated_period_end("2026-12-01", d) == ("2026-12-31", 23)
+    # ran past the estimated cycle: days left stays 0
+    assert timeutil.estimated_period_end("2026-10-01", d) == ("2026-10-31", 0)
+    assert timeutil.estimated_period_end("", d) == ("", -1)
 
 
 def test_bundle_period_type_round_trip(client):

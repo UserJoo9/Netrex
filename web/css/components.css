@@ -427,3 +427,5 @@ details.field summary{cursor:pointer;font-weight:600;font-size:13px;margin-botto
 .kv>div.mg-peer{flex-direction:column;align-items:flex-start;gap:6px}
 .mg-peer .note{margin-top:0}
 .mg-manual{display:flex;gap:8px;margin-top:12px}
+
+.est-note{margin:.5rem 0 0;font-size:.8rem;color:var(--muted,#8a94a6);line-height:1.5}
