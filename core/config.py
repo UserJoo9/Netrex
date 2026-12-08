@@ -669,6 +669,32 @@ def resolve_config_path(path: str | os.PathLike[str] | None = None) -> Path:
     return cfg_path
 
 
+
+def atomic_write_text(path: str | os.PathLike[str], text: str) -> None:
+    """Write ``text`` to ``path`` so a crash or power cut never leaves a truncated
+    file: temp file in the same directory, fsync, then ``os.replace``. The mode of
+    an existing file (config.yaml is 0600: it holds PPPoE credentials) is kept."""
+    import tempfile
+    target = Path(path)
+    try:
+        mode = target.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    fd, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, target)
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
 def load_config(path: str | os.PathLike[str] | None = None) -> Config:
     """Load config from ``path`` (default ``config.yaml`` next to the project).
 
