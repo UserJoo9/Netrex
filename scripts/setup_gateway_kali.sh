@@ -53,6 +53,21 @@ _DISTRO_LIB="$(dirname "${BASH_SOURCE[0]}")/distro.sh"
 # shellcheck source=scripts/distro.sh
 . "$_DISTRO_LIB"
 
+# --- keep the admin's network across a re-run (package upgrade / updater) -----
+# Environment wins, then the values already in the installed config.yaml, then the
+# factory defaults below. Without this every update silently reset the client
+# subnet, DHCP pool, lease time and uplink addresses to the defaults.
+_CARRY_PY="$(dirname "${BASH_SOURCE[0]}")/config_carry.py"
+_CARRY_CFG="${CONF_DIR:-/etc/quota-gateway}/config.yaml"
+if [ -f "$_CARRY_CFG" ] && [ -f "$_CARRY_PY" ] && command -v python3 >/dev/null 2>&1; then
+    while IFS='=' read -r _k _v; do
+        case "$_k" in
+            WAN_GATEWAY|LAN_IP|LAN_CIDR|SUBNET_MASK|CLIENT_IP|CLIENT_NET|POOL_START|POOL_END|UPSTREAM_DNS|LEASE_HOURS)
+                if [ -z "${!_k+x}" ] && [ -n "$_v" ]; then printf -v "$_k" '%s' "$_v"; fi ;;
+        esac
+    done < <(python3 "$_CARRY_PY" defaults "$_CARRY_CFG" 2>/dev/null || true)
+fi
+
 # --- overridable settings (defaults match config.yaml) ------------------------
 WAN_GATEWAY="${WAN_GATEWAY:-192.168.1.1}"      # upstream router
 LAN_IP="${LAN_IP:-192.168.1.110}"              # this laptop's uplink IP
@@ -997,39 +1012,7 @@ web:
 EOF
 echo "  example config written to $CONF_DIR/config.yaml"
 if [ -n "$_CFG_BACKUP" ] && command -v python3 >/dev/null 2>&1; then
-    if python3 - "$_CFG_BACKUP" "$CONF_DIR/config.yaml" <<'MERGEPY'
-import re, sys
-old_path, new_path = sys.argv[1], sys.argv[2]
-key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):")
-
-def sections(text):
-    """top-level key -> verbatim block (its comment header + body)."""
-    out, order, cur, pend = {}, [], None, []
-    for line in text.splitlines():
-        m = key_re.match(line)
-        if m:
-            cur = m.group(1)
-            out[cur] = pend + [line]
-            order.append(cur)
-            pend = []
-        elif cur is not None and (line.startswith((" ", "\t")) or not line.strip()):
-            out[cur].append(line)
-        elif line.startswith("#"):
-            pend.append(line)
-            cur = None
-        else:
-            pend = []
-    return out, order
-
-old, old_order = sections(open(old_path, encoding="utf-8").read())
-new, _ = sections(open(new_path, encoding="utf-8").read())
-extra = [k for k in old_order if k not in new]
-if extra:
-    with open(new_path, "a", encoding="utf-8") as f:
-        f.write("\n# --- carried over from the previous config.yaml ---\n")
-        for k in extra:
-            f.write("\n".join(old[k]).rstrip() + "\n")
-MERGEPY
+    if python3 "$(dirname "${BASH_SOURCE[0]}")/config_carry.py" merge "$_CFG_BACKUP" "$CONF_DIR/config.yaml"
     then
         log "   kept your existing settings sections from the previous config.yaml"
     else
