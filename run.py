@@ -35,6 +35,7 @@ import logging
 import os
 import re
 import shutil
+import shlex
 import signal
 import socket
 import subprocess
@@ -452,6 +453,9 @@ class Gateway:
         self._wan_next_redial = 0.0
         self._maintenance_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
+        #: server migration (quota/migration); None = feature off / tests.
+        #: While its role is standby this box applies NOTHING on the LAN.
+        self.migration: Any = None
         #: last audit-trail (events table) prune's clock, for the hourly gate
         self._last_events_prune = time.monotonic()
         self._last_wan_renew = time.monotonic()
@@ -585,8 +589,19 @@ class Gateway:
             self.arp_scanner = ArpScanner(self.cfg)
         self._install_signal_handlers()
 
+    def _standby(self) -> bool:
+        """True while another box serves this network (migration role gate):
+        no DHCP, no gateway address, no NAT/firewall/shaping, no PPPoE."""
+        mig = self.migration
+        return mig is not None and not mig.may_serve()
+
     async def startup_subsystems(self) -> None:
         """Background initialization of kernel rules, shaping, firewall, tailers."""
+        if self._standby():
+            log.warning("STANDBY: another Netrex/DHCP server owns this network - "
+                        "nothing is applied on the LAN until this box takes it over "
+                        "(dashboard > Server migration)")
+            return
         # -- startup self-heal (infrastructure resilience) -----------------
         try:
             self._wan_interface = await self.database.get_setting("wan_if", "")
@@ -777,6 +792,9 @@ class Gateway:
         service restarts. This restores them in place. Returns what it fixed.
         """
         try:
+            mig = getattr(self, "migration", None)
+            if mig is not None and not mig.may_serve():
+                return []          # another box serves the LAN: repair nothing here
             eng = self.engine
             if eng is None or not getattr(eng, "available", False):
                 return []          # no kernel rules in play (tests, non-Linux)
@@ -2012,6 +2030,8 @@ class Gateway:
         self._unsaved_usage = {}
 
     async def _maintenance_tick(self) -> None:
+        if self._standby():
+            return      # released / standby: the other box owns the network
         # 1. Roll the quota period if stale (covers month boundary).
         # Every step below is guarded on its own: one failing step used to
         # abort the whole tick (the loop only catches at whole-tick level),
@@ -3290,6 +3310,11 @@ class Gateway:
     # ------------------------------------------------------------- shutdown
 
     async def shutdown(self) -> None:
+        if self.migration is not None:
+            try:
+                await self.migration.stop()
+            except Exception:  # noqa: BLE001
+                log.debug("migration stop failed", exc_info=True)
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
             try:
@@ -3336,6 +3361,57 @@ class Gateway:
         log.info("shutdown complete")
 
 
+async def _prepare_migration(gateway: "Gateway", cfg: cfg_mod.Config, config_path: str) -> None:
+    """Identity + role, fresh-install preflight, standby/take-over network state."""
+    mcfg = getattr(cfg, "migration", None)
+    if mcfg is None or not mcfg.enabled:
+        return
+    from quota.migration.hostnet import HostNetwork
+    from quota.migration.identity import (ROLE_ACTIVE, ROLE_STANDBY, IdentityStore,
+                                          db_has_data)
+    from quota.migration.manager import MigrationManager
+    from quota.migration.preflight import run_preflight
+    from quota.version import __version__
+
+    store = IdentityStore(Path(cfg.db_path).parent, cfg.db_path)
+    fresh = not store.path.exists() and not db_has_data(store.db_path)
+    store.load(default_role=ROLE_STANDBY if fresh else ROLE_ACTIVE)
+    hostnet = HostNetwork.from_config(cfg, mcfg)
+    if fresh:
+        has_ip = await asyncio.to_thread(hostnet.has_gateway_ip)
+        res = await run_preflight(store, lan_iface=hostnet.lan_iface,
+                                  gateway_ip="" if has_ip else hostnet.gateway_ip,
+                                  version=__version__, disco_port=mcfg.discovery_port)
+        store.set_role(ROLE_STANDBY if res.conflict else ROLE_ACTIVE)
+
+    async def _counts() -> dict[str, int]:
+        users = await gateway.database.list_users()
+        devices = await gateway.database.list_devices()
+        return {"users": len(users), "devices": len(devices)}
+
+    async def _event(text: str, level: str) -> None:
+        await gateway.database.add_event(text, level)
+
+    def _restart() -> None:
+        cmd = (mcfg.restart_cmd or "").strip()
+        if cmd:
+            subprocess.Popen(shlex.split(cmd), start_new_session=True)
+        else:
+            gateway._stop_event.set()     # exit; systemd Restart=always starts us again
+
+    mgr = MigrationManager(
+        cfg, config_path=config_path, store=store, hostnet=hostnet, version=__version__,
+        counts=_counts, on_restart=_restart, before_snapshot=gateway._maintenance_tick,
+        on_event=_event, pair_port=mcfg.pair_port, disco_port=mcfg.discovery_port,
+        health_cmd=mcfg.health_cmd)
+    gateway.migration = mgr
+    if mgr.pending_takeover():
+        ok, _steps = await asyncio.to_thread(mgr.take_network_now)
+        log.warning("migration: take-over %s", "network taken" if ok else "FAILED to take the network")
+    elif not mgr.may_serve():
+        await asyncio.to_thread(hostnet.ensure_standby)
+
+
 def main() -> None:
     args = _parse_args()
     resolved_config_path = cfg_mod.resolve_config_path(args.config)
@@ -3352,9 +3428,22 @@ def main() -> None:
     gateway = Gateway(cfg, config_path=resolved_config_path)
 
     async def _serve() -> None:
+        # Server migration role gate FIRST: a fresh box that finds a live
+        # server stays standby; a box finishing a take-over claims the LAN
+        # before the normal startup re-applies it.
+        try:
+            await _prepare_migration(gateway, cfg, str(resolved_config_path))
+        except Exception:  # noqa: BLE001 - never block the gateway on this feature
+            log.exception("migration: setup failed - feature off for this run")
+            gateway.migration = None
         # Fast core boot: connects DB, re-arms config/bundle, instantiates managers (<20 ms)
         # Port 8080 binds immediately so web UI never gets ERR_CONNECTION_REFUSED on restart.
         await gateway.startup_core()
+        if gateway.migration is not None:
+            try:
+                await gateway.migration.start()
+            except Exception:  # noqa: BLE001
+                log.exception("migration: could not start discovery/pairing")
         # TLS fallback: enforce-https persists cert paths in BOTH config.yaml
         # AND the DB.  When the user copies the project folder to the box,
         # config.yaml gets overwritten (wiping the TLS keys) but the DB and
@@ -3431,7 +3520,8 @@ def main() -> None:
                          waf_config=cfg.waf,
                          ipv6_probe=lambda: gateway.ipv6_probe,
                          ipv6_map_getter=gateway._device_ipv6_map,
-                         ipv6_direct_getter=lambda: sorted(gateway._ipv6_direct_macs))
+                         ipv6_direct_getter=lambda: sorted(gateway._ipv6_direct_macs),
+                         migration=gateway.migration)
         # TLS (web.tls_certfile / web.tls_keyfile): uvicorn terminates HTTPS
         # itself — a self-signed cert is fine (one-time trust step in the
         # browser). When TLS is on, secure_cookies is forced True by the app.
@@ -3478,6 +3568,11 @@ def main() -> None:
         stop_task = asyncio.create_task(_stop_listener())
         # Launch kernel/subsystem background init concurrently with web server
         subsystems_task = asyncio.create_task(gateway.startup_subsystems())
+        if gateway.migration is not None and gateway.migration.pending_takeover():
+            async def _finish_takeover() -> None:
+                await subsystems_task
+                await gateway.migration.finish_takeover()
+            asyncio.create_task(_finish_takeover())
         side_task = None
         if side_server is not None and side_sock is not None:
             async def _side_serve() -> None:

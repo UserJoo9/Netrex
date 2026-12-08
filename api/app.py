@@ -389,6 +389,7 @@ def create_app(
     upnp_get: Optional[Callable[[], Any]] = None,
     upnp_save: Optional[Callable[[dict], Any]] = None,
     upnp_action: Optional[Callable[..., Any]] = None,
+    migration: Optional[Any] = None,
 ) -> FastAPI:
     web_cfg: WebConfig = web_config or WebConfig()
     tailscale = tailscale_manager or TailscaleManager()
@@ -544,6 +545,67 @@ def create_app(
         stored = await database.get_setting("session_token", "")
         if not token or not stored or not hmac.compare_digest(token, stored):
             raise HTTPException(401, "not logged in")
+
+    # -- server migration (quota/migration) ---------------------------------
+    # While this box hands its network to a new one, every admin write is
+    # refused (423) so nothing changes after the final snapshot.
+    _MIGRATION_WRITE_OK = ("/api/migration", "/api/login", "/api/logout")
+
+    @app.middleware("http")
+    async def _migration_freeze(request: Request, call_next):
+        if (migration is not None and getattr(migration, "frozen", False)
+                and request.method not in ("GET", "HEAD", "OPTIONS")
+                and request.url.path.startswith("/api/")
+                and not request.url.path.startswith(_MIGRATION_WRITE_OK)):
+            return JSONResponse({"detail": "This server is handing its network over to a "
+                                           "new box - changes are paused."}, status_code=423)
+        return await call_next(request)
+
+    def _mig() -> Any:
+        if migration is None:
+            raise HTTPException(503, "server migration is off")
+        return migration
+
+    async def _mig_call(coro) -> dict[str, Any]:
+        from quota.migration.manager import MigrationError
+        try:
+            await coro
+        except MigrationError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return _mig().status()
+
+    @app.get("/api/migration", dependencies=[Depends(_require_auth)])
+    async def migration_status() -> dict[str, Any]:
+        return _mig().status()
+
+    @app.post("/api/migration/scan", dependencies=[Depends(_require_auth)])
+    async def migration_scan() -> dict[str, Any]:
+        _mig().scan()
+        await asyncio.sleep(1.5)
+        return _mig().status()
+
+    @app.post("/api/migration/connect", dependencies=[Depends(_require_auth)])
+    async def migration_connect(body: dict[str, Any]) -> dict[str, Any]:
+        return await _mig_call(_mig().connect(
+            instance_id=str(body.get("instance_id", ""))[:64],
+            addr=str(body.get("addr", ""))[:80], port=int(body.get("port", 0) or 0)))
+
+    @app.post("/api/migration/code", dependencies=[Depends(_require_auth)])
+    async def migration_code(body: dict[str, Any]) -> dict[str, Any]:
+        return await _mig_call(_mig().submit_code(str(body.get("code", ""))[:16]))
+
+    @app.post("/api/migration/approve", dependencies=[Depends(_require_auth)])
+    async def migration_approve() -> dict[str, Any]:
+        return await _mig_call(_mig().approve())
+
+    @app.post("/api/migration/takeover", dependencies=[Depends(_require_auth)])
+    async def migration_takeover() -> dict[str, Any]:
+        return await _mig_call(_mig().takeover())
+
+    @app.post("/api/migration/cancel", dependencies=[Depends(_require_auth)])
+    async def migration_cancel() -> dict[str, Any]:
+        _mig().cancel()
+        return _mig().status()
 
     # -- report IP gate (source-IP whitelist for /report) ---------------------
 

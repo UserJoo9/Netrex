@@ -198,6 +198,15 @@ vpn_share:
   download_url: ""
   download_sha256: ""
 
+# Moving to a new server (dashboard > Server migration). A fresh install that finds
+# another Netrex / DHCP server / the gateway address in use on the LAN starts
+# in standby (no DHCP, no gateway address) until it takes the network over.
+# migration:
+#   enabled: true
+#   discovery_port: 47820     # UDP, LAN only
+#   pair_port: 47821          # TCP TLS 1.3, LAN sources only
+#   health_cmd: ""            # extra check after a take-over (default: ping dhcp.router_ip)
+
 web:
   host: 0.0.0.0
   port: 8080

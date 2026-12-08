@@ -23,6 +23,7 @@ import securityPage from "./pages/security.js";
 import insightsPage from "./pages/insights.js";
 import sharePage from "./pages/share.js";
 import schedulePage from "./pages/schedule.js";
+import migrationPage from "./pages/migration.js";
 
 const ROUTES = [
   { id: "overview", icon: "overview", group: "nav.main", page: overview },
@@ -35,6 +36,7 @@ const ROUTES = [
   { id: "vpn", icon: "vpn", group: "nav.net", page: vpnPage },
   { id: "insights", icon: "insights", group: "nav.tools", page: insightsPage },
   { id: "share", icon: "share", group: "nav.tools", page: sharePage },
+  { id: "migration", icon: "bolt", group: "nav.tools", page: migrationPage },
   { id: "system", icon: "system", group: "nav.tools", page: system },
 ];
 const store = createStore({ authed: null, dashboard: null, live: false, route: "overview", navOpen: false });
@@ -159,7 +161,7 @@ function renderShell() {
   if (lastRoute !== s.route) { page.classList.add("enter"); lastRoute = s.route; }
   const dark = effTheme() === "dark", lang = getLang();
   const du = s.dashboard;
-  const sub = route.id === "people" ? (du ? `${num(du.users.filter((u) => !u.protected).length, 0)} ${t("sub.people")}` : "") : t(({ overview: "sub.overview", system: "sub.system", vpn: "sub.vpn", quota: "sub.quota", network: "sub.network", internet: "sub.internet", security: "sub.security", insights: "sub.insights", share: "sub.share" })[route.id] || "");
+  const sub = route.id === "people" ? (du ? `${num(du.users.filter((u) => !u.protected).length, 0)} ${t("sub.people")}` : "") : t(({ overview: "sub.overview", system: "sub.system", vpn: "sub.vpn", quota: "sub.quota", network: "sub.network", internet: "sub.internet", security: "sub.security", insights: "sub.insights", share: "sub.share", migration: "sub.migration" })[route.id] || "");
   const setLangTo = (l) => { setPref("lang", l); rerender(true); };
   mount(document.getElementById("root"), h("div", { class: "shell" + (s.navOpen ? " nav-open" : "") + (getPrefs().rail ? " rail" : "") },
     sidebar(s), h("div", { class: "nav-scrim", onclick: () => store.set({ navOpen: false }) }),
