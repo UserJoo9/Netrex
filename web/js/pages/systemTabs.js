@@ -48,6 +48,18 @@ function passwordDialog() {
       toast(t("acct.pw.done")); setTimeout(() => location.reload(), 900); return true;
     } });
 }
+function nameDialog(ctx) {
+  const cur = (ctx.dashboard?.admin_name || "").trim();
+  const nm = h("input", { class: "input", type: "text", maxlength: "32", value: cur, placeholder: t("side.admin"), autocomplete: "nickname" });
+  openDialog({ title: t("acct.name.title"), sub: t("acct.name.sub"), submitLabel: t("acct.name.go"),
+    content: [field(t("acct.name.label"), nm, t("acct.name.hint"))],
+    onSubmit: async () => {
+      const v = nm.value.trim();
+      if (/[<>]/.test(v)) throw new Error(t("acct.name.bad"));
+      await api.post("/api/profile", { display_name: v });
+      toast(t("acct.name.done")); if (ctx.refresh) await ctx.refresh(); return true;
+    } });
+}
 async function totpDialog(ctx) {
   let info;
   try { info = acct.totp && acct.totp.pending && acct.totp.secret ? acct.totp : await api.post("/api/totp/enroll"); } catch (e) { fail(e); return; }
@@ -108,6 +120,9 @@ export function accountTab(ctx) {
     h("section", { class: "card c6" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("acct.pw")), h("span", { class: "sub" }, t("acct.pw.d"))), sec.default_password ? chip("danger", t("acct.pw.default")) : null),
       h("div", { class: "fa" }, h("button", { type: "button", class: "btn primary", onclick: passwordDialog }, icon("lock", 15), t("acct.pw.title")))),
+    h("section", { class: "card" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("acct.name")), h("span", { class: "sub" }, t("acct.name.d")))),
+      h("div", { class: "fa" }, h("button", { type: "button", class: "btn", onclick: () => nameDialog(ctx) }, icon("people", 15), t("acct.name.title")))),
     h("section", { class: "card c6" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("acct.2fa")), h("span", { class: "sub" }, t("acct.2fa.d"))), tp ? chip(tp.enabled ? "ok" : tp.pending ? "warn" : "", tp.enabled ? t("acct.2fa.enabled") : tp.pending ? t("acct.2fa.pending") : t("acct.2fa.disabled")) : null),
       tp ? h("div", { class: "fa" }, tp.enabled ? h("button", { type: "button", class: "btn danger sm", onclick: disable }, t("acct.2fa.disable"))

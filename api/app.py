@@ -53,7 +53,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          HistoryDelete,
                          LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
-                         NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, RechargeCreate, SetupComplete,
+                         NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, ProfileUpdate, RechargeCreate, SetupComplete,
                          StaticLeaseCreate,
                          TopUpRequest, TotpEnableRequest,
                          UpdateSettings, UserCreate, UserUpdate,
@@ -968,6 +968,7 @@ def create_app(
         total_used = total_used_bytes / GB
         days_left = timeutil.days_remaining(_now(), bundle.effective_reset_day)
         return {
+            "admin_name": await database.get_setting("admin_display_name", ""),
             "bundle_source": await database.get_setting("bundle_source", "config"),
             "bundle": {
                 "base_total_gb": bundle.total_gb,
@@ -4726,6 +4727,14 @@ def create_app(
                         break
             return out
         return {"authenticated": True}
+
+    @app.post("/api/profile", dependencies=[Depends(_require_auth)])
+    async def update_profile(body: ProfileUpdate) -> dict[str, Any]:
+        """Rename the admin shown in the sidebar. Display only: the sign-in
+        is password-based and has no username, so auth is untouched. An
+        empty name resets to the default."""
+        await database.set_setting("admin_display_name", body.display_name)
+        return {"display_name": body.display_name}
 
     @app.post("/api/password")
     async def change_password(request: Request, body: PasswordUpdate) -> dict[str, Any]:

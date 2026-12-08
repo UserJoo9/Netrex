@@ -6,6 +6,11 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [Unreleased]
+
+Added:
+- **Change the admin name shown in the sidebar.** The user chip at the bottom of the sidebar no longer says "Admin" for good: open System, Account, Display name and type any name (up to 32 characters). The round picture shows its first letter, and an empty name goes back to "Admin". This is only the name shown in the dashboard; you still sign in with the same password.
+
 ## [0.6.2] — 2026-12-08
 
 **Important: if you are on 0.6.1, your VPN is broken until you install this version.** In 0.6.1 the VPN refuses to connect ("TUN interface quota-vpn is not up") even with a perfectly good config. Update to 0.6.2 as soon as you can; nothing else needs to be done (issue #94).
