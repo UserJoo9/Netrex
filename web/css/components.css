@@ -417,3 +417,13 @@ textarea.input{height:auto;min-height:120px;padding:10px 12px;resize:vertical;fo
 .sc-how{margin:0;padding-inline-start:18px;display:flex;flex-direction:column;gap:8px;color:var(--text-2);font-size:13px}
 details.field summary{cursor:pointer;font-weight:600;font-size:13px;margin-bottom:6px}
 @media (max-width:560px){.sc-head{grid-template-columns:1fr auto}.sc-head .sw{grid-row:1;grid-column:2}.sc-head .chip{grid-column:1/-1;justify-self:start}}
+/* server migration */
+.mg-code{font:700 44px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;text-align:center;padding:18px;margin:10px 0;border-radius:14px;background:var(--accent-soft);color:var(--accent)}
+.mg-code-in{max-width:200px;font:600 20px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em}
+.mg-steps{margin:14px 0 0;padding-inline-start:18px;display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:var(--text-2)}
+.mg-steps code{color:var(--text-3)}
+.mg-steps .mg-warn{color:var(--warn)}
+.mg-steps .mg-error{color:var(--danger)}
+.kv>div.mg-peer{flex-direction:column;align-items:flex-start;gap:6px}
+.mg-peer .note{margin-top:0}
+.mg-manual{display:flex;gap:8px;margin-top:12px}

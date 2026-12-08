@@ -257,6 +257,16 @@ Handy to know:
 
 ---
 
+## Move to a new server
+
+Install Netrex on the new machine and plug it into the same network. It looks for a server that is already running first, and when it finds one it waits on **standby**: it hands out no addresses, so there is never a second DHCP server on your network.
+
+1. On the new machine open **Server migration**. The old server is listed as *Serving now*. Press **Take over from this server** (or type its IP address).
+2. The old server's dashboard shows an 8-digit code. Type it on the new machine.
+3. Press **Approve and hand over** on the old server, then **Take over now** on the new one.
+
+Everything moves over an encrypted link: people, devices, fixed IPs, this month's usage and your settings. It is checked before anything is replaced. The old server steps aside, the new one takes the network a few seconds later, and devices keep their IP addresses. The old server then stays on standby and you can switch it off. If the new server is not healthy, the old one takes the network back by itself. To move back later, run Netrex on the old machine again and do the same steps the other way round.
+
 ## Update & remove
 
 The dashboard checks for updates itself (**System → Updates**) and can install them in one click. Your settings and data are kept.

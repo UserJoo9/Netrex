@@ -9,6 +9,7 @@ match it. Release notes are composed from a version's section below.)_
 ## [Unreleased]
 
 Added:
+- **Move the network to a new server without a second DHCP server.** Install Netrex on the new machine on the same network: before it hands out any address it looks for another Netrex, another DHCP server and anyone already using the gateway address. If it finds one, it stays on standby (no DHCP, no gateway address) and says so. Open **Server migration** on the new machine, pick the old server, type the 8-digit code the old server shows, press **Approve and hand over** on the old server and then **Take over now** on the new one. All people, devices, fixed IPs, usage and settings are copied over an encrypted link and checked before anything is replaced, the old server steps aside and the new one takes the network in a few seconds. Devices keep their IP addresses. If the new server is not healthy, the old one takes the network back by itself. To move back later, do the same thing the other way round.
 - **More than one fixed IP for the same device.** Under Network → Fixed IP addresses you can now reserve several addresses for one device. Adding a new address no longer replaces the one it already had. The first address is the one the device gets automatically; the others stay held for that device only, so no other device is ever given them, and any traffic from them is counted on that device. Each address has its own delete button.
 
 Fixed:

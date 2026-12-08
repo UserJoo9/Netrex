@@ -596,6 +596,28 @@ class WafConfig:
 
 
 @dataclass
+class MigrationConfig:
+    """Server-to-server migration (quota/migration). Defaults suit a real box;
+    the command strings exist so a test bench without systemd can drive it."""
+    enabled: bool = True
+    #: UDP discovery port (IPv6 link-local multicast + IPv4 broadcast).
+    discovery_port: int = 47820
+    #: TCP pairing / transfer port (TLS 1.3, LAN sources only).
+    pair_port: int = 47821
+    #: dnsmasq fragment that turns DHCP off while the box is standby.
+    standby_fragment: str = "/etc/dnsmasq.d/quota-standby.conf"
+    dnsmasq_restart: str = "systemctl restart dnsmasq"
+    dnsmasq_check: str = "systemctl is-active --quiet dnsmasq"
+    ppp_start: str = "systemctl start quota-wan-ppp"
+    ppp_stop: str = "systemctl stop quota-wan-ppp"
+    #: extra health check after a take-over (empty = ping dhcp.router_ip).
+    health_cmd: str = ""
+    #: how a box restarts itself after importing data (empty = exit and let
+    #: systemd's Restart=always start it again).
+    restart_cmd: str = ""
+
+
+@dataclass
 class Config:
     db_path: str = "data/quota.db"
     log_file: str = "logs/quota.log"
@@ -613,6 +635,7 @@ class Config:
     updates: UpdateConfig = field(default_factory=UpdateConfig)
     firewall: FirewallConfig = field(default_factory=FirewallConfig)
     waf: WafConfig = field(default_factory=WafConfig)
+    migration: MigrationConfig = field(default_factory=MigrationConfig)
     timezone: str = ""  # empty => system local timezone
 
 

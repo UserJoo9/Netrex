@@ -49,6 +49,7 @@ the project layout, tests, and the release process.
 - [The packet path (no Python)](#the-packet-path-no-python)
 - [The maintenance loop](#the-maintenance-loop)
 - [UPnP / NAT-PMP](#upnp--nat-pmp-quotaupnppy)
+- [Moving to a new server (take-over)](#moving-to-a-new-server-take-over-quotamigration)
 - [SQLite backup and restore](#sqlite-backup-and-restore)
 - [Quota model](#quota-model)
 - [Speed shaping](#speed-shaping)
@@ -422,6 +423,59 @@ network failure never stalls a tick. See [Software updates](#software-updates)
 below.
 
 ---
+
+## Moving to a new server (take-over, `quota/migration/`)
+
+Goal: install Netrex on a new machine on the SAME LAN without ever running two DHCP
+servers, then move everything to it with one code and two clicks. The new box takes the
+network immediately; the old box steps aside (standby) and can be switched off. Moving
+back later is the same flow in the other direction (install/run on the old box, take over).
+
+**Identity and role** (`identity.py`, `<db dir>/identity.json` + `identity_key.pem`, 0600):
+`instance_id`, `installed_at`, an Ed25519 key, `role` (`active` | `standby`) and `epoch`.
+Never copied between boxes. A box with an existing DB (an update) starts `active`; a fresh
+install's role comes from the preflight. Every take-over gives the new box `epoch + 1`.
+
+**Standby gate.** `Gateway._standby()` (= `not migration.may_serve()`) makes
+`startup_subsystems`, `_maintenance_tick` and `_network_heal` return early, so a standby box
+programs nothing (no nft/tc/NAT/self-heal). `hostnet.ensure_standby()` writes
+`/etc/dnsmasq.d/quota-standby.conf` (`no-dhcp-interface=<lan>`), removes the gateway IP from
+the LAN NIC and turns off ICMP redirects. The dashboard still runs on the box's own IP.
+
+**Preflight** (`preflight.py`, also `python3 -m quota.migration preflight`): for a fresh
+install, three probes: Netrex discovery, a raw DHCPDISCOVER (ignoring our own MAC), and an
+ARP probe of the gateway IP. Any hit = standby.
+
+**Discovery** (`discovery.py`): signed JSON (`netrex-disco/1`) on UDP 47820, IPv4 directed
+broadcast + IPv6 link-local multicast `ff02::4e58`, LAN interfaces only (never ppp/tun/wg/
+tailscale/quota-vpn). 3 hellos at start, then a `here` every 60 s; answers rate-limited.
+`installed_at` is shown, never used to decide who serves (role + epoch decide).
+
+**Pairing** (`manager.py`, `crypto.py`, TCP 47821, LAN sources only): TLS 1.3 with a
+self-signed cert from the identity key, pinned by key fingerprint. Inside it, commit-then-
+reveal X25519 → HKDF → session key + an 8-digit code + session id. The OLD box shows the
+code, the NEW box types it (a man in the middle gets a different code); a key-confirm tag
+proves it; then **Approve** on the old box, then **Take over now** on the new one. Codes
+expire after 5 min; 3 wrong codes in 10 min lock pairing.
+
+**Take-over order** (each step logged on both dashboards):
+1. old: freeze edits (non-GET `/api/*` → 423), final snapshot (`sqlite` online backup minus
+   `session_token`/`wan_if`, config, lease file), sealed with AES-256-GCM (counter nonces).
+2. new: stage + verify (sha256 manifest, `integrity_check`, row counts, MAC/IP validation).
+3. old: release the network: standby fragment → restart dnsmasq → stop PPPoE (WAN mode)
+   → remove the gateway IP.
+4. new: install atomically (backups in `<db dir>/backups/`), merge config keeping local
+   keys (`db_path`, interfaces, `dhcp.uplink_ip`, `web.*`…), `active`, epoch+1, restart.
+5. new at start: ARP-check the gateway IP, add it, gratuitous ARP, remove the standby
+   fragment, restart dnsmasq, start PPPoE; normal startup; health check (IP, DHCP, uplink).
+6. new → old: signed health report. old → `moved` (standby). On "failed" or no report in
+   180 s the old box takes the network back, but only if the DHCP + ARP probes show it free.
+
+Clients keep their IPs: the lease file moves, the gateway IP and MAC change (gratuitous
+ARP + the next DHCP renew). Measured on a namespace test bench: ~5.5 s internet outage.
+
+Not yet: taking over a static uplink IP (`dhcp.uplink_ip` stays local), IPv6 discovery
+untested without IPv6 in the bench, the WAN/PPPoE path not exercised on real hardware.
 
 ## SQLite backup and restore
 
@@ -2497,6 +2551,8 @@ sets a session cookie. The dashboard client uses the same endpoints.
 | POST | `/api/admin/spoof-consumption` | calibrate or test consumption for a user or device (`{"user_id" \| "device_id", "bytes"}`) |
 | GET | `/api/usage/{id}` · `/api/usage` | daily usage series per device / aggregated |
 | GET | `/api/events?limit=30` | audit events |
+| GET | `/api/migration` | take-over state: this box (role, epoch, key fingerprint), discovered peers, current session (steps, code on the old box) |
+| POST | `/api/migration/scan` · `/connect` · `/code` · `/approve` · `/takeover` · `/cancel` | take-over flow: find servers; connect (`{"instance_id"}` or `{"addr","port"}`); type the code (`{"code"}`, new box); Approve (old box); Take over now (new box). Conflicts → 409. While the old box sends its final copy every other non-GET `/api/*` returns **423** |
 | GET | `/api/logs?limit=300` | tail of the rotating log (newest first) |
 | GET | `/api/history/{device_id}?window=24&limit=100` | a device's DNS browsing history — `top_domains`, `activity` (minute buckets), `recent` (latest queries), `total_queries`. Auth-gated; `window` hours clamped 1–336, `limit` capped. Bandwidth is NOT duplicated here — the History tab reads live/per-period bytes from the dashboard payload. Every `top_domains`/`recent` row also carries a `status` (`blocked`/`allowed`/`redirected`/`none`) from `dns_rules.resolve_domain_status`, powering the History tab's filter badges + quick-action buttons |
 | GET | `/api/history/live?device_id=` | real-time live traffic ranking and bandwidth monitoring: ranks connected devices by active download/upload bps (derived from `EngineSnapshot`), resolves active platform/application via DNS classification (e.g. YouTube, TikTok, Netflix, Zoom, Steam, Shahid VIP), calculates bandwidth share %, spotlights the `top_consumer` hero card, and feeds the rolling SVG throughput graph. Auth-gated. |
@@ -2664,6 +2720,8 @@ QuotaManager/
 │   ├── vpn_parser.py         # parse_vpn_link (VLESS/VMess/Trojan/Shadowsocks/WireGuard),
 │   │                         #   sing-box config generator, validation via sing-box check
 │   ├── upnp.py               # UPnP/NAT-PMP: miniupnpd supervisor, inet quota_upnp, router relay
+│   ├── migration/            # server take-over: identity/role/epoch, LAN discovery, DHCP+ARP probes,
+│   │                         #   preflight, pairing code (TLS + X25519), bundle, network hand-off
 │   ├── tailscale.py          # built-in Tailscale remote access: status parse, install,
 │   │                         #   connect (sign-in link), disconnect; interface tailscale0
 │   ├── startup_health.py     # startup self-heal: ensure NAT table (+NAT66, ip6 DNS redirect),
@@ -2725,6 +2783,7 @@ QuotaManager/
     ├── test_topology.py      # detect_ppp / check_internet probes (fake `ip`)
     ├── test_vpn.py           # VpnManager, link parsing, config generation, and REST API
     ├── test_upnp.py          # UPnP settings/renderers, supervisor with a fake host, relay, firewall hook, REST
+    ├── test_migration.py     # take-over: code/MITM, discovery parsing, probes, bundle, hand-off order, 2-box E2E, 423 freeze
     ├── test_tailscale.py     # Tailscale status/states/install/connect, API routes, firewall rule
     ├── test_new_ui.py        # dashboard at /, /ui/ redirect, no inline script/external URL, AR/EN key parity
     ├── test_flows.py         # live-traffic destination naming (DNS names, RDAP owners)
