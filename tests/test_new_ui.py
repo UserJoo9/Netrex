@@ -485,3 +485,13 @@ def test_people_tags_for_unlimited_and_vpn_exempt():
     for needle in ("u.exempt_quota", "x.bypass", "u.vpn_bypass",
                    "x.vpn_bypass_effective", 'pp.tag.unl_dev', 'pp.tag.vpn_dev'):
         assert needle in page, needle
+
+
+def test_sidebar_wordmark_hugs_logo_in_rtl():
+    """The wordmark must not stretch (flex:1 + direction:ltr pushed it to the far
+    left of the header in Arabic); the collapse button takes the free space instead."""
+    css = (UI / "css" / "layout.css").read_text(encoding="utf-8")
+    wm = re.search(r"^\.wm\{([^}]*)\}", css, re.M).group(1)
+    assert "flex:1" not in wm.replace(" ", "")
+    btn = re.search(r"^\.collapse-btn\{([^}]*)\}", css, re.M).group(1)
+    assert "margin-inline-start:auto" in btn.replace(" ", "")

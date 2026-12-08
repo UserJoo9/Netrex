@@ -3,9 +3,9 @@
 .side{flex:0 0 264px;width:264px;display:flex;flex-direction:column;gap:22px;padding:22px 16px;border-inline-end:1px solid var(--line);background:color-mix(in srgb,var(--surface) 70%,transparent);-webkit-backdrop-filter:blur(22px) saturate(1.2);backdrop-filter:blur(22px) saturate(1.2);position:sticky;top:0;height:100vh;overflow-y:auto;overflow-x:hidden;transition:flex-basis .22s cubic-bezier(.2,.8,.2,1),width .22s cubic-bezier(.2,.8,.2,1),padding .22s}
 .brand{display:flex;align-items:center;gap:12px;padding:2px 8px}
 .logo{width:34px;height:34px;flex:none}
-.wm{font-size:18px;font-weight:600;letter-spacing:-.02em;direction:ltr;flex:1;white-space:nowrap}
+.wm{font-size:18px;font-weight:600;letter-spacing:-.02em;direction:ltr;white-space:nowrap}
 .wm b{font-weight:700;color:var(--accent)}
-.collapse-btn{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--text-3);flex:none}
+.collapse-btn{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--text-3);flex:none;margin-inline-start:auto}
 .collapse-btn:hover{background:var(--surface-2);color:var(--text)}
 .collapse-btn .ic{transform:scaleX(var(--dir));transition:transform .2s}
 .nav{display:flex;flex-direction:column;gap:18px;flex:1}
@@ -41,6 +41,7 @@
 .shell.rail .nav{gap:10px}
 .shell.rail .nav-group+.nav-group{border-top:1px solid var(--line);padding-top:10px}
 .shell.rail .side-foot{flex-direction:column}
+.shell.rail .collapse-btn{margin-inline-start:0}
 .shell.rail .collapse-btn .ic{transform:scaleX(calc(var(--dir)*-1))}
 
 /* main */
