@@ -68,7 +68,7 @@ from api import waf as _waf
 _MAC_RE_API = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 from core import passwords as _passwords
 from core import timeutil
-from core.config import WafConfig, WebConfig
+from core.config import WafConfig, WebConfig, atomic_write_text
 from quota import daily_plan as _dp
 from quota import db as _db
 from quota import dns_rules as _dns_rules
@@ -967,6 +967,15 @@ def create_app(
         total_used_bytes = await database.get_period_usage_total()
         total_used = total_used_bytes / GB
         days_left = timeutil.days_remaining(_now(), bundle.effective_reset_day)
+        # No renewal date (manual period): estimate one from the last manual
+        # reset so the dashboard forecast is never empty.
+        if days_left >= 0 and bundle.period_end:
+            forecast_end, forecast_days_left, forecast_estimated = (
+                bundle.period_end, days_left, False)
+        else:
+            forecast_end, forecast_days_left = timeutil.estimated_period_end(
+                bundle.period_start, _now().date())
+            forecast_estimated = bool(forecast_end)
         return {
             "bundle_source": await database.get_setting("bundle_source", "config"),
             "bundle": {
@@ -979,6 +988,9 @@ def create_app(
                 "period_start": bundle.period_start,
                 "period_end": bundle.period_end,
                 "days_left": days_left,
+                "forecast_end": forecast_end,
+                "forecast_days_left": forecast_days_left,
+                "forecast_estimated": forecast_estimated,
                 "recharges": [_recharge_view(p) for p in packs],
             },
             "daily_enabled": daily_on,
@@ -2220,9 +2232,9 @@ def create_app(
             web_sec["tls_certfile"] = str(cert_path)
             web_sec["tls_keyfile"] = str(key_path)
             web_sec["secure_cookies"] = True
-            cfg_path.write_text(
-                yaml.safe_dump(data, sort_keys=False, default_flow_style=None),
-                encoding="utf-8")
+            atomic_write_text(
+                cfg_path,
+                yaml.safe_dump(data, sort_keys=False, default_flow_style=None))
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
                 500, f"could not update config.yaml: {exc}")
@@ -2288,9 +2300,9 @@ def create_app(
             web_sec.pop("tls_certfile", None)
             web_sec.pop("tls_keyfile", None)
             web_sec["secure_cookies"] = False
-            cfg_path.write_text(
-                yaml.safe_dump(data, sort_keys=False, default_flow_style=None),
-                encoding="utf-8")
+            atomic_write_text(
+                cfg_path,
+                yaml.safe_dump(data, sort_keys=False, default_flow_style=None))
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
                 500, f"could not update config.yaml: {exc}")

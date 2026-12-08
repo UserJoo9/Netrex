@@ -150,6 +150,7 @@
 .d-main:hover{background:var(--surface-3)}
 .d-ic{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--surface-3);color:var(--text-2);flex:none}
 .d-name{font-weight:500;line-height:1.25;display:block}
+.d-name .chip{margin-inline-start:8px;vertical-align:middle}
 .d-meta{font-size:12px;color:var(--text-3);display:flex;gap:8px;flex-wrap:wrap}
 .d-live{display:flex;gap:16px;font-size:12.5px;color:var(--text-2);white-space:nowrap}
 .d-live b{color:var(--text);font-weight:600}
@@ -427,3 +428,5 @@ details.field summary{cursor:pointer;font-weight:600;font-size:13px;margin-botto
 .kv>div.mg-peer{flex-direction:column;align-items:flex-start;gap:6px}
 .mg-peer .note{margin-top:0}
 .mg-manual{display:flex;gap:8px;margin-top:12px}
+
+.est-note{margin:.5rem 0 0;font-size:.8rem;color:var(--muted,#8a94a6);line-height:1.5}
