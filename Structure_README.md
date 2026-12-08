@@ -2666,7 +2666,7 @@ QuotaManager/
 │   ├── test_pppoe.sh         # throwaway PPPoE dial — test creds, no config change
 │   ├── update_oui.py         # regenerate quota/oui.txt from the IEEE registry
 │   ├── replay_nft_startup.sh # replay the engine's startup nft command sequence (debug)
-│   └── quota-manager.openwrt # OpenWrt procd service script for low-power router daemon
+│   └── netrex.openwrt # OpenWrt procd service script for low-power router daemon
 ├── core/
 │   ├── config.py             # config.yaml -> typed Config dataclasses
 │   ├── logging_setup.py      # non-blocking QueueHandler -> writer thread -> rotating file

@@ -6,12 +6,17 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
-## [Unreleased]
+## [0.6.2] — 2026-12-08
+
+**Important: if you are on 0.6.1, your VPN is broken until you install this version.** In 0.6.1 the VPN refuses to connect ("TUN interface quota-vpn is not up") even with a perfectly good config. Update to 0.6.2 as soon as you can; nothing else needs to be done (issue #94).
 
 Added:
 - **Move the network to a new server without a second DHCP server.** Install Netrex on the new machine on the same network: before it hands out any address it looks for another Netrex, another DHCP server and anyone already using the gateway address. If it finds one, it stays on standby (no DHCP, no gateway address) and says so. Open **Server migration** on the new machine, pick the old server, type the 8-digit code the old server shows, press **Approve and hand over** on the old server and then **Take over now** on the new one. All people, devices, fixed IPs, usage and settings are copied over an encrypted link and checked before anything is replaced, the old server steps aside and the new one takes the network in a few seconds. Devices keep their IP addresses. If the new server is not healthy, the old one takes the network back by itself. To move back later, do the same thing the other way round.
 - **Delete browsing records for a person or a device.** Open a person's or a device's card (or pick a device on the Insights page) and press **Delete records…**. Choose the last 24 hours, the last 7 days, the last 30 days, a custom from/to range, or everything. The dialog first tells you how many records match and only deletes after you press **Delete** to confirm. For a person, the records of all their devices are deleted. This only erases the sites and apps that were recorded; the data they used (GB) still counts, so their quota and the bundle totals do not change. Each deletion is noted in the Activity log.
 - **More than one fixed IP for the same device.** Under Network → Fixed IP addresses you can now reserve several addresses for one device. Adding a new address no longer replaces the one it already had. The first address is the one the device gets automatically; the others stay held for that device only, so no other device is ever given them, and any traffic from them is counted on that device. Each address has its own delete button.
+
+Changed:
+- More of the old name is gone from the inside: the program now introduces itself as Netrex when it downloads blocklists, updates and VPN lists, and the comment headers in the files it generates say Netrex. Nothing you set up changes: the service names, folders, data, settings and update path are the same, so existing installs update with nothing to do.
 
 Fixed:
 - After reserving an IP for a device that was already connected, the Persons & Devices page could keep switching the device between its old and its new address. It now shows one address and stays on it.

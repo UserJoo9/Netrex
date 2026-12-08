@@ -263,7 +263,7 @@ def render_smb(shares: list[dict[str, Any]], root: str = SHARE_ROOT,
     allow = "127.0.0.1 " + " ".join(nets) if nets else "127.0.0.1"
     if deny:
         allow += " EXCEPT " + " ".join(deny)
-    lines = ["# Quota Manager — generated, do not edit by hand.",
+    lines = ["# Netrex — generated, do not edit by hand.",
              "# Storage shared from the dashboard (Share > Network drives).",
              "[global]",
              # LAN only: never answer on ppp0 (WAN mode) or any other link.

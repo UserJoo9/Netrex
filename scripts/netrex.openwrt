@@ -1,9 +1,9 @@
 #!/bin/sh /etc/rc.common
-# /etc/init.d/quota-manager — OpenWrt procd service script for QuotaManager
+# /etc/init.d/quota-manager — OpenWrt procd service script for Netrex
 #
 # Easiest: sh scripts/install_openwrt.sh   (does all of this, apk or opkg)
 # Manual install:
-#   cp scripts/quota-manager.openwrt /etc/init.d/quota-manager
+#   cp scripts/netrex.openwrt /etc/init.d/quota-manager
 #   chmod +x /etc/init.d/quota-manager
 #   /etc/init.d/quota-manager enable
 #   /etc/init.d/quota-manager start

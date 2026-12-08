@@ -1,5 +1,5 @@
 #!/bin/sh
-# Quota Manager - OpenWrt installer (BusyBox ash, POSIX sh only).
+# Netrex - OpenWrt installer (BusyBox ash, POSIX sh only).
 #   sh install_openwrt.sh
 # OpenWrt 25.12+ replaced opkg with apk; 22.03-24.10 still use opkg. This
 # detects which one the router has, installs the dependencies, fetches the code
@@ -48,7 +48,7 @@ else
 fi
 rm -f /tmp/qm-req.txt
 
-cp "$APP_DIR/scripts/quota-manager.openwrt" /etc/init.d/quota-manager
+cp "$APP_DIR/scripts/netrex.openwrt" /etc/init.d/quota-manager
 chmod +x /etc/init.d/quota-manager
 /etc/init.d/quota-manager enable
 /etc/init.d/quota-manager restart || /etc/init.d/quota-manager start
