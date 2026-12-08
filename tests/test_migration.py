@@ -518,3 +518,12 @@ def test_api_refuses_edits_while_moving(tmp_path):
     finally:
         loop.run_until_complete(database.close())
         loop.close()
+
+
+def test_standby_box_never_repairs_the_network():
+    import run as runmod
+    gw = SimpleNamespace(migration=SimpleNamespace(may_serve=lambda: False),
+                         engine=SimpleNamespace(available=True),
+                         _net_problems=lambda: ["nat", "engine"],
+                         _startup_self_heal=lambda *a: (_ for _ in ()).throw(AssertionError("healed")))
+    assert runmod.Gateway._network_heal(gw, "manual") == []

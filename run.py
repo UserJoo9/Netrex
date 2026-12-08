@@ -792,7 +792,8 @@ class Gateway:
         service restarts. This restores them in place. Returns what it fixed.
         """
         try:
-            if self._standby():
+            mig = getattr(self, "migration", None)
+            if mig is not None and not mig.may_serve():
                 return []          # another box serves the LAN: repair nothing here
             eng = self.engine
             if eng is None or not getattr(eng, "available", False):
