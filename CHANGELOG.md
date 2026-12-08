@@ -11,6 +11,9 @@ match it. Release notes are composed from a version's section below.)_
 Added:
 - **Tags for unlimited and VPN-exempt people and devices.** On the Persons & Devices page, a person or device with unlimited usage now shows an **Unlimited** tag, and one exempted from VPN sharing shows a **Skips VPN share** tag. A person who has such a device inside gets **Has an unlimited device** / **Has a device that skips VPN share**, and when you expand the person you can see which devices carry the tag.
 
+Changed:
+- **The usage forecast no longer goes blank when no renewal date is set.** If you leave the renewal day empty (manual mode), the dashboard now counts a 30-day cycle from the day of your last manual reset and uses it for "Projected at renewal", the days left, and the pace advice (comfortable, running out, or needs an extra bundle). It is clearly marked as an estimate, in English and Arabic. The daily "split what is left over the days" mode works in this case too, pacing towards the same estimated renewal.
+
 Fixed:
 - **Settings you changed no longer go back to the defaults when Netrex is updated.** Every update re-ran the setup step, which wrote a fresh settings file and only kept a few values (the bundle, time zone, WAN mode). Your own network layout (the client address range and DHCP pool, lease time, router and uplink addresses), the dashboard port, the HTTPS certificate settings, the browsing-history retention, the IPv6 options, the speed-limit tuning and any other option you had set in the settings file were silently reset on each update. They are now all carried over, so an update leaves them as you set them.
 - The settings file (`config.yaml`) is now saved safely when you turn HTTPS on or off or switch between LAN and WAN mode: it is written in one step, so a power cut at the wrong moment can no longer leave a half-written file behind.

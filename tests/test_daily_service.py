@@ -163,19 +163,37 @@ def test_exempt_and_protected_users_are_never_paced(database):
     run(scenario())
 
 
-def test_spread_without_period_end_is_ignored(database):
+def test_spread_without_renewal_date_uses_last_manual_reset(database):
     async def scenario():
         d = await database()
         svc = QuotaService(d, clock=at(15))
         await d.set_bundle(_db.Bundle(total_gb=50.0, reset_day=0))
         u = await d.create_user("A", _db.QUOTA_AUTO)
         await d.upsert_device("AA:AA:AA:AA:AA:01", "A", user_id=u.id)
-        await svc.open_period()
+        await svc.open_period()  # manual reset today (Aug 15): period_start only
+        assert (await d.get_bundle()).period_end == ""
         await d.update_user(u.id, daily_mode="spread")
         await d.set_setting("daily_quota_enabled", "1")
-        assert await svc.daily_state() == {}
+        # estimated cycle: Aug 15 + 30 days = Sep 14 -> 30 days left
+        st = (await svc.daily_state())[u.id]
+        allow = (await d.get_bundle()).allowances[u.id]
+        assert abs(st["cap_gb"] - allow / 30) < 0.01
+        plan = await svc.daily_schedule(u.id)
+        assert plan["error"] is None and plan["schedule"]
+        # well past the estimate: it rolls to the next cycle, never one-day cap
+        svc._clock = make_clock(_dt.datetime(2026, 10, 20, 12, tzinfo=TZ))
+        st = (await svc.daily_state())[u.id]
+        assert st["cap_gb"] < allow / 5
         await d.close()
     run(scenario())
+
+
+def test_estimated_cycle_end_rolls_forward():
+    from core import timeutil
+    d = _dt.date
+    assert timeutil.estimated_cycle_end("2026-08-15", d(2026, 8, 15)) == d(2026, 9, 14)
+    assert timeutil.estimated_cycle_end("2026-08-15", d(2026, 9, 14)) == d(2026, 10, 14)
+    assert timeutil.estimated_cycle_end("", d(2026, 8, 15)) is None
 
 
 def test_old_database_gets_daily_columns(tmp_path):

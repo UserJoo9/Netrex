@@ -967,6 +967,15 @@ def create_app(
         total_used_bytes = await database.get_period_usage_total()
         total_used = total_used_bytes / GB
         days_left = timeutil.days_remaining(_now(), bundle.effective_reset_day)
+        # No renewal date (manual period): estimate one from the last manual
+        # reset so the dashboard forecast is never empty.
+        if days_left >= 0 and bundle.period_end:
+            forecast_end, forecast_days_left, forecast_estimated = (
+                bundle.period_end, days_left, False)
+        else:
+            forecast_end, forecast_days_left = timeutil.estimated_period_end(
+                bundle.period_start, _now().date())
+            forecast_estimated = bool(forecast_end)
         return {
             "bundle_source": await database.get_setting("bundle_source", "config"),
             "bundle": {
@@ -979,6 +988,9 @@ def create_app(
                 "period_start": bundle.period_start,
                 "period_end": bundle.period_end,
                 "days_left": days_left,
+                "forecast_end": forecast_end,
+                "forecast_days_left": forecast_days_left,
+                "forecast_estimated": forecast_estimated,
                 "recharges": [_recharge_view(p) for p in packs],
             },
             "daily_enabled": daily_on,
