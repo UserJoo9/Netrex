@@ -16,6 +16,7 @@ Added:
 Fixed:
 - After reserving an IP for a device that was already connected, the Persons & Devices page could keep switching the device between its old and its new address. It now shows one address and stays on it.
 - The small text under the usage ring on Overview no longer spills outside the ring.
+- Since 0.6.1 the VPN could refuse to connect with "TUN interface quota-vpn is not up", even with a working config. The tunnel was up; the check only expected Linux to call it "up", while Linux reports a VPN tunnel as "unknown". The check now accepts that, so the VPN connects again. Reported by @Y3bs in #94.
 
 ## [0.6.1] — 2026-12-06
 
