@@ -201,6 +201,18 @@ class QuotaService:
             return _dt.datetime.now(self.tz)
         return _dt.datetime.now().astimezone()
 
+    @staticmethod
+    def _daily_period_end(bundle: _db.Bundle, today: _dt.date) -> _dt.date | None:
+        """Reset date the daily plan paces towards. With no renewal date
+        (manual period) it is the estimated cycle end counted from the last
+        manual reset, so spread mode keeps working."""
+        if bundle.period_end:
+            try:
+                return _dp.parse_day(bundle.period_end)
+            except ValueError:
+                pass
+        return timeutil.estimated_cycle_end(bundle.period_start, today)
+
     async def current_period_dates(self) -> tuple[str, str]:
         bundle = await self.db.get_bundle()
         return bundle.period_start, bundle.period_end
@@ -749,10 +761,7 @@ class QuotaService:
         now = self._now()
         today = now.date()
         today_s = today.isoformat()
-        try:
-            period_end = _dp.parse_day(bundle.period_end) if bundle.period_end else None
-        except ValueError:
-            period_end = None
+        period_end = self._daily_period_end(bundle, today)
         usage = await self.db.get_usage_before_and_on(bundle.period_start, today_s)
         devices = await self.db.list_devices()
         by_user: dict[int, list[_db.Device]] = {}
@@ -861,10 +870,7 @@ class QuotaService:
         bundle = await self.db.get_bundle()
         now = self._now()
         today = now.date()
-        try:
-            period_end = _dp.parse_day(bundle.period_end) if bundle.period_end else None
-        except ValueError:
-            period_end = None
+        period_end = self._daily_period_end(bundle, today)
         st = override or _dp.settings_from_user(user)
         if override is None:
             st.heavy = dict(user.daily_heavy or {})
@@ -877,7 +883,7 @@ class QuotaService:
             return {"error": None, "schedule": [], "cap_gb": 0.0,
                     "used_gb": round(used_today, 3), "allowance_gb": allowance}
         if st.mode == _dp.MODE_SPREAD and period_end is None:
-            err = "spread needs a billing period with an automatic reset day"
+            err = "spread needs a period start date"
         elif st.mode == _dp.MODE_FIXED and st.daily_gb <= 0:
             err = "daily GB must be greater than 0"
         elif allowance <= 0:

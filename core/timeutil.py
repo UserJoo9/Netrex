@@ -116,3 +116,21 @@ def estimated_period_end(period_start: str, today: _dt.date,
     end = start + _dt.timedelta(days=days)
     return end.isoformat(), max((end - today).days, 0)
 
+
+def estimated_cycle_end(period_start: str, today: _dt.date,
+                        days: int = ESTIMATED_CYCLE_DAYS) -> _dt.date | None:
+    """Next estimated renewal date (first day of the next cycle), for pacing.
+
+    Like :func:`estimated_period_end`, but when the manual period has already
+    run past ``days`` the estimate rolls forward by whole cycles, so it is
+    always after ``today`` (a daily plan never collapses into one last day).
+    ``None`` when there is no valid start date.
+    """
+    try:
+        end = _dt.date.fromisoformat(period_start) + _dt.timedelta(days=days)
+    except (TypeError, ValueError):
+        return None
+    while end <= today:
+        end += _dt.timedelta(days=days)
+    return end
+

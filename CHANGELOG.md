@@ -9,7 +9,7 @@ match it. Release notes are composed from a version's section below.)_
 ## [Unreleased]
 
 ### Changed
-- **The usage forecast no longer goes blank when no renewal date is set.** If you leave the renewal day empty (manual mode), the dashboard now counts a 30-day cycle from the day of your last manual reset and uses it for "Projected at renewal", the days left, and the pace advice (comfortable, running out, or needs an extra bundle). It is clearly marked as an estimate, in English and Arabic.
+- **The usage forecast no longer goes blank when no renewal date is set.** If you leave the renewal day empty (manual mode), the dashboard now counts a 30-day cycle from the day of your last manual reset and uses it for "Projected at renewal", the days left, and the pace advice (comfortable, running out, or needs an extra bundle). It is clearly marked as an estimate, in English and Arabic. The daily "split what is left over the days" mode works in this case too, pacing towards the same estimated renewal.
 
 ## [0.6.2] — 2026-12-08
 
