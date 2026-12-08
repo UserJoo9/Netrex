@@ -244,6 +244,33 @@ class PasswordUpdate(BaseModel):
     new: str = Field(..., min_length=12)
 
 
+ADMIN_NAME_MAX = 32
+
+
+def clean_admin_name(value: str) -> str:
+    """Normalise the admin's display name: trimmed, inner whitespace collapsed,
+    at most ADMIN_NAME_MAX characters, no control characters or ``<``/``>``.
+    Empty string = reset to the built-in default ("Admin")."""
+    name = " ".join(str(value).split())
+    if len(name) > ADMIN_NAME_MAX:
+        raise ValueError(f"name too long (max {ADMIN_NAME_MAX} characters)")
+    if any(ord(c) < 32 or ord(c) == 127 or c in "<>" for c in name):
+        raise ValueError("name contains invalid characters")
+    return name
+
+
+class ProfileUpdate(BaseModel):
+    """Dashboard display name of the admin (NOT the sign-in credential: the
+    panel signs in with the password alone)."""
+
+    display_name: str = ""
+
+    @field_validator("display_name")
+    @classmethod
+    def _clean(cls, v: str) -> str:
+        return clean_admin_name(v)
+
+
 class SetupComplete(BaseModel):
     """First-run welcome panel submission.
 

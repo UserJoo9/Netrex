@@ -3830,3 +3830,28 @@ def test_history_delete_validation(client):
                   json={"period": "all"}).status_code == 404
     assert c.post("/api/users/999999/history/delete",
                   json={"period": "all"}).status_code == 404
+
+
+def test_admin_display_name_roundtrip_and_validation(client):
+    """The sidebar name is display-only: stored in settings, shown in the
+    dashboard payload, normalised, and an empty value resets it. The sign-in
+    password is unaffected."""
+    c, db, _ = client
+    assert c.post("/api/profile", json={"display_name": "x"}).status_code == 401
+    _login(c)
+    assert c.get("/api/dashboard").json()["admin_name"] == ""
+    r = c.post("/api/profile", json={"display_name": "  Youssef   Ahmed "})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"display_name": "Youssef Ahmed"}
+    assert c.get("/api/dashboard").json()["admin_name"] == "Youssef Ahmed"
+    assert _get_loop().run_until_complete(
+        db.get_setting("admin_display_name", "")) == "Youssef Ahmed"
+    # Arabic is fine; markup, control chars and over-long names are rejected.
+    assert c.post("/api/profile", json={"display_name": "يوسف"}).status_code == 200
+    for bad in ("<script>alert(1)</script>", "a\x00b", "x" * 33):
+        assert c.post("/api/profile", json={"display_name": bad}).status_code == 422
+    assert c.get("/api/dashboard").json()["admin_name"] == "يوسف"
+    # Reset to default, and the session / password still work.
+    assert c.post("/api/profile", json={"display_name": ""}).status_code == 200
+    assert c.get("/api/dashboard").json()["admin_name"] == ""
+    assert c.get("/api/me").json() == {"authenticated": True}

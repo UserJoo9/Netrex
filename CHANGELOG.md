@@ -10,6 +10,7 @@ match it. Release notes are composed from a version's section below.)_
 
 Added:
 - **Tags for unlimited and VPN-exempt people and devices.** On the Persons & Devices page, a person or device with unlimited usage now shows an **Unlimited** tag, and one exempted from VPN sharing shows a **Skips VPN share** tag. A person who has such a device inside gets **Has an unlimited device** / **Has a device that skips VPN share**, and when you expand the person you can see which devices carry the tag.
+- **Change the admin name shown in the sidebar.** The user chip at the bottom of the sidebar no longer says "Admin" for good: open System, Account, Display name and type any name (up to 32 characters). The round picture shows its first letter, and an empty name goes back to "Admin". This is only the name shown in the dashboard; you still sign in with the same password.
 
 Changed:
 - **The usage forecast no longer goes blank when no renewal date is set.** If you leave the renewal day empty (manual mode), the dashboard now counts a 30-day cycle from the day of your last manual reset and uses it for "Projected at renewal", the days left, and the pace advice (comfortable, running out, or needs an extra bundle). It is clearly marked as an estimate, in English and Arabic. The daily "split what is left over the days" mode works in this case too, pacing towards the same estimated renewal.
