@@ -473,3 +473,13 @@ def test_clear_history_dialog_two_step_and_wired():
     for key in ("ch.title", "ch.open", "ch.confirm", "ch.quota.note",
                 "ch.p.24h", "ch.p.7d", "ch.p.30d", "ch.p.custom", "ch.p.all"):
         assert key in en and key in ar, key
+
+
+def test_sidebar_wordmark_hugs_logo_in_rtl():
+    """The wordmark must not stretch (flex:1 + direction:ltr pushed it to the far
+    left of the header in Arabic); the collapse button takes the free space instead."""
+    css = (UI / "css" / "layout.css").read_text(encoding="utf-8")
+    wm = re.search(r"^\.wm\{([^}]*)\}", css, re.M).group(1)
+    assert "flex:1" not in wm.replace(" ", "")
+    btn = re.search(r"^\.collapse-btn\{([^}]*)\}", css, re.M).group(1)
+    assert "margin-inline-start:auto" in btn.replace(" ", "")
