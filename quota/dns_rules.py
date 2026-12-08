@@ -341,7 +341,7 @@ def fetch_url(url: str, timeout: float = 45.0) -> str:
     """Best-effort fetch of a preset source. Raises on failure — the caller
     decides whether that should keep a previously cached list."""
     _assert_safe_preset_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "QuotaManager"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Netrex"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         return resp.read().decode("utf-8", errors="replace")
 

@@ -189,7 +189,7 @@ def _fetch_json(url: str, timeout: float = 30.0) -> dict[str, Any]:
     """Fetch + parse a JSON document (the GitHub API). Raises on failure."""
     _assert_safe_github_url(url)
     req = urllib.request.Request(
-        url, headers={"User-Agent": "QuotaManager",
+        url, headers={"User-Agent": "Netrex",
                       "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         return json.load(resp)
@@ -198,7 +198,7 @@ def _fetch_json(url: str, timeout: float = 30.0) -> dict[str, Any]:
 def _fetch_text(url: str, timeout: float = 30.0) -> str:
     """Fetch a UTF-8 text document (raw CHANGELOG.md). Raises on failure."""
     _assert_safe_github_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "QuotaManager"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Netrex"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         return resp.read().decode("utf-8", errors="replace")
 
@@ -206,7 +206,7 @@ def _fetch_text(url: str, timeout: float = 30.0) -> str:
 def _download(url: str, dest: str, timeout: float = 120.0) -> None:
     """Download a release asset (.deb) to ``dest``. Raises on failure."""
     _assert_safe_github_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "QuotaManager"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Netrex"})
     with urllib.request.urlopen(req, timeout=timeout) as resp, \
             open(dest, "wb") as fh:  # noqa: S310
         while True:
