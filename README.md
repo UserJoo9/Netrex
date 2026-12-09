@@ -159,6 +159,15 @@ sudo nft list counters | grep -A2 q_up_192_168_2   # bytes grow while a phone br
 
 The card is found automatically (the one holding `192.168.2.1`), so a different name such as `ens34` is fine. After changing the VM's network, restart with `sudo systemctl restart quota-gateway`.
 
+**Devices have no internet for 2-3 minutes after the VM or the computer restarts?** The service is up, but the bridge on the Windows side takes a while to come back. These VMware settings fix or reduce it:
+
+1. **Virtual Network Editor** (run as Administrator): set `VMnet0` to **Bridged to** your Ethernet adapter by name, not "Automatic".
+2. Still in the editor, or in the adapter properties on Windows: untick **VMware Bridge Protocol** on Wi-Fi, Bluetooth, TAP and any other virtual adapter. Keep it only on the wired adapter.
+3. On the physical Ethernet adapter (Device Manager → Advanced / Power Management): disable **Energy-Efficient Ethernet** and **Green Ethernet**, and untick **Allow the computer to turn off this device to save power**.
+4. Disable Windows **Fast Startup** (Power Options → Choose what the power buttons do), so a shutdown is a real shutdown.
+5. In the VM settings → Network Adapter → Configure Adapters/Advanced, untick **Replicate physical network connection state**.
+6. Check the link negotiates **1 Gbps**. A 100 Mbps link on a gigabit adapter usually means a bad cable or port.
+
 Great for trying Netrex before buying anything.
 
 ### Old Android phone (rooted)
