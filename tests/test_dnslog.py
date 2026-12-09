@@ -268,6 +268,218 @@ def test_tailer_tolerates_missing_log_file(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 9a: tailer hardening — a bad line / a non-OSError must never kill the poll
+# thread, a dead tailer must be restartable, and health must be observable.
+# (RED: these fail on the base — the thread dies silently, start() early-
+# returns on a dead thread, and there is no health() at all.)
+# ---------------------------------------------------------------------------
+
+def _poison_raising(monkeypatch, original):
+    """record_dns_reply that raises ValueError on lines naming poison.com."""
+    def _raising(line):
+        if "poison.com" in line:
+            raise ValueError("boom: poison line")
+        return original(line)
+    monkeypatch.setattr("quota.dnslog.record_dns_reply", _raising)
+
+
+def test_tailer_survives_non_oserror_in_read_pass(tmp_path, monkeypatch):
+    """A non-OSError inside the tailer (record_dns_reply raising) is logged +
+    counted and the thread KEEPS POLLING — a later good line is still queued."""
+    import quota.dnslog as _dnslog_mod
+    _poison_raising(monkeypatch, _dnslog_mod.record_dns_reply)
+    logf = tmp_path / "q.log"
+    logf.write_bytes(b"")  # start empty (tail semantics)
+    t = DnslogTailer(str(logf))
+    try:
+        t.start()
+        t._stop.wait(t.POLL_INTERVAL * 2)
+        with open(logf, "a", encoding="utf-8") as fh:
+            fh.write("query[A] poison.com from 192.168.2.100\n"
+                     "query[A] good.com from 192.168.2.100\n")
+        t._stop.wait(t.POLL_INTERVAL * 4)
+        assert t.running is True, "tailer thread died on a non-OSError"
+        evs = t.drain_events()
+        assert [e.domain for e in evs] == ["good.com"]
+        h = t.health()
+        assert h["running"] is True
+        assert h["error_count"] >= 1
+        assert h["last_error"] and "ValueError" in h["last_error"]
+        assert h["last_pass_at"] is not None
+    finally:
+        t.stop()
+
+
+def test_tailer_skips_poison_line_and_continues_pass(tmp_path, monkeypatch):
+    """One poison line among good lines: good lines queued, poison logged,
+    the pass completes (no exception escapes _read_pass)."""
+    import quota.dnslog as _dnslog_mod
+    _poison_raising(monkeypatch, _dnslog_mod.record_dns_reply)
+    logf = tmp_path / "q.log"
+    _write(logf, "query[A] one.com from 192.168.2.100\n"
+                 "query[A] poison.com from 192.168.2.100\n"
+                 "query[A] two.com from 192.168.2.100\n")
+    resume = {"inode": os.stat(logf).st_ino, "offset": 0}
+    t = DnslogTailer(str(logf), resume=resume)
+    try:
+        t._read_pass()  # must not raise
+        assert [e.domain for e in t.drain_events()] == ["one.com", "two.com"]
+        assert t.health()["error_count"] == 1
+    finally:
+        t.stop()
+
+
+def test_tailer_restartable_after_thread_exit(tmp_path, monkeypatch):
+    """A dead tailer restarts: start() after the thread has exited (without a
+    stop()) actually starts a NEW live thread (today it early-returns).
+
+    The kill is a BaseException escaping the guarded regions (per-line and
+    per-pass catches handle Exception; only something outside them — or a
+    BaseException — can still take the thread down), which is exactly the
+    'thread died on its own' state start() must recover from."""
+    import time as _time
+    import quota.dnslog as _dnslog_mod
+    logf = tmp_path / "q.log"
+    _write(logf, "query[A] poison.com from 192.168.2.100\n")
+    resume = {"inode": os.stat(logf).st_ino, "offset": 0}
+    # a BaseException in record_dns_reply escapes every guard and kills the
+    # thread (an Exception would be caught per-line and the thread survives)
+    def _always_raise(line):
+        raise KeyboardInterrupt("boom: poison line")
+    monkeypatch.setattr("quota.dnslog.record_dns_reply", _always_raise)
+    t = DnslogTailer(str(logf), resume=resume)
+    try:
+        t.start()
+        deadline = _time.monotonic() + 5
+        while t._thread is not None and t._thread.is_alive() \
+                and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert t._thread is not None and not t._thread.is_alive(), \
+            "setup failed: thread did not die on the poison line"
+        assert t.running is False
+        # the poison is gone: restore the real recorder, then restart
+        monkeypatch.setattr("quota.dnslog.record_dns_reply",
+                            _dnslog_mod.record_dns_reply)
+        t.start()
+        t._stop.wait(t.POLL_INTERVAL * 3)
+        assert t.running is True, "start() did not restart a dead tailer"
+        assert t._thread is not None and t._thread.is_alive()
+    finally:
+        t.stop()
+
+
+def test_tailer_health_reports_running_and_last_error(tmp_path, monkeypatch):
+    """health() reports running / last_error / last_pass_at / error_count /
+    queue_depth after a handled error — the state the dashboard exposes."""
+    import quota.dnslog as _dnslog_mod
+    _poison_raising(monkeypatch, _dnslog_mod.record_dns_reply)
+    logf = tmp_path / "q.log"
+    logf.write_bytes(b"")
+    t = DnslogTailer(str(logf))
+    try:
+        t.start()
+        t._stop.wait(t.POLL_INTERVAL * 2)
+        with open(logf, "a", encoding="utf-8") as fh:
+            fh.write("query[A] poison.com from 192.168.2.100\n")
+        t._stop.wait(t.POLL_INTERVAL * 4)
+        h = t.health()
+        assert h["running"] is True
+        assert h["error_count"] >= 1
+        assert h["last_error"] and "ValueError" in h["last_error"]
+        assert h["last_pass_at"] is not None
+        assert isinstance(h["queue_depth"], int) and h["queue_depth"] >= 0
+    finally:
+        t.stop()
+
+
+# ---------------------------------------------------------------------------
+# Maintainer review fixes (2026-12-04, UserJoo9 on PR #81):
+# (2) bad-line log.exception is unbounded — count + summary every N=100 lines.
+# (RED: these fail on the rebased base — every bad line logs a full traceback.)
+# ---------------------------------------------------------------------------
+
+def test_bad_line_logging_is_bounded(tmp_path, monkeypatch, caplog):
+    """250 bad lines in one pass: every bad line is still COUNTED, the good
+    lines still queue — but the journal gets 1 full traceback + summaries at
+    100 / 200 + one end-of-pass summary, not 250 tracebacks."""
+    import logging
+
+    import quota.dnslog as _dnslog_mod
+
+    original = _dnslog_mod.record_dns_reply
+
+    def _raising(line):
+        if "bad" in line:
+            raise ValueError("boom: corrupt line")
+        return original(line)
+
+    monkeypatch.setattr("quota.dnslog.record_dns_reply", _raising)
+    logf = tmp_path / "q.log"
+    _write(logf, "".join(
+        f"query[A] bad{i}.com from 192.168.2.100\n" for i in range(250))
+        + "query[A] good.com from 192.168.2.100\n")
+    resume = {"inode": os.stat(logf).st_ino, "offset": 0}
+    t = DnslogTailer(str(logf), resume=resume)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="quota.dnslog"):
+            t._read_pass()  # must not raise
+        assert [e.domain for e in t.drain_events()] == ["good.com"]
+        assert t.health()["error_count"] == 250, \
+            "every bad line must still be counted"
+        recs = [r for r in caplog.records if r.name == "quota.dnslog"]
+        tracebacks = [r for r in recs if r.levelno == logging.ERROR]
+        assert len(tracebacks) == 1, \
+            f"expected exactly 1 full traceback, got {len(tracebacks)}"
+        summaries = [r for r in recs if r.levelno == logging.WARNING
+                     and "skipped" in r.getMessage()]
+        assert len(summaries) == 3, \
+            f"expected summaries at 100/200/final, got {len(summaries)}"
+        assert "250" in summaries[-1].getMessage(), \
+            "the final summary must carry the pass total"
+    finally:
+        t.stop()
+
+
+def test_bad_line_logging_small_pass_logs_one_summary(tmp_path, monkeypatch,
+                                                     caplog):
+    """3 bad lines: 1 full traceback (first line) + 1 end-of-pass summary —
+    no per-line spam even for a small pass."""
+    import logging
+
+    import quota.dnslog as _dnslog_mod
+
+    original = _dnslog_mod.record_dns_reply
+
+    def _raising(line):
+        if "bad" in line:
+            raise ValueError("boom: corrupt line")
+        return original(line)
+
+    monkeypatch.setattr("quota.dnslog.record_dns_reply", _raising)
+    logf = tmp_path / "q.log"
+    _write(logf, "query[A] bad1.com from 192.168.2.100\n"
+                 "query[A] bad2.com from 192.168.2.100\n"
+                 "query[A] bad3.com from 192.168.2.100\n"
+                 "query[A] good.com from 192.168.2.100\n")
+    resume = {"inode": os.stat(logf).st_ino, "offset": 0}
+    t = DnslogTailer(str(logf), resume=resume)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="quota.dnslog"):
+            t._read_pass()
+        assert [e.domain for e in t.drain_events()] == ["good.com"]
+        assert t.health()["error_count"] == 3
+        recs = [r for r in caplog.records if r.name == "quota.dnslog"]
+        assert len([r for r in recs if r.levelno == logging.ERROR]) == 1
+        summaries = [r for r in recs if r.levelno == logging.WARNING
+                     and "skipped" in r.getMessage()]
+        assert len(summaries) == 1, \
+            f"expected exactly 1 end-of-pass summary, got {len(summaries)}"
+        assert "3" in summaries[0].getMessage()
+    finally:
+        t.stop()
+
+
+# ---------------------------------------------------------------------------
 # DB layer
 # ---------------------------------------------------------------------------
 

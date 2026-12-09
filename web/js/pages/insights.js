@@ -3,6 +3,7 @@ import { t, num, iso } from "../core/i18n.js";
 import { api } from "../core/api.js";
 import { chip, devIcon, fmtBps } from "../components/ui.js";
 import { toast } from "../components/toast.js";
+import { openClearHistory } from "../components/clearHistory.js";
 
 const st = { device: "all", win: 24, tab: "live", hist: null, an: null, live: null, key: "", loading: false, failAt: 0, at: 0, liveAt: 0, liveBusy: false, timer: null, err: "" };
 const WINDOWS = [[1, "1h"], [6, "6h"], [24, "24h"], [72, "3d"], [168, "7d"], [336, "14d"]];
@@ -66,6 +67,30 @@ async function quick(ctx, domain, action, scope) {
 }
 const badge = (s) => chip(s === "blocked" ? "danger" : s === "allowed" ? "ok" : s === "redirected" ? "accent" : "", t("ins.st." + (s || "none")));
 
+// DNS-history writer health (9a): the dashboard snapshot carries
+// gateway.dnslog {enabled, running, last_write_at, ...}. The writer used to
+// go silently dead for hours while the page showed an empty history as if it
+// were truth — now a stale/dead writer gets a warn banner instead. Never on
+// the healthy path: unknown (no dnslog in the payload), disabled, running
+// with a fresh write, or running with no write yet and no error (fresh boot)
+// all render nothing.
+const fill = (s, o) => s.replace(/\{(\w+)\}/g, (_, k) => o[k]);
+const dnsAge = (isoTs) => {
+  const mins = Math.max(0, Math.round((Date.now() - Date.parse(isoTs)) / 60000));
+  if (mins < 60) return `${num(mins, 0)} ${t("sc.min")}`;
+  return `${num(Math.floor(mins / 60), 0)}h ${num(mins % 60, 0)} ${t("sc.min")}`;
+};
+const dnsClock = (isoTs) => String(isoTs).slice(11, 16); // server-local HH:MM
+const dnsStale = (dl) => {
+  if (!dl || !dl.enabled) return false;
+  if (!dl.running) return true;
+  if (dl.last_write_at) return Date.now() - Date.parse(dl.last_write_at) > 300000;
+  return Boolean(dl.last_error); // never wrote, but a write already failed
+};
+const dnsBanner = (dl) => dnsStale(dl) ? h("div", { class: "warnbox" },
+  h("div", {}, fill(t("ins.dns.stale"), { x: dl.last_write_at ? dnsAge(dl.last_write_at) : t("ins.dns.never") })),
+  dl.last_write_at ? h("div", { class: "sub" }, fill(t("ins.dns.lastwrite"), { x: dnsClock(dl.last_write_at) })) : null) : null;
+
 function domainsView(ctx, hist) {
   const total = hist.total_queries || 0, specific = st.device !== "all";
   const hours = new Map();
@@ -117,7 +142,9 @@ export default function insights(ctx) {
   }
   return h("div", { class: "page" },
     h("div", { class: "toolbar" }, h("div", { class: "field", style: { margin: 0, "min-width": "220px" } }, sel), st.tab === "live" ? null : h("div", { class: "field", style: { margin: 0 } }, win),
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => { if (st.tab === "live") loadLive(ctx); else loadHist(ctx, true); } }, icon("bolt", 15), t("ins.refresh"))),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => { if (st.tab === "live") loadLive(ctx); else loadHist(ctx, true); } }, icon("bolt", 15), t("ins.refresh")),
+      st.device !== "all" ? h("button", { type: "button", class: "btn danger sm", onclick: () => { const x = devices.find((v) => String(v.id) === st.device); openClearHistory({ kind: "device", id: +st.device, name: x ? x.label : "", onDone: () => loadHist(ctx, true) }); } }, t("ch.open")) : null),
     h("div", { class: "tabs", role: "tablist" }, tabs.map((k) => h("button", { type: "button", role: "tab", class: st.tab === k ? "on" : "", "aria-selected": String(st.tab === k), onclick: () => { st.tab = k; ctx.touch(); } }, t("ins.tab." + k)))),
+    dnsBanner(d?.gateway?.dnslog),
     body);
 }

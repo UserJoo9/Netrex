@@ -42,7 +42,7 @@ export default function network(ctx) {
   const st = (live.status && live.status.state) || "";
   const sp = d?.shaping, rebuilding = !!(sp && sp.available && !sp.applied), vpnOn = st === "on" || st === "connected" || st === "active";
   const capped = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name }))).filter((x) => x.limit_down_mbps || x.limit_up_mbps);
-  const stChip = st ? chip(st === "connected" || st === "active" ? "ok" : st === "error" ? "danger" : "", st) : null;
+  const stChip = st ? chip(st === "connected" || st === "active" ? "ok" : st === "error" ? "danger" : "", vpnOn ? `${st} · ${t("n.share.v6chip")}` : st) : null;
 
   function leaseDialog() {
     const devs = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name })));
@@ -55,10 +55,13 @@ export default function network(ctx) {
       content: [f(t("n.lease.mac"), mac), list, h("div", { class: "form-row" }, f(t("n.lease.ip"), ip), f(t("n.lease.ip6"), ip6)), f(t("n.lease.host"), host)],
       onSubmit: async () => { await api.post("/api/network/static-leases", { mac: mac.value.trim(), ip: ip.value.trim(), ip6: ip6.value.trim(), hostname: host.value.trim() }); await load(ctx, true); toast(t("n.saved")); return true; } });
   }
+  // One row per reserved IP (a device may hold several): delete only that IP.
   const delLease = (l) => h("button", { type: "button", class: "btn danger sm", onclick: async (ev) => {
-    if (armedDel !== l.mac) { armedDel = l.mac; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { if (armedDel === l.mac) armedDel = null; }, 4000); return; }
-    armedDel = null; await run(() => api.del(`/api/network/static-leases/${encodeURIComponent(l.mac)}`), t("dr.done"))();
+    const key = `${l.mac}|${l.ip}`;
+    if (armedDel !== key) { armedDel = key; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { if (armedDel === key) armedDel = null; }, 4000); return; }
+    armedDel = null; await run(() => api.del(`/api/network/static-leases/${encodeURIComponent(l.mac)}?ip=${encodeURIComponent(l.ip)}`), t("dr.done"))();
   } }, icon("x", 15));
+  const leaseCount = net.leases.reduce((m, l) => m.set(l.mac, (m.get(l.mac) || 0) + 1), new Map());
 
 
   const MAC = /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
@@ -144,6 +147,9 @@ export default function network(ctx) {
     h("section", { class: "card c7" },
       h("header", { class: "card-h" }, h("h3", {}, t("n.shape")), sw(c.enabled, t("n.enabled"), run(() => post({ enabled: !c.enabled })))),
       h("p", { class: "sub", style: { "margin-bottom": "14px" } }, t("n.shape.d")),
+      // Speed caps (per person / device) only take effect with shaping ON and
+      // a line speed set — say so when caps exist but cannot apply (#87).
+      capped.length && sp && sp.idle_reason ? h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, t(sp.idle_reason === "off" ? "n.shape.idle.off" : "n.shape.idle.line")) : null,
       h("div", { class: "form-row" }, field(t("n.down"), "total_down_mbps"), field(t("n.up"), "total_up_mbps")),
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("n.lan"), "lan_rate_mbps", t("n.lan.h")), field(t("n.vpnpct"), "vpn_pct", t("n.vpnpct.h"))),
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("n.vpndown"), "vpn_down_mbps"), field(t("n.vpnup"), "vpn_up_mbps")),
@@ -151,6 +157,9 @@ export default function network(ctx) {
     h("section", { class: "card c5" },
       h("header", { class: "card-h" }, h("h3", {}, t("nav.vpn")), stChip),
       row(t("n.share"), t("n.share.d"), vs.enabled, run(() => post({ vpn_share: !vs.enabled }))),
+      // P0-4 (b): the share is IPv4-only — say so under the switch whenever
+      // it is on, so "ON" is never read as "everything is hidden".
+      vs.enabled ? h("div", { class: "warnbox" }, t("n.share.v6warn"), h("div", { style: { "margin-top": "4px" } }, t("n.share.v6warn.d"))) : null,
       vs.interface ? h("div", { class: "kv", style: { margin: "6px 0 10px" } }, h("div", {}, h("span", { class: "k" }, t("n.share.iface")), h("span", { class: "v mono" }, vs.interface))) : null,
       h("div", { style: { "border-top": "1px solid var(--line)" } }, row(t("n.rand"), t("n.rand.d"), c.decline_random_macs, run(() => post({ decline_random_macs: !c.decline_random_macs }))),
         !c.decline_random_macs ? h("button", { type: "button", class: "btn ghost sm", onclick: run(() => post({ decline_random_macs: true, decline_random_macs_existing: true })) }, t("n.rand.old")) : null)),
@@ -160,7 +169,9 @@ export default function network(ctx) {
         h("div", {}, h("span", { class: "k" }, t("n.st.down")), h("span", { class: "v" }, c.total_down_mbps ? `${num(c.total_down_mbps, 0)} ${t("unit.mbps")}` : "—")),
         h("div", {}, h("span", { class: "k" }, t("n.st.up")), h("span", { class: "v" }, c.total_up_mbps ? `${num(c.total_up_mbps, 0)} ${t("unit.mbps")}` : "—")),
         h("div", {}, h("span", { class: "k" }, t("n.st.lan")), h("span", { class: "v" }, `${num(c.lan_rate_mbps || 1000, 0)} ${t("unit.mbps")}`)),
-        h("div", {}, h("span", { class: "k" }, t("n.st.vpn")), h("span", { class: "v" }, vpnOn ? `${t("n.st.on")} · ${(live.status && live.status.interface) || vs.interface || ""}` : t("n.st.off"))),
+        // P0-4 (b): never a bare "On" — the short warning (which opens with
+        // "IPv4 only") qualifies the state inline, with the tunnel iface.
+        h("div", {}, h("span", { class: "k" }, t("n.st.vpn")), h("span", { class: "v" }, vpnOn ? `${t("n.st.on")} (${t("n.share.v6warn")}) · ${(live.status && live.status.interface) || vs.interface || ""}` : t("n.st.off"))),
         h("div", {}, h("span", { class: "k" }, t("n.st.caps")), h("span", { class: "v" }, num(capped.length, 0)))),
       capped.length ? h("div", { style: { "margin-top": "10px" } }, capped.slice(0, 30).map((x) => h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } }, h("span", { class: "d-ic" }, icon("laptop", 16)), h("div", { class: "c-name" }, x.name || iso(x.mac), h("span", { class: "mono" }, x.owner)), h("span", { class: "sub" }, `↓${x.limit_down_mbps || "∞"} ↑${x.limit_up_mbps || "∞"}`)))) : h("div", { class: "empty", style: { "margin-top": "8px" } }, t("n.st.nocaps"))),
     h("section", { class: "card c12" },
@@ -177,6 +188,6 @@ export default function network(ctx) {
       net.leases.length ? h("div", {}, net.leases.map((l) => h("div", { class: "crow", style: { "grid-template-columns": "36px minmax(140px,1fr) minmax(160px,1.2fr) auto" } },
         h("span", { class: "d-ic" }, icon("network", 16)),
         h("div", { class: "c-name" }, l.device_name || l.hostname || iso(l.mac), h("span", { class: "mono" }, iso(l.mac))),
-        h("div", { class: "c-name" }, h("span", { class: "mono", style: { color: "var(--text)" } }, iso(l.ip)), l.ip6 ? h("span", { class: "mono" }, iso(l.ip6)) : null), delLease(l))))
+        h("div", { class: "c-name" }, h("span", { class: "mono", style: { color: "var(--text)" } }, iso(l.ip), leaseCount.get(l.mac) > 1 ? h("span", { style: { "margin-inline-start": "8px" } }, chip(l.primary ? "ok" : "", t(l.primary ? "n.lease.primary" : "n.lease.extra"))) : null), l.ip6 ? h("span", { class: "mono" }, iso(l.ip6)) : null), delLease(l))))
         : h("div", { class: "empty" }, t("n.leases.none")))));
 }

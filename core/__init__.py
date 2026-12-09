@@ -1,1 +1,1 @@
-"""Shared/core utilities for Quota Manager (config, logging, time math)."""
+"""Shared/core utilities for Netrex (config, logging, time math)."""

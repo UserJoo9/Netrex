@@ -239,3 +239,259 @@ def test_passkey_ui_is_wired_and_degrades_without_the_server_feature():
     assert "signInWithPasskey" in main and "hasLocalPasskey()" in main
     # a rejected passkey is a failed login, not an expired session
     assert '!path.startsWith("/api/passkeys/login")' in (web / "core" / "api.js").read_text(encoding="utf-8")
+
+
+def test_insights_dns_stale_banner_keys_exist():
+    """The Insights stale-writer banner keys exist in BOTH locales (the
+    banner text names the problem + the last-write time via {x})."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("ins.dns.stale", "ins.dns.never", "ins.dns.lastwrite"):
+        assert key in en, f"{key} missing in en"
+        assert key in ar, f"{key} missing in ar"
+    assert "{x}" in (UI / "js" / "i18n" / "en.js").read_text(encoding="utf-8")
+
+
+def test_insights_page_renders_dns_stale_banner():
+    """insights.js reads the dashboard gateway.dnslog health and renders a
+    warn banner (existing .warnbox class only) on the history page."""
+    page = (UI / "js" / "pages" / "insights.js").read_text(encoding="utf-8")
+    assert "gateway" in page and "dnslog" in page
+    assert 't("ins.dns.stale")' in page
+    assert 'class: "warnbox"' in page
+    assert ".warnbox{" in (UI / "css" / "components.css").read_text(
+        encoding="utf-8")
+
+
+def test_routing_pill_keys_exist():
+    """8a: the routing-card note keys exist in both locales and vpn.js
+    renders the pill from the server-side effective field."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("vpn.routing.note.off", "vpn.routing.note.shareoff"):
+        assert key in en, f"missing in en: {key}"
+        assert key in ar, f"missing in ar: {key}"
+    page = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
+    assert "route_vpn_effective" in page
+    assert 't("vpn.routing.note.off")' in page
+    assert 't("vpn.routing.note.shareoff")' in page
+
+
+def test_vpn_poll_and_act_refresh_routing():
+    """8a follow-up: the 3 s poll AND the connect/disconnect handler both
+    reload routing, so the pills + note track a VPN state change while the
+    page is open. Before this fix the poll refreshed only status + logs and
+    act() refreshed only status + nodes + logs, so after a disconnect the
+    hero said "disconnected" while the pills still said "Via VPN"."""
+    page = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
+    poll = re.search(
+        r"function ensurePolling.*?Promise\.allSettled\(\[(.*?)\]\)", page, re.S
+    )
+    assert poll, "ensurePolling refresh not found in vpn.js"
+    assert "loadRouting" in poll.group(1), (
+        "ensurePolling must reload routing so pills refresh within one poll"
+    )
+    act = re.search(
+        r"async function act.*?Promise\.allSettled\(\[(.*?)\]\)", page, re.S
+    )
+    assert act, "act() refresh not found in vpn.js"
+    assert "loadRouting" in act.group(1), (
+        "act() must reload routing so hero connect/disconnect flips pills at once"
+    )
+
+
+def test_overview_disambiguated_average_keys_exist():
+    """1a AC1.2: the two "Daily average" labels no longer share identical
+    words — each carries its own window qualifier, in BOTH locales."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("ov.avg.period", "ov.chart.avg30"):
+        assert key in en, f"missing in en: {key}"
+        assert key in ar, f"missing in ar: {key}"
+    en_txt = (UI / "js" / "i18n" / "en.js").read_text(encoding="utf-8")
+    ar_txt = (UI / "js" / "i18n" / "ar.js").read_text(encoding="utf-8")
+    assert "Daily average · this period" in en_txt
+    assert "Daily average · last 30 days" in en_txt
+    assert "المتوسط اليومي · هذه الفترة" in ar_txt
+    assert "المتوسط اليومي · آخر 30 يوم" in ar_txt
+
+
+def test_overview_hero_used_number_carries_its_window():
+    """1a AC1.1: the hero gauge sub wires the existing-but-unused ov.used
+    key + the period start date, so the used number states its window.
+    The chip (resets/since) is untouched — this checks the g-sub line."""
+    en, ar = _keys("en"), _keys("ar")
+    assert "ov.used" in en and "ov.used" in ar
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    hero = page[page.index("function hero"):page.index("function yLabels")]
+    gsub = next(line for line in hero.splitlines() if '"g-sub"' in line)
+    # The window label + start date used to sit inside the ring too and
+    # overflowed it; they now live in the g-cap caption right under the ring.
+    gcap = next(line for line in hero.splitlines() if '"g-cap"' in line)
+    assert 't("ov.used")' in gcap, "g-cap must label the used number's window"
+    assert "b.period_start" in gcap, "g-cap must carry the period start date"
+    # F1 (reviewer NO-GO fix): the old "X of Y" total segment is the only
+    # explicit bundle-total statement on Overview — it must survive
+    # alongside the window, so the total cannot silently disappear again.
+    assert 't("ov.of")' in gsub, "g-sub must keep the bundle total ('X of Y')"
+    assert "b.total_gb" in gsub, "g-sub must render the bundle total"
+
+
+def test_overview_hero_average_is_period_labelled_two_decimals():
+    """1a AC1.2/AC1.3 (hero): the hero average uses the disambiguated
+    period key and renders with 2 decimals."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    hero = page[page.index("function hero"):page.index("function yLabels")]
+    assert 't("ov.avg.period")' in hero
+    assert "num(avg, 2)" in hero
+
+
+def test_overview_chart_sumrow_names_series_and_avg_two_decimals():
+    """1a AC1.3/AC1.4/AC1.5 (chart): the days-tab sumrow keeps the
+    "Last 30 days" total, relabels the average with the 30-day key at
+    2 decimals, and names the WAN/LAN series it totals."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    days = page[page.index('chartTab === "days"'):]
+    sumrow = days[days.index('"sumrow"'):days.index('class: "chart"')]
+    assert 't("ov.chart.total30")' in sumrow, "total keeps its Last 30 days label"
+    assert 't("ov.chart.avg30")' in sumrow
+    assert "num(total / dd.length, 2)" in sumrow
+    assert '"ov.net.wan"' in sumrow and '"ov.net.lan"' in sumrow
+
+def test_firewall_ipv6_error_mapping_and_quarantine_notice():
+    """P0-1 UI: the security page maps the structured server 422
+    ({code, field, value}) to a translated message instead of showing raw
+    Pydantic text, pre-validates v4 client-side, and renders the
+    quarantine notice with the dropped fields and the backup location."""
+    sec = (UI / "js" / "pages" / "security.js").read_text(encoding="utf-8")
+    for key in ("fw.err.ipv6", "fw.err.badCidr", "fw.err.badNumber",
+                "fw.quarantined", "fw.quarantined.defaults",
+                "fw.quarantined.file"):
+        assert f'"{key}"' in sec, key
+    assert "fwErr(e.detail)" in sec and "t(key)" in sec
+    assert "checkV4(src.value" in sec and "checkV4(dst.value" in sec
+    assert 'checkV4(ip.value, "target_ip", true)' in sec
+    assert "checkV4(c.dmz" in sec
+    assert "st.quarantined || s.quarantined" in sec
+    # Quarantine notice: mirror backup path shown when present, and the
+    # wording distinguishes factory defaults from the last good config.
+    assert "q.backup_file" in sec and 'q.source === "factory_defaults"' in sec
+    # GET warnings (legacy-load sanitize) feed the same ignored-entries note.
+    assert "state.warnings" in sec
+    en = (UI / "js" / "i18n" / "en.js").read_text(encoding="utf-8")
+    ar = (UI / "js" / "i18n" / "ar.js").read_text(encoding="utf-8")
+    for key in ("fw.err.ipv6", "fw.err.badCidr", "fw.err.badNumber",
+                "fw.quarantined", "fw.quarantined.defaults",
+                "fw.quarantined.file"):
+        assert f'"{key}"' in en and f'"{key}"' in ar, key
+
+
+def test_vpn_share_ipv6_warning_keys_exist():
+    """P0-4 (b): the IPv6-leak warning keys exist in BOTH languages (the
+    AR<->EN parity test below also enforces this, but this names the keys)."""
+    for key in ("n.share.v6warn", "n.share.v6warn.d", "n.share.v6chip",
+                "vpn.v6warn", "i.v6.notunneled"):
+        assert key in _keys("en"), key
+        assert key in _keys("ar"), key
+
+
+def test_network_share_row_shows_ipv6_warning():
+    """P0-4 (b): the Network page renders the IPv6 warning in the VPN-share
+    card / status card render path (static check — the live render is a
+    Phase 5 live-box item)."""
+    page = (UI / "js" / "pages" / "network.js").read_text(encoding="utf-8")
+    assert 't("n.share.v6warn")' in page
+    assert 't("n.share.v6warn.d")' in page
+    # the share-card warning shows whenever the share switch is on …
+    assert "vs.enabled" in page
+    # … and the status line is never a bare "On" while the tunnel is up.
+    assert "vpnOn" in page
+
+
+def test_network_share_chip_qualifies_ipv6_when_on():
+    """P0-4 (b) / AC4.1: the Network VPN-card header chip never shows a bare
+    ON — when the share is on it carries the short IPv4-only qualifier
+    (static check — the live render is a Phase 5 live-box item)."""
+    page = (UI / "js" / "pages" / "network.js").read_text(encoding="utf-8")
+    (chip_line,) = [ln for ln in page.splitlines() if "stChip" in ln and "chip(" in ln]
+    assert "vpnOn" in chip_line  # qualified only while the share is on
+    assert 't("n.share.v6chip")' in chip_line
+
+
+def test_vpn_hero_shows_ipv6_warning_when_connected():
+    """P0-4 (b): the VPN hero() renders the IPv6 warning while connected —
+    the hero is what the household reads as "the VPN is on"."""
+    js = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
+    hero = js[js.index("function hero("):js.index("function nodes(")]
+    assert 't("vpn.v6warn")' in hero
+    assert "on ?" in hero  # gated on the connected state
+
+
+def test_internet_v6_card_shows_not_via_vpn():
+    """P0-4 (b): the Internet v6 card says "Not via VPN" while the share is
+    on (static check — the page wires share state in for this)."""
+    page = (UI / "js" / "pages" / "internet.js").read_text(encoding="utf-8")
+    assert 't("i.v6.notunneled")' in page
+    assert "vpn_share" in page
+
+
+def test_overview_vpn_tile_shows_ipv6_warning():
+    """P0-4 (b): the Overview VPN tile never shows a bare "Connected" — the
+    same hero warning key qualifies it."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    assert 't("vpn.v6warn")' in page
+
+
+def test_overview_hero_ring_text_is_short_and_contained():
+    """The text inside the gauge ring must stay short (number + "X of Y GB")
+    and be clipped to the ring's inner circle; the long window caption goes
+    under the ring (it overflowed the ring in Arabic)."""
+    page = (UI / "js" / "pages" / "overview.js").read_text(encoding="utf-8")
+    hero = page[page.index("function hero"):page.index("function yLabels")]
+    gsub = next(line for line in hero.splitlines() if '"g-sub"' in line)
+    assert 't("ov.used")' not in gsub and 't("ov.since")' not in gsub
+    css = (UI / "css" / "components.css").read_text(encoding="utf-8")
+    center = next(line for line in css.splitlines() if line.startswith(".g-center{"))
+    assert "overflow:hidden" in center and "inset:26px" in center
+    sub = next(line for line in css.splitlines() if line.startswith(".g-sub{"))
+    assert "white-space:nowrap" in sub and "text-overflow:ellipsis" in sub
+
+
+def test_clear_history_dialog_two_step_and_wired():
+    """Deleting browsing records: the dialog offers 24h/7d/30d/custom/all,
+    counts first (dry_run) and only deletes on the second press, says the
+    quota is unchanged, and is reachable from the person card, the device
+    card and the Insights page (specific device)."""
+    comp = (UI / "js" / "components" / "clearHistory.js").read_text(encoding="utf-8")
+    for p in ("24h", "7d", "30d", "custom", "all"):
+        assert f'"{p}"' in comp
+    assert "dry_run: true" in comp
+    assert "/history/delete" in comp
+    assert 't("ch.quota.note")' in comp
+    drawer = (UI / "js" / "components" / "userDrawer.js").read_text(encoding="utf-8")
+    assert 'recordsSection("user"' in drawer and 'recordsSection("device"' in drawer
+    page = (UI / "js" / "pages" / "insights.js").read_text(encoding="utf-8")
+    assert "openClearHistory" in page
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("ch.title", "ch.open", "ch.confirm", "ch.quota.note",
+                "ch.p.24h", "ch.p.7d", "ch.p.30d", "ch.p.custom", "ch.p.all"):
+        assert key in en and key in ar, key
+
+
+def test_people_tags_for_unlimited_and_vpn_exempt():
+    """People page tags unlimited / VPN-exempt persons and devices, and a
+    person that has such a device inside; keys exist in both locales."""
+    en, ar = _keys("en"), _keys("ar")
+    for key in ("pp.tag.unl", "pp.tag.unl_dev", "pp.tag.vpn", "pp.tag.vpn_dev"):
+        assert key in en and key in ar, key
+    page = (UI / "js" / "pages" / "people.js").read_text(encoding="utf-8")
+    for needle in ("u.exempt_quota", "x.bypass", "u.vpn_bypass",
+                   "x.vpn_bypass_effective", 'pp.tag.unl_dev', 'pp.tag.vpn_dev'):
+        assert needle in page, needle
+
+
+def test_sidebar_wordmark_hugs_logo_in_rtl():
+    """The wordmark must not stretch (flex:1 + direction:ltr pushed it to the far
+    left of the header in Arabic); the collapse button takes the free space instead."""
+    css = (UI / "css" / "layout.css").read_text(encoding="utf-8")
+    wm = re.search(r"^\.wm\{([^}]*)\}", css, re.M).group(1)
+    assert "flex:1" not in wm.replace(" ", "")
+    btn = re.search(r"^\.collapse-btn\{([^}]*)\}", css, re.M).group(1)
+    assert "margin-inline-start:auto" in btn.replace(" ", "")

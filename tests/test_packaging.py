@@ -481,7 +481,7 @@ def test_openwrt_installer_supports_apk_and_opkg():
     assert "pytest" in text, "dev-only packages must be filtered out on a router"
     for readme in ("README.md", "README_AR.md"):
         assert "install_openwrt.sh" in _read(REPO / readme)
-    init = _read(REPO / "scripts" / "quota-manager.openwrt")
+    init = _read(REPO / "scripts" / "netrex.openwrt")
     assert ".venv/bin/python" in init
 
 

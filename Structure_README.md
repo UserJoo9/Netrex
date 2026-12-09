@@ -49,6 +49,7 @@ the project layout, tests, and the release process.
 - [The packet path (no Python)](#the-packet-path-no-python)
 - [The maintenance loop](#the-maintenance-loop)
 - [UPnP / NAT-PMP](#upnp--nat-pmp-quotaupnppy)
+- [Moving to a new server (take-over)](#moving-to-a-new-server-take-over-quotamigration)
 - [SQLite backup and restore](#sqlite-backup-and-restore)
 - [Quota model](#quota-model)
 - [Speed shaping](#speed-shaping)
@@ -145,6 +146,44 @@ automatically by the `.deb`'s `postinst`):
 - **systemd** — a `quota-gateway` unit (`Restart=always`, auto-start).
 
 The script is idempotent and refuses to run while the app is live.
+
+### LAN interface discovery and rebinding
+
+`quota.lan_interface` is the shared resolver for topology apply, startup repair,
+and the traffic shaper. It enumerates wired links from `/sys/class/net`, then
+requires Ethernet type 1, carrier, and `operstate=up`. It ignores loopback,
+wireless, virtual tunnel/bridge helper devices, and the configured WAN link.
+The resolver prefers a link already carrying `dhcp.gateway_ip`, then an active
+NetworkManager Ethernet device, then the configured uplink address or default
+route, and accepts a sole remaining link. If multiple links still qualify, it
+reports an actionable ambiguity instead of trusting `ip` output order. An
+existing explicit logical interface remains valid when it is up and has carrier.
+
+`shaping.interface` in `config.yaml` is the persisted LAN identity; when present,
+`dhcp.interface` is kept in sync. Older configurations are migrated at startup.
+The selected link receives the client gateway, uplink alias, and (when enabled)
+the IPv6 ULA gateway. NetworkManager profile addresses are updated for reboot
+persistence. The topology applier receives both the interface name and ifindex,
+and validates the link before changing addresses and before rendering DHCP
+configuration.
+
+Startup, topology apply, the periodic repair, and the authenticated
+`POST /api/wan/repair-lan` action reconcile the app-owned dnsmasq interface
+fragment. Interface changes and the IPv6 RA fragment are staged together; the
+whole effective `dnsmasq --test` runs before restart. DHCPv4 and enabled DHCPv6
+must then be visible on the selected device in `ss -lunp`, or in the current
+dnsmasq invocation's exclusive-bind log with the expected socket ports. Failed
+validation or verification restores the prior managed fragments and restarts
+the prior service configuration. Backups and quarantined legacy files live in
+`/var/backups/netrex/`, outside dnsmasq's include directory.
+
+The same selection is passed to `TcShaper.rebind`, which rebuilds the gateway's
+owned qdiscs on the new LAN device while retaining `ifb0` for ingress. IPv6
+per-interface sysctls follow the selected link, and WAN/PPPoE mode updates its
+peer and service description when the configured WAN device changes. The WAN
+status includes active, DHCPv4, DHCPv6, and shaper bindings; a warning and repair
+action appear when those bindings are degraded or disagree. Ambiguous links
+remain degraded until the operator selects a usable LAN device.
 
 ---
 
@@ -244,6 +283,104 @@ at *their* `history_days` (NULL = the global `history.retention_days`). See
 the [REST API](#rest-api) `/api/history/{device_id}` row and the
 [Configuration](#configuration) `history:` block.
 
+**DNS-history writer hardening (9a)** — the writer used to go silently dead
+for hours (seen live 2026-11-29: no new `dns_history` rows from ~13:08, no
+signal anywhere) while the Insights page showed the empty history as if it
+were truth. Three starvation modes were closed, and the failure is now
+observable instead of silent:
+
+- **Tailer death (`quota/dnslog.py`).** `_loop` caught only `OSError`, so a
+  non-`OSError` inside `_read_pass` — a bad line, `record_dns_reply` raising,
+  a decode/queue failure — ended the thread and `finally: running = False`
+  left it dead with nothing in the log. Now `_read_pass` wraps each line
+  (parse + `record_dns_reply` + `put_nowait`) in its own try/except: one
+  poison line is logged (first 120 chars only — DNS lines carry domains/IPs,
+  no secrets), counted, and skipped; the pass continues. `_loop`'s catch is
+  broadened the same way: a non-`OSError` is `log.exception` + counted
+  (`error_count`) + recorded (`last_error`) and polling continues. `start()`
+  is restartable — a dead thread (set but not alive) is cleared together
+  with the stop event a `stop()` left set, and a fresh thread is started
+  (the old early-return made a dead tailer unrestartable forever).
+  `health()` exposes `{running, last_error, last_pass_at, error_count,
+  queue_depth}`; `last_pass_at` is stamped on every completed pass (success
+  or handled error). In-memory reads only — no file/DB I/O, so the 5 s
+  snapshot path can call it on every push.
+- **Tick starvation (`run.py` `_maintenance_tick`).** Every step used to be a
+  bare await and the loop catches only at whole-tick level, so one
+  persistently-raising step before 1d (e.g. `ensure_period()`, the lease
+  sync, the neighbour scan) aborted the whole tick and the 1d
+  `_dns_history_tick()` never ran — the writer starved even though the
+  tailer was alive. Each step is now wrapped in its own try/except with
+  `log.exception` (`ensure_period`, lease sync, neighbour collection, Wi-Fi
+  probe, latency tick, rogue scan, the 1d history drain, WAN renew), the same
+  shape as the pre-existing `recover_guest_voucher_allowances` guard. The
+  guard changes starvation, not silence: failures stay loud in the log.
+  `_timed` itself is untouched (it times only; swallowing there would hide
+  failures in its other callers) and the whole-tick catch stays as the last
+  resort.
+- **Failed drain (`_dns_history_tick`).** A DB failure (locked, disk full)
+  used to drop the drained events and abort the tick's later steps. The
+  drained events are now kept in `self._unsaved_dns_events` for the next
+  tick — the same pattern as `_write_usage`'s `self._unsaved_usage` —
+  capped at 20,000 (oldest dropped with a warning when the DB stays down).
+  One exception, by design: if the batch landed but persisting the read
+  cursor then failed, the events are NOT kept — re-upserting them would
+  double every affected count (`batch_add_dns_history` adds to the stored
+  count). The cursor is marked dirty (`_dns_cursor_dirty`) and retried at
+  the start of the next tick; the rows stay counted once. The prune gate
+  still runs after a failed write.
+- **Health exposure + watchdog.** `Gateway._dnslog_health()` (in-memory
+  only) is exposed in the dashboard payload's `gateway` section
+  (`api/app.py`, next to `engine_available` / `engine_sync_error`) as
+  `dnslog: {enabled, running, last_write_at, last_error, error_count,
+  queue_depth}`. `last_write_at` moves only when rows actually landed — an
+  empty drain is not a write — and a successful write clears `last_error`
+  (the tailer's own `last_error` is only surfaced while no write has ever
+  landed, so an old tailer error cannot keep resurfacing after recovery).
+  `_dns_watchdog_tick` runs after 1d on every tick: if history is enabled
+  and the tailer is missing / not running / no successful write for over
+  5 min (`DNS_STALE_AFTER_SEC = 300`), it logs a warning, rate-limited to
+  at most once per 15 min (`DNS_WARN_INTERVAL_SEC = 900`). A writer that
+  never wrote is only called stale once the gateway is older than 5 min —
+  a fresh boot with no traffic yet is not a failure. The watchdog never
+  raises.
+- **Insights banner (`web/js/pages/insights.js`).** The history view renders
+  a warn banner (existing `.warnbox` class) when `d.gateway.dnslog` says the
+  writer is stale (> 5 min without a write) or dead (not running while
+  enabled), with the age since the last write (`ins.dns.stale`, `{x}` filled
+  from `ins.dns.never` / the age) and the last-write clock time
+  (`ins.dns.lastwrite`) as a `.sub` line. Never on the healthy path:
+  unknown (no `dnslog` in the payload), disabled, running with a fresh
+  write, or running with no write yet and no error (fresh boot) all render
+  nothing.
+- **Maintainer review fixes (2026-12-04, PR #81).** (1) Tick restarts a dead
+  tailer: new step 1d0 in `_maintenance_tick`, immediately before the 1d
+  drain guard — when `health()["running"]` is false and the tailer exists,
+  the tick calls `start()` (already restartable: clears a dead thread + the
+  stop event) inside try/except, so a restart failure never breaks the
+  tick. The restart is attempted on every tick while dead; only the log
+  line is rate-limited to once per 15 min (`_dns_last_restart_log_at`,
+  same interval as the watchdog), so a flap-dying thread cannot flood the
+  journal. The 5-min-stale watchdog and the Insights banner are unchanged;
+  a tailer that was never built (`dnslog is None`) is NOT rebuilt here.
+  (2) Bounded bad-line logging: in `_read_pass` the per-line
+  `log.exception` is now bounded by counting — the first bad line of a
+  pass logs the full traceback, every 100th bad line
+  (`BAD_LINE_SUMMARY_EVERY = 100`) logs a one-line warning summary (count
+  so far + last error, no traceback), and the pass ends with a final
+  warning summary when the count is not a multiple of 100. `error_count`
+  still increments for EVERY bad line — only the log volume is bounded:
+  a pass with K bad lines emits at most 1 traceback + ceil(K/100)
+  summaries. The `_loop` per-pass `log.exception` is untouched (at most
+  once per pass, not per line).
+- **Honest limit.** The exact live root cause of the 2026-11-29 ~13:08 stop
+  is UNKNOWN without live checks on the owner's gateway box (service status
+  and journal, disk/mount, dnsmasq status + query log + the
+  `quota-dnslog.conf` fragment, process start time, clock, a 10-minute
+  watch for new `dns_history` rows). This change closes the starvation
+  modes above and makes a future stop observable; it does NOT claim the
+  root cause is fixed.
+
 **Domain filtering + per-client DNS servers** (when `cfg.dns_filter.enabled`,
 default on): `_sync_dns_rules` reads `domain_rules`, every user's/device's
 `dns_server`, and the device list fresh each tick, renders them into two
@@ -286,6 +423,59 @@ network failure never stalls a tick. See [Software updates](#software-updates)
 below.
 
 ---
+
+## Moving to a new server (take-over, `quota/migration/`)
+
+Goal: install Netrex on a new machine on the SAME LAN without ever running two DHCP
+servers, then move everything to it with one code and two clicks. The new box takes the
+network immediately; the old box steps aside (standby) and can be switched off. Moving
+back later is the same flow in the other direction (install/run on the old box, take over).
+
+**Identity and role** (`identity.py`, `<db dir>/identity.json` + `identity_key.pem`, 0600):
+`instance_id`, `installed_at`, an Ed25519 key, `role` (`active` | `standby`) and `epoch`.
+Never copied between boxes. A box with an existing DB (an update) starts `active`; a fresh
+install's role comes from the preflight. Every take-over gives the new box `epoch + 1`.
+
+**Standby gate.** `Gateway._standby()` (= `not migration.may_serve()`) makes
+`startup_subsystems`, `_maintenance_tick` and `_network_heal` return early, so a standby box
+programs nothing (no nft/tc/NAT/self-heal). `hostnet.ensure_standby()` writes
+`/etc/dnsmasq.d/quota-standby.conf` (`no-dhcp-interface=<lan>`), removes the gateway IP from
+the LAN NIC and turns off ICMP redirects. The dashboard still runs on the box's own IP.
+
+**Preflight** (`preflight.py`, also `python3 -m quota.migration preflight`): for a fresh
+install, three probes: Netrex discovery, a raw DHCPDISCOVER (ignoring our own MAC), and an
+ARP probe of the gateway IP. Any hit = standby.
+
+**Discovery** (`discovery.py`): signed JSON (`netrex-disco/1`) on UDP 47820, IPv4 directed
+broadcast + IPv6 link-local multicast `ff02::4e58`, LAN interfaces only (never ppp/tun/wg/
+tailscale/quota-vpn). 3 hellos at start, then a `here` every 60 s; answers rate-limited.
+`installed_at` is shown, never used to decide who serves (role + epoch decide).
+
+**Pairing** (`manager.py`, `crypto.py`, TCP 47821, LAN sources only): TLS 1.3 with a
+self-signed cert from the identity key, pinned by key fingerprint. Inside it, commit-then-
+reveal X25519 → HKDF → session key + an 8-digit code + session id. The OLD box shows the
+code, the NEW box types it (a man in the middle gets a different code); a key-confirm tag
+proves it; then **Approve** on the old box, then **Take over now** on the new one. Codes
+expire after 5 min; 3 wrong codes in 10 min lock pairing.
+
+**Take-over order** (each step logged on both dashboards):
+1. old: freeze edits (non-GET `/api/*` → 423), final snapshot (`sqlite` online backup minus
+   `session_token`/`wan_if`, config, lease file), sealed with AES-256-GCM (counter nonces).
+2. new: stage + verify (sha256 manifest, `integrity_check`, row counts, MAC/IP validation).
+3. old: release the network: standby fragment → restart dnsmasq → stop PPPoE (WAN mode)
+   → remove the gateway IP.
+4. new: install atomically (backups in `<db dir>/backups/`), merge config keeping local
+   keys (`db_path`, interfaces, `dhcp.uplink_ip`, `web.*`…), `active`, epoch+1, restart.
+5. new at start: ARP-check the gateway IP, add it, gratuitous ARP, remove the standby
+   fragment, restart dnsmasq, start PPPoE; normal startup; health check (IP, DHCP, uplink).
+6. new → old: signed health report. old → `moved` (standby). On "failed" or no report in
+   180 s the old box takes the network back, but only if the DHCP + ARP probes show it free.
+
+Clients keep their IPs: the lease file moves, the gateway IP and MAC change (gratuitous
+ARP + the next DHCP renew). Measured on a namespace test bench: ~5.5 s internet outage.
+
+Not yet: taking over a static uplink IP (`dhcp.uplink_ip` stays local), IPv6 discovery
+untested without IPv6 in the bench, the WAN/PPPoE path not exercised on real hardware.
 
 ## SQLite backup and restore
 
@@ -711,6 +901,7 @@ Two engine-side details worth knowing:
 
 - **Definitive Anti-Starvation & Fair Sharing Architecture (`fair_sharing=True`)**:
   When Fair Sharing is enabled (automatic whenever VPN connects):
+  0. **Caps that cannot apply are flagged.** `_sync_shaping` records `_shaping_idle_reason` (`"off"` = shaping switched off, `"line"` = on but no line speed, `None` = caps work) and `_shaping_state()` exposes it as `shaping.idle_reason` in the WS snapshot. The Network page and the speed-limit fields in the person/device drawers show a warning from it, so per-person/device limits never silently do nothing (issue #87: limits set, Line Speed left empty). The condition mirrors `TcShaper.update_state` (`enabled and (total_down > 0 or total_up > 0)`, after the VPN baseline is applied).
   1. **Robust VPN State Detection**: In `run.py`, `_sync_shaping` evaluates `vpn_manager.state == "connected"`, `vpn_manager.is_connected`, `vpn_share.applied`, and `vpn_share_enabled` DB setting. When active, it automatically enables shaping with `fair_sharing=True`.
   2. **Every active device receives an individual HTB leaf class**: Each device IP maps to `1:<0x8000+devid>` with a dedicated `tc filter` matching `ip dst` (download) and `ip src` (upload).
   3. **Guaranteed Base Rate**: `fair_base_rate = max(0.256, round(direction_total / total_active_devices, 3))`. This guarantees each device its fair $1/N$ share of the bandwidth (minimum 256 Kbps floor for instant DNS/ACK exchange).
@@ -740,6 +931,18 @@ by default, alongside `quota-gateway.conf` and `quota-dnslog.conf`):
   restart (issue #41). Per-person / per-device **domain** rules are therefore
   saved but never rendered (the render logs a warning; the dashboard shows
   "Not applied").
+  The same file carries the **static IP reservations** (`static_leases`, one row
+  per reserved IP, so a device may hold several; the oldest row is its
+  primary): the primary IPv4 and every reserved IPv6 go on the MAC's own line
+  (`dhcp-host=<mac>,set:qmdev<id>,<ip>,[<ip6>]…`). A DHCP client gets ONE IPv4
+  per NIC and dnsmasq's choice between two same-subnet `dhcp-host` lines for one
+  MAC is undefined, so each EXTRA IPv4 is held on its own
+  `dhcp-host=id:qmhold-<ip>,<ip>` line (a client-id nobody sends): dnsmasq never
+  hands it to another device. The tick puts every reserved IP of a known device
+  into `ip_to_mac`, so traffic from an extra address is counted/cut as that
+  device. When dnsmasq's lease file lists one MAC twice (old dynamic lease next
+  to the reserved one), `Gateway._pick_lease_ip` keeps the reserved IP (else the
+  newest lease) instead of "first line wins", which flipped the dashboard IP.
 - **`quota-domains.conf`** — the global rules only: `address=/domain/target`
   (block/redirect) or `server=/domain/#` (allow-list override), plus a global
   `server=<ip>` upstream override. Per-user/per-device upstream DNS servers
@@ -1224,12 +1427,9 @@ automatically — the box provisions the bridge itself:
   silently retrying. `vpn_share.tun2socks: false` skips the manager entirely
   (only needed when a userspace client is ALSO a kernel-TUN client).
 
-**Limits, honestly:** IPv4 only (a provider's IPv6 TUN is not routed); DoH/DoT
-is untouched (DNS stays on dnsmasq, and DNS-layer filtering still applies); if
-the tunnel drops, the subnet is blackholed on purpose — never silently
-re-routed around the quota; while relaying, the box's own internet flows (and
-stays metered into the Gateway user) UNLESS you cut it — the whitelist only
-keeps the VPN-server endpoints reachable under that cut.
+**Limits, honestly:** IPv4 only. VPN share routes the IPv4 client subnet (`192.168.2.0/24`) through the tunnel; it does **not** route IPv6. A dual-stack client keeps its IPv6 path (`fd00:da7a:2::/64`, SLAAC/DHCPv6, NAT66 out the ISP/uplink) while the share is ON, so IPv6 traffic exits with the household's real ISP address and is not hidden by the VPN. IPv6 quota counting and `blocked6` cuts still apply (nftables forward chain); only the tunnel diversion is IPv4-only. The dashboard warns wherever the share is shown as ON. A full IPv6 twin is tracked as follow-up work, gated on a provider-IPv6 probe and a v6 lab. DoH/DoT is untouched (DNS stays on dnsmasq, and DNS-layer filtering still applies); if the tunnel drops, the rule is removed and the subnet falls back to the direct uplink — a dead tunnel never blackholes the household (`reconcile()` removes the rule and reports no-interface; without the rule the clients ride the direct uplink); while relaying, the box's own internet flows (and stays metered into the Gateway user) UNLESS you cut it — the whitelist only keeps the VPN-server endpoints reachable under that cut.
+
+**IPv6 decision (2026-11-29, option (b) — label the leak, owner-approved).** A full v6 twin was costed and rejected for this change: it needs a per-node provider-v6 probe (a v4-only provider + v6 twin = a v6 blackhole, strictly worse than today's direct bypass), a `v6gate` exemption for TUN-bound traffic (today `v6gate` rejects ALL client ULA→internet v6 in the forward chain, including policy-routed packets), a NAT66 interaction check (`quota_nat` may rewrite TUN-bound v6 before sing-box sees it), and per-device v6 bypass (SLAAC privacy addresses rotate; the DB tracks v4 `device.ip` only). So the share stays v4-only and the leak is labelled instead. The warning is shown at all five UI sites, in both languages (`web/js/i18n/en.js` + `ar.js`): the Network share card (`web/js/pages/network.js:156`, `n.share.v6warn` + `n.share.v6warn.d`), the Network live-status VPN line (`network.js:168`, `On (IPv4 only) · <iface>`), the VPN hero warnbox (`web/js/pages/vpn.js:101`, `vpn.v6warn`), the Internet v6 card (`web/js/pages/internet.js:121`, `i.v6.notunneled` — this page now loads share state, it previously loaded only v6 + Tailscale), and the Overview VPN tile (`web/js/pages/overview.js:158`, same `vpn.v6warn` key). The short form always carries BOTH halves ("IPv4 only" AND "IPv6 bypasses/exits directly") — a bare "IPv4 only" reads as jargon, not a leak. `config.yaml` carries the same note as a comment above `vpn_share:` ("IPv4 only — IPv6 is not routed"). Interim mitigation for users who need full hiding: disable IPv6 entirely (`dhcp.ipv6_enable: false`) — at the cost of all v6, including the instant-v4-fallback benefit of `v6gate`. The v4-only behaviour is pinned by a guard test so a future half-twin cannot land silently: `tests/test_vpnshare.py::test_share_on_programs_no_ipv6_rule` asserts `reconcile(True)` issues zero argv starting `["ip", "-6", …]` (scoped to `reconcile()` argv — the legitimate `ip -6` calls in `ipv6_probe.py` and `startup_health.py` must not trip it). The follow-up (option (a)) stays gated on (1) a per-node provider-v6 probe and (2) a netns v6 lab proving `ip -6 rule` + `v6gate` exemption + NAT66 + sing-box egress.
 
 ---
 
@@ -1264,7 +1464,158 @@ desktop or mobile VPN clients on end-user devices.
     state and automatically spins up the tunnel in the background.
   - A background health check monitors `proc.returncode`. If the process unexpectedly
     exits (e.g., remote server crash or network drop), the daemon logs an error and
-    initiates an automatic reconnect backoff sequence.
+    initiates an automatic reconnect backoff sequence (see the verification
+    section below for the gating — reconnect only ever fires after a
+    *previously-verified* tunnel drops).
+
+#### Verification before "Connected" (P0-2/P0-3, 2026-11-29)
+
+Before this fix `connect()` set `STATE_CONNECTED` ~0.5 s after spawning
+sing-box, on process-alive alone (`quota/vpn_manager.py` pre-fix) — a node
+with wrong credentials, or a hostname that never resolved, still showed
+"Connected" while nothing loaded. Now `STATE_CONNECTED` is set only after a
+verification sequence passes, and the state stays `CONNECTING` through it
+(the UI already had a `connecting` label, `web/js/pages/vpn.js:76`).
+
+**The sequence (`VpnManager.connect()`, `quota/vpn_manager.py:622`; gates in
+`_verify_connection()`, `:531`).** One shared 30 s budget
+(`DEFAULT_VERIFY_BUDGET = 30.0`, tunable per manager via the `verify_budget`
+constructor argument, owner-confirmed) starts at `connect()` entry, so gate 0
+counts against it too — verification itself is capped at 30 s, but the
+teardown after a failed connect (`_stop_process()`: terminate-wait 2 s,
+kill-wait 2 s, stale-process sweep 2 s) runs outside the budget, so the
+whole connect call can take up to ~36 s.
+Every gate is capped by both its own timeout AND the shared deadline, which
+always wins; a gate that would run past the deadline fails fast with the
+deadline named.
+
+- **Gate 0 — pinning, fail-fast, before spawn.** `pin_server_hostnames`
+  (`quota/vpn_parser.py:575`) resolves every non-direct outbound's server
+  hostname (kept injectable via `resolver=` for tests) and raises
+  `PinError` (`vpn_parser.py:557`) naming the unresolvable hostname; on
+  success the outbound's `server` becomes the IP while `tls.server_name`
+  and the WS/httpupgrade `Host` keep the original hostname. A `PinError`
+  (or a resolver timeout, capped at ~5 s inside the deadline) fails the
+  connect before sing-box is spawned — `mgr._proc is None`. This is the
+  P0-3 fix: the old code only `log.warning(...)` + `continue`d, and
+  `connect()` never checked, so the lookup later went through the TUN
+  (`auto_route: true` captures the box's own traffic, including that
+  lookup) and looped forever. The probe target itself is pre-resolved
+  before spawn too (`_probe_target_ip`, `:752`) for the same reason — the
+  verdict probe (gate 4) connects to the pre-resolved IP by design.
+- **Pre-spawn config check.** Between pinning and spawn, the generated
+  config is validated with `sing-box check` (bounded 10 s, inside the
+  shared deadline); a gate that would exceed the remaining budget fails
+  fast with the deadline named.
+- **Gate 1 — process alive (≤2 s).** The old immediate-exit check is kept
+  and extended: poll `returncode is None` for up to 2 s after spawn
+  (`PROCESS_ALIVE_TIMEOUT = 2.0`).
+- **Gate 2 — TUN interface exists and is UP (≤5 s).** Poll until
+  `/sys/class/net/quota-vpn/operstate` reads `up` AND `ip -o addr show dev
+  quota-vpn` contains `172.19.0.1/30` (`TUN_UP_TIMEOUT = 5.0`,
+  `TUN_ADDRESS = "172.19.0.1/30"`). This check was entirely absent before.
+- **Gate 3 — Clash control plane reachable (≤5 s).** Poll `GET
+  http://127.0.0.1:9090/connections` for HTTP 200 (`CLASH_UP_TIMEOUT =
+  5.0`). A gate, not the verdict — zero Clash traffic on an idle line is
+  normal and deliberately NOT a failure.
+- **Gate 4 — end-to-end TUN-bound HTTPS probe (the verdict, 10 s + one
+  retry PER TARGET).** `GET https://connectivitycheck.gstatic.com/generate_204`
+  (owner-confirmed target; purpose-built, empty 204, anycast, no auth).
+  Primary mechanism (`_probe_tunnel_sync()`, `:405`): a plain Python
+  socket bound to the TUN source address `172.19.0.1` — source-address
+  selection needs no privileges and the kernel routes the socket through
+  the TUN — TLS to the pre-resolved IP with SNI set to the real hostname;
+  success is an HTTP 204. Fallback: `curl --interface quota-vpn`
+  (`SO_BINDTODEVICE`; may need privileges on the box). One retry per
+  target, each attempt capped by the remaining budget. **Second host
+  (maintainer fix 2026-12-03):** if the primary target fails (attempt +
+  retry), gate 4 tries `https://cp.cloudflare.com/generate_204` — the
+  same generate_204 endpoint on a second provider's anycast — before
+  declaring failure (`PROBE_TARGETS`, tried in order, all inside the
+  shared 30 s budget; `last_error` names every target tried). Only the
+  primary is pre-resolved before spawn; the fallback resolves live
+  through the TUN (`fresh_dns=True`, the same mechanism gate 5 relies
+  on). If the node's egress blocks a target by policy the check
+  false-negatives for that host — that is the known cost of a fixed probe
+  target, and why two independent hosts are tried.
+- **Diagnostic split (not a gate).** On gate-4 failure, a second probe
+  runs via the mixed-in proxy (`127.0.0.1:2081`, `_probe_mixed_in()`,
+  `:496`) to the same target, budget permitting: mixed-in success + TUN
+  failure = "outbound works, TUN/routing broken"; both failing =
+  "outbound/handshake broken" (with the mixed-in detail appended).
+- **Gate 5 — DNS through the tunnel (≤10 s).** Runs AFTER the verdict
+  probe, so a passing transport verdict can still fail the connect when
+  post-TUN DNS is broken. `_probe_dns_through_tunnel()` (`:485`) fetches
+  `https://cp.cloudflare.com/generate_204` with `fresh_dns=True`: the
+  hostname is resolved NOW, through whatever DNS the TUN provides — the
+  pre-resolved verdict IP is ignored. The verdict probe proves TUN +
+  routing + handshake but NOT post-TUN DNS; this gate closes exactly that
+  hole (the P0-2/P0-3 failure class: DNS broken after the TUN comes up).
+  `cp.cloudflare.com` was chosen over `example.com` as the second target:
+  a purpose-built `generate_204` endpoint, so the two gates do not share
+  one hostname's fate.
+
+**Failure behaviour (`_fail_connect()`, `:332`).** On any gate failing:
+sing-box is killed, `state = STATE_ERROR`, `last_error` names the failed
+check + value + node (e.g. `VPN verification failed at tunnel-probe: no
+response from <target> in 10s (node 'main', server yax.ddns.net)`),
+`connect()` returns `(False, msg)`, and NOTHING is persisted —
+`vpn_share_enabled` / `vpn_share_interface` / `vpn_active_node_id` /
+`vpn_auto_connect` move to `_persist_share_settings()` (`:325`), which
+runs only after verification passes. A failed connect KEEPS the admin's
+saved share/auto-connect settings (maintainer override 2026-12-03 — the
+original design cleared them; a temporary outage must not silently
+disable the saved setup, so only the error state is recorded).
+`_clear_persisted_share_settings()` is now called only on user-initiated
+disconnect, never on a failed connect — so a dead node CAN be
+auto-connected on the next boot retry (that is the accepted cost of
+keeping the setup: a failed boot auto-restore now schedules the same
+capped, backed-off reconnect — see the reconnect note below — bounded by
+the 5-attempt cap and the `vpn_auto_connect` re-check). `POST /api/vpn/connect` already surfaces
+the `(False, msg)` as `HTTPException(400, msg)` (`api/app.py:3815-3824`) —
+no route change was needed. Surfacing needs no new UI component: the hero
+warnbox already renders `st.last_error` (`vpn.js:102`, polled every 3 s);
+new i18n strings are `vpn.verify_failed` / `vpn.pin_failed` (en + ar) plus
+a `vpn.verifying` sub-label while connecting.
+
+**Monitor demotion + reconnect gating (`:963-1096`).** The monitor
+(`_poll_monitor_loop()`) NEVER promotes `CONNECTING → CONNECTED` — that
+promotion (`:441-442` pre-fix) is removed; only `connect()`'s verification
+sequence sets `CONNECTED`. It demotes `CONNECTED → ERROR` (with
+`last_error`) when the process dies or Clash is unreachable for 3
+consecutive polls (6 s nominal, up to ~12 s if the endpoint hangs — each
+miss can cost a 2 s fetch timeout plus the 2 s sleep, `CLASH_MISS_LIMIT = 3`, 2 s poll interval) via
+`_handle_verified_drop()`, which kills the process and schedules a capped
+auto-reconnect. Auto-reconnect (`_schedule_reconnect()`) fires after a
+previously-verified tunnel drops (`was_verified` gate) OR after a
+boot-time auto_restore fails (`boot` gate, follow-up 2026-12-05): backoff
+3 s, doubling, max 60 s, cap 5 attempts on the SHARED counter;
+`_reconnect_attempts` is reset only by a verified connect, and the pending
+task re-checks the `vpn_auto_connect` setting before dialling. A failed
+attempt chains the next rung — without chaining, "5 attempts" would only
+count across separate drops and a boot outage would get a single retry.
+A verification failure from a direct/manual `connect()` still never
+schedules anything (that would replay a broken node forever); the boot
+path is the exception because the saved settings say the VPN should be
+on and there is no monitor/drop event to re-trigger it. The chain stops
+early if the admin turns auto-connect off (the re-check) or if a connect
+succeeds (counter reset). **Reconnect
+self-cancellation bug (found in review, fixed):** `connect()` cancels any
+pending `_reconnect_task` at its head, and `disconnect()` does the same —
+but an auto-reconnect `connect()` runs *inside* that very task, so a naive
+cancel kills itself. Both sites skip cancellation when the pending task
+IS the current task (`_reconnect_task is not asyncio.current_task()`), and
+the task clears its own reference in a `finally` only when it is still the
+current task. **httpx `NO_PROXY` crash (found in review, fixed):**
+`_fetch_clash()` builds its client with `trust_env=False` (`:366`) —
+httpx client construction itself raises `InvalidURL` on some `NO_PROXY`
+values (e.g. bracketed `[::1]`), which would otherwise fail every poll
+silently; the same pattern (`trust_env=False`) is applied in
+`_probe_mixed_in()` (`:506`). Note: the same unguarded pattern may exist
+in other httpx clients elsewhere in the repo — follow-up, not audited
+here. `ping_node` (TCP latency to the node's endpoint) is explicitly NOT
+verification — a reachable TCP port proves reachability, not a working
+tunnel (`tests/test_vpn.py::test_tcp_ping_is_not_verification`).
 
 ### Configuration Synthesis & Parser Engine (`quota/vpn_parser.py`)
 
@@ -1283,9 +1634,12 @@ desktop or mobile VPN clients on end-user devices.
     and interface address allocations.
 - **Inbound TUN Configuration (`quota-vpn`)**:
   - Type: `tun`, Interface name: `quota-vpn`.
-  - **Stack: `gvisor`**: The network stack is explicitly configured to `gvisor` with MTU `1500`.
-    This userspace TCP/IP stack eliminates kernel TUN fragmentation bugs, MTU clipping,
-    and connection freezes on high-bandwidth links.
+  - **Stack: `system` on POSIX (`gvisor` only elsewhere); MTU `1400`**: the
+    generated config sets `stack: "system" if os.name == "posix" else "gvisor"`
+    with `mtu: 1400` (`quota/vpn_parser.py`) — on the Linux gateway the TUN
+    uses the kernel stack, not gvisor; gvisor is only the non-POSIX fallback.
+    The 1400 MTU avoids outer VLESS/TLS/TCP packet fragmentation on physical
+    WAN interfaces.
   - `auto_route: true`, `strict_route: false`.
     Enabling `auto_route: true` ensures that local sockets originating on the gateway box itself are routed through the VPN tunnel, while `strict_route: false` prevents restrictive reverse path filtering from clipping forwarded packets. Outbound tunnel sockets are marked via sing-box's routing mark to bypass recursive routing loops.
 - **Preventing Network Blackholing & Route Loops**:
@@ -1334,6 +1688,37 @@ desktop or mobile VPN clients on end-user devices.
   and routed through Linux routing table `100` (`ip rule add fwmark 0x100 lookup 100`),
   while unassigned devices fall through to the default gateway (WAN/uplink), providing
   frictionless split-tunneling across the household.
+
+**"Via VPN" shows the effective state, not the intent (8a).** The routing
+page used to render the pill from the stored intent alone (`route_vpn`):
+with the VPN disconnected, or VPN sharing off, every intent-true row still
+read "Via VPN" while its traffic went direct. The pill now renders the
+*effective* state, computed server-side in `GET /api/vpn/routing` (single
+source of truth — the predicate must never be re-derived in JS, or the pill
+lies again the next time the rule changes):
+
+- Per row: `route_vpn_effective = route_vpn AND manager.state ==
+  STATE_CONNECTED AND share.enabled` — the same predicate the kernel
+  enforcement uses (`quota/vpn_manager.py` reconcile: `is_on = state ==
+  STATE_CONNECTED`). `route_vpn` (intent) is unchanged in the payload and
+  the toggle stays bound to it (optimistic flip + POST + reload, unchanged);
+  the POST route, `vpnshare.py`, and the enforcement path are untouched.
+- The response also carries top-level `vpn: {connected, share_enabled}` so
+  the page can explain why. If the manager status probe raises, it is
+  treated as not-connected (debug log only) — a status probe must never
+  500 the routing panel.
+- When intent is true but effective is false, the routing card shows a
+  one-line note under its head (existing `.sub` style, new i18n keys
+  `vpn.routing.note.off` / `vpn.routing.note.shareoff`, EN + AR): the
+  disconnected note wins if both apply, and no note appears on the healthy
+  path.
+- Staleness: the page's 3 s poll (`ensurePolling`) used to refresh only
+  status and logs, never routing, so after a disconnect the hero said
+  "disconnected" while the pills still said "Via VPN" — indefinitely, since
+  navigating away and back does not reload routing either. `loadRouting()`
+  now runs in the poll refresh and in `act()`'s `finally`, so the pills and
+  the note track a state change within one poll cycle. The poll interval is
+  unchanged.
 
 ---
 
@@ -1628,6 +2013,27 @@ The one and only dashboard, served at `/` (the former `/ui/` address and any old
 - **Redraw rule** (`drawChanged`): a live snapshot rebuilds the page **except while an `input/select/textarea` has focus** (typing is never wiped). Consequence: after an Enter-submit that leaves the field focused, call `ctx.rerender()` and re-focus (see Share → text), otherwise the list stays stale until blur.
 - **Confirm convention**: destructive buttons are *armed* on the first tap (`.armed`, label "Tap again to confirm", auto-disarm after 4 s) and act on the second: kick/blacklist, enable/remove HTTPS, MAC allow/deny entries, Share "clear" / "delete all", firewall apply/revert, VPN node delete, 2FA off.
 - **Pages** (`js/pages/`): overview, people, quota, network, internet (+`internetWan`), security (+`securityDns`), vpn, insights, share (+`shareLive`), system (+`systemTabs`). DNS preset names/descriptions are translated client-side by preset id (`dns.cat.<id>.n|d`, falling back to the server text for unknown ids).
+- **Overview window labelling (1a)** — the hero and the "Usage by day" chart
+  both read the same `usage_daily` table and only the window differs: the
+  hero's used number is the bundle period (`get_period_usage_total`, since
+  `period_start`), the chart total is the trailing 30 days
+  (`/api/usage/daily?days=30`, `get_usage_daily_totals`). The page showed
+  0.7 GB in the hero and ~148 GB in the chart with nothing stating either
+  window, and both "Daily average" labels were identically worded with
+  different denominators (period used / elapsed days vs 30-day total / 30).
+  The fix is labelling only — the windows were deliberately NOT aligned
+  (the 30-day chart is a stable comparison window; changing it would
+  silently redefine a habit, and the honest fix is stating both windows):
+  the hero gauge sub now reads "Used this period · since \<period_start\>"
+  (the `ov.used` key existed in both locales but was rendered nowhere —
+  it is now wired, with `b.period_start` already in the payload); the hero
+  average is relabelled `ov.avg.period` ("Daily average · this period")
+  and the chart average `ov.chart.avg30` ("Daily average · last 30 days"),
+  both rendered with 2 decimals (`num(x, 2)` — the old 1-decimal default
+  rounded small averages to "0 GB"); the chart sumrow names the series it
+  totals by reusing `ov.net.wan` / `ov.net.lan` behind the existing
+  `netView` switch. No endpoint change, no `overviewData.js` change, no
+  number changed value — only the labels.
 - **Live transfer client** (`core/live.js`): one WebSocket to `/api/share/live/ws` opened at sign-in so an incoming request pops up on any page; protocol identical to the classic dashboard and `/share` (JSON control + 16-byte transfer-id framed binary).
 - **Public pages** (`/share`, `/milestone`, `/report`, guest portal, `spoof.html`) share `web/assets/pub.css` + `pub-theme.js` and follow the dashboard's light/dark choice.
 - **Limits**: no speedometer gauge (bundle ring + system themes replace it). The anti-DevTools script (`assets/detector.js`) closes headless browsers — abort that request in browser tests. There is a single admin session (`session_token`): signing in elsewhere, or changing the password, invalidates the others.
@@ -1789,6 +2195,10 @@ breaking-change baseline.
   tab. (Before the fix, a deleted GUEST kept its lease with no device row and
   no counter rule until it disconnected; a deleted NORMAL user's device
   re-registered every 15 s tick.)
+- **VPN share is IPv4-only — IPv6 bypasses the tunnel while the share is ON**
+  (see VPN share limits). The dashboard warns wherever the share is shown as
+  ON, and a full IPv6 twin is tracked as follow-up work, gated on a
+  provider-IPv6 probe and a v6 lab.
 
 **Performance (no timing telemetry exists — drift/stall is unquantifiable):**
 - **On-loop subprocess storms.** `shaper.update_state` rebuilds the tc tree via
@@ -1833,6 +2243,9 @@ breaking-change baseline.
   under forwarded routing topologies. Standardizing on `gvisor` user-space TCP/IP
   stack with MTU 1500 resolved packet loss and allowed concurrent LAN-to-VPN
   routing without kernel interface lockups.
+  (Correction 2026-11-29: the generated config has since moved on — it now
+  sets `stack: "system"` on POSIX with MTU 1400, `gvisor` surviving only as
+  the non-POSIX fallback; see "Inbound TUN Configuration" above.)
 - **Forwarded Packet Process-Search Log Flood**:
   Gateway routing forwards packets from `192.168.2.0/24` that lack local Linux socket
   owners. Sing-box's default router emitted repeated `router: failed to search process:
@@ -2144,8 +2557,11 @@ sets a session cookie. The dashboard client uses the same endpoints.
 | POST | `/api/admin/spoof-consumption` | calibrate or test consumption for a user or device (`{"user_id" \| "device_id", "bytes"}`) |
 | GET | `/api/usage/{id}` · `/api/usage` | daily usage series per device / aggregated |
 | GET | `/api/events?limit=30` | audit events |
+| GET | `/api/migration` | take-over state: this box (role, epoch, key fingerprint), discovered peers, current session (steps, code on the old box) |
+| POST | `/api/migration/scan` · `/connect` · `/code` · `/approve` · `/takeover` · `/cancel` | take-over flow: find servers; connect (`{"instance_id"}` or `{"addr","port"}`); type the code (`{"code"}`, new box); Approve (old box); Take over now (new box). Conflicts → 409. While the old box sends its final copy every other non-GET `/api/*` returns **423** |
 | GET | `/api/logs?limit=300` | tail of the rotating log (newest first) |
 | GET | `/api/history/{device_id}?window=24&limit=100` | a device's DNS browsing history — `top_domains`, `activity` (minute buckets), `recent` (latest queries), `total_queries`. Auth-gated; `window` hours clamped 1–336, `limit` capped. Bandwidth is NOT duplicated here — the History tab reads live/per-period bytes from the dashboard payload. Every `top_domains`/`recent` row also carries a `status` (`blocked`/`allowed`/`redirected`/`none`) from `dns_rules.resolve_domain_status`, powering the History tab's filter badges + quick-action buttons |
+| POST | `/api/devices/{id}/history/delete`, `/api/users/{id}/history/delete` | delete one device's (or every device of one person's) DNS browsing history for a period. Body `{period: 24h\|7d\|30d\|all\|custom, start?, end?, dry_run?}`; `custom` takes local `YYYY-MM-DDTHH:MM` bounds, both inclusive to the minute (400 when missing or reversed). `dry_run: true` only counts (`matched`) — the UI's confirmation step. Only `dns_history` is touched: `usage_daily` is the quota source, so used GB / allowances / bundle totals never change (`usage_changed: false`). Writes an Activity-log event. |
 | GET | `/api/history/live?device_id=` | real-time live traffic ranking and bandwidth monitoring: ranks connected devices by active download/upload bps (derived from `EngineSnapshot`), resolves active platform/application via DNS classification (e.g. YouTube, TikTok, Netflix, Zoom, Steam, Shahid VIP), calculates bandwidth share %, spotlights the `top_consumer` hero card, and feeds the rolling SVG throughput graph. Auth-gated. |
 | GET/POST/PATCH/DELETE | `/api/dns/rules` | domain-filtering rules: list (optionally `?scope=&scope_id=`) / create (`{"scope","scope_id","action":"block"\|"allow"\|"redirect","domain","target_ip"}`) / enable-disable via PATCH / delete |
 | POST | `/api/dns/rules/quick` | one-click block/allow from a History-tab domain row: `{"domain","action":"block"\|"allow","scope":"global"\|"device","device_id"}` |
@@ -2162,11 +2578,14 @@ sets a session cookie. The dashboard client uses the same endpoints.
 | POST | `/api/guest/vouchers/{code}/revoke` | **Admin session required** — revoke an unused voucher without deleting its history; `404` if missing, `409` if already used or revoked |
 | POST | `/api/guest/voucher/redeem` | **Captive guest** — redeem `{"code": "..."}`. The gateway derives the device from the request IP and current lease snapshot; it requires an eligible pending guest. Success returns `{ok, status: "approved", quota_gb}`. Invalid code returns `400`; malformed requests return `422`; policy/identity failures return `403`; per-device cooldown returns `429` with `Retry-After`. Submitted codes are not echoed in validation errors |
 | GET/POST | `/api/network` | speed-shaping settings: `enabled`, `total_down_mbps`, `total_up_mbps`, `aqm` — plus `vpn_share: {enabled, interface, status?}` from the DB (status = the cached applied state, present only when a manager is wired — `vpn_share.enabled: false` in config.yaml means boot without one) and `decline_random_macs` (a brand-new device with a randomized MAC is **refused at the DHCP level** — `dhcp-host=<mac>,ignore`, no device row; the POST accepts a one-shot `decline_random_macs_existing: true` to sweep devices already joined — only MACs with no vendor OUI, so legacy locally-administered products are never touched) |
+| GET/POST | `/api/network/static-leases` | static IP reservations. GET lists one row per reserved IP (`id`, `mac`, `ip`, `ip6`, `hostname`, `primary`, `device_id`, `device_name`). POST `{mac, ip, ip6?, hostname?}` ADDS a reservation (a device may hold several; re-posting an IP it already holds updates that row; 400 if the IPv4/IPv6 belongs to another reservation) and returns `primary` + `reserved_ips` |
+| DELETE | `/api/network/static-leases/{mac}` | removes all of a MAC's reservations, or only one with `?ip=<ipv4>` (404 if none, 422 for a bad IP) |
 | GET/POST | `/api/mac-lists` | the operator MAC whitelist/blacklist: `{"allow": [...], "deny": [...]}` (each key optional, MACs lowercased/deduped/sorted on save, stored in the `mac_lists` table with a `(mac, kind)` key so a MAC can sit in BOTH lists). Enforcement is resolved, never persisted: `resolve_device_state` precedence = **deny list > user admin cut > device admin cut > allow list > quota (unless bypass) > ok** — a blacklisted MAC is always blocked even with `bypass` or an allow-list entry; a whitelisted MAC is never quota-blocked (manual cuts still win). Removing a MAC from a list restores it on the next 15 s tick. **Deletes write to the deny list**: `DELETE /api/users/{id}` / `DELETE /api/devices/{id}` blacklist every involved MAC permanently (see the quota-model section) |
 | GET/POST | `/api/updates` | self-update state + toggles: read `{enabled, auto_install, checked_at, latest_version, error, changelog, last_install}` / write `{enabled}` (`set_enabled` — a disabled box never dials GitHub, even a forced check refuses; re-enabling clears the last error). **404 when the updater isn't wired** (`updates.enabled: false` in config.yaml) |
 | POST | `/api/updates/check` | forced release check now (still refuses when checks are disabled); returns the latest version + new changelog sections. 404 when unwired |
 | POST | `/api/updates/install` | install the latest release's `.deb` (`systemd-run` transient unit so the package's `prerm` service-stop can't kill the child apt-get); returns install status. 404 when unwired |
 | GET/POST | `/api/wan` | strong-mode topology: `GET` live status (topology/source/pending/ppp0 + the auto-renew `renew_enabled`/`renew_minutes`/`renew_last` schedule + saved creds), `POST {"topology": "lan"\|"wan", "pppoe_user", "pppoe_password", "wan_if"}` APPLIES the topology live — rewrites config.yaml + the DB together, runs `scripts/topology.sh` (NIC + dnsmasq + PPPoE dial) and schedules a restart (`restart_scheduled`, `script_output`). Creds travel to the applier via the environment, never argv. On an applier failure config.yaml + the DB are ROLLED BACK to the previous state (no restart) |
+| POST | `/api/wan/repair-lan` | **Admin session required** — redetect the active wired LAN link, persist it, and reconcile gateway addresses, dnsmasq DHCP sockets, traffic shaping and WAN/PPPoE references; returns observed bindings or an actionable error |
 | POST | `/api/wan/test` | test the PPPoE credentials WITHOUT changing anything (when `quota-wan-ppp` already holds the line it reports the live `ppp0` session instead of dialing a second one: We/ETIS allow one session per username): dials a throwaway `ppp200` link via `scripts/test_pppoe.sh` with `{"pppoe_user", "pppoe_password", "wan_if"}` and reports `status` (success/auth-failed/no-pppoe-server/link-down/error), the negotiated local/peer IPs, `internet` (ping check), and `detail` — never touches config.yaml, the DB, `ppp0`, routing or DNS |
 | POST | `/api/wan/renew` | renew the WAN public IP NOW (the WAN-tab Restart button): restarts the `quota-wan-ppp` PPPoE dial via the gateway's wired `wan_renew` callback → the ISP hands the new session a fresh public IP. Returns `{restarted, state: active\|inactive\|unknown, detail}`. **409** while ppp0 is down ("nothing to renew into") or WAN mode isn't active; **503** when no callback is wired (degraded boot); 500 on a raising callback. Internet drops for a few seconds while ppp0 re-dials |
 | POST | `/api/wan/renew-config` | set the auto-renew schedule: `{"enabled", "minutes"}` — `minutes` is **clamped to a 5-minute floor** (no upper bound, every renewal drops internet briefly), stored under `wan_ip_renew_enabled`/`wan_ip_renew_minutes`/`wan_ip_renew_last`; returns `{enabled, minutes, last}` |
@@ -2188,6 +2607,7 @@ sets a session cookie. The dashboard client uses the same endpoints.
 | GET | `/report` | **source-IP gated** — the HTML page that renders `/api/report` |
 | GET | `/milestone` | **public** — the household milestone page (own usage + per-device split, one-time milestone acknowledge) |
 | POST | `/api/login` · `/api/logout` | session auth |
+| GET/POST | `/api/login/settings` | read / update login-protection settings (`{"lockout_attempts": int 1-100, "lockout_seconds": int 60-86400}`); defaults 12 / 1800 when unset; saved in the DB settings store, applied to the login limiter at once and reloaded at startup |
 | GET | `/api/me` | session check |
 | POST | `/api/password` | change admin password |
 | GET | `/api/security/tls` | check whether HTTPS is currently enforced (TLS certs present + secure_cookies enabled); read-only |
@@ -2225,7 +2645,7 @@ QuotaManager/
 ├── docs/legacy-system-audit-v0.2.1.md  # the old (historical) deep audit
 ├── README.md                 # end-user quick-start docs
 ├── Structure_README.md       # this file — developer docs
-├── LICENSE                   # MIT license
+├── LICENSE                   # Apache-2.0 license
 ├── CHANGELOG.md              # release changelog (newest first)
 ├── .github/workflows/
 │   └── release.yml           # builds the .deb on a version tag -> GitHub Releases
@@ -2246,13 +2666,15 @@ QuotaManager/
 ├── run.py                    # gateway wiring: fast core boot (startup_core) + concurrent subsystems + uvicorn
 ├── requirements-linux.txt    # Linux deps (fastapi, uvicorn, aiosqlite, PyYAML + test deps)
 ├── scripts/
+│   ├── config_carry.py       # re-run of the setup script keeps the admin's network + tunables
+│   │                         # (reads the old config.yaml, merges nested keys back; stdlib only)
 │   ├── setup_gateway_kali.sh # Linux: sysctl, client-subnet NAT, dnsmasq, ifb,
 │   │                         #   dnslog fragment + logrotate, systemd unit
 │   ├── topology.sh           # runtime LAN/WAN applier (panel-invoked, env-fed)
 │   ├── test_pppoe.sh         # throwaway PPPoE dial — test creds, no config change
 │   ├── update_oui.py         # regenerate quota/oui.txt from the IEEE registry
 │   ├── replay_nft_startup.sh # replay the engine's startup nft command sequence (debug)
-│   └── quota-manager.openwrt # OpenWrt procd service script for low-power router daemon
+│   └── netrex.openwrt # OpenWrt procd service script for low-power router daemon
 ├── core/
 │   ├── config.py             # config.yaml -> typed Config dataclasses
 │   ├── logging_setup.py      # non-blocking QueueHandler -> writer thread -> rotating file
@@ -2307,6 +2729,8 @@ QuotaManager/
 │   ├── vpn_parser.py         # parse_vpn_link (VLESS/VMess/Trojan/Shadowsocks/WireGuard),
 │   │                         #   sing-box config generator, validation via sing-box check
 │   ├── upnp.py               # UPnP/NAT-PMP: miniupnpd supervisor, inet quota_upnp, router relay
+│   ├── migration/            # server take-over: identity/role/epoch, LAN discovery, DHCP+ARP probes,
+│   │                         #   preflight, pairing code (TLS + X25519), bundle, network hand-off
 │   ├── tailscale.py          # built-in Tailscale remote access: status parse, install,
 │   │                         #   connect (sign-in link), disconnect; interface tailscale0
 │   ├── startup_health.py     # startup self-heal: ensure NAT table (+NAT66, ip6 DNS redirect),
@@ -2314,6 +2738,7 @@ QuotaManager/
 │   ├── flows.py              # FlowSampler: conntrack byte deltas -> per-device top remote destinations
 │   │                         #   (+ dnsmasq reply IP->name cache, off-thread reverse DNS)
 │   ├── ipv6_probe.py         # Ipv6Probe: ISP IPv6 reachability probe (600 s, hysteresis)
+│   ├── power_policy.py       # app-owned no-sleep policy: masks sleep targets + logind drop-in (engine.prevent_sleep)
 │   ├── ipv6_setup.py         # app-owned IPv6 host config: dnsmasq RA fragment, sysctl fragment,
 │   │                         #   box-DNS fix (nmcli), dnsmasq rollback, kill-switch
 │   ├── topology.py           # WAN-topology detection: is ppp0 up (for the WAN tab)?
@@ -2367,9 +2792,11 @@ QuotaManager/
     ├── test_topology.py      # detect_ppp / check_internet probes (fake `ip`)
     ├── test_vpn.py           # VpnManager, link parsing, config generation, and REST API
     ├── test_upnp.py          # UPnP settings/renderers, supervisor with a fake host, relay, firewall hook, REST
+    ├── test_migration.py     # take-over: code/MITM, discovery parsing, probes, bundle, hand-off order, 2-box E2E, 423 freeze
     ├── test_tailscale.py     # Tailscale status/states/install/connect, API routes, firewall rule
     ├── test_new_ui.py        # dashboard at /, /ui/ redirect, no inline script/external URL, AR/EN key parity
     ├── test_flows.py         # live-traffic destination naming (DNS names, RDAP owners)
+    ├── test_power_policy.py  # no-sleep self-heal (idempotent, same drop-in as the setup script)
     ├── test_ipv6_setup.py    # dual-stack host setup (SLAAC/DHCPv6 on a ULA, NAT66)
     ├── test_ipv6_probe.py    # IPv6 reachability probe + fallback state
     ├── test_startup_health.py# startup self-heal (NAT table, sysctl forwarding, nftables config)
@@ -2643,9 +3070,146 @@ Each item below was a real outage on a live gateway; the regression test is name
 
 ### Firewall persistence & self-heal (`quota/firewall.py`)
 - Runtime master = DB setting `firewall_config`; every `persist_config` also writes `<db dir>/firewall_config.json` and `load_config` restores the DB from it when the DB value is empty. Snapshots default to `<db dir>/firewall_snapshots` (never the app folder, which deploys replace).
-- **Revert semantics**: `safe_apply` captures the config that was running *before* persisting the new one (falling back to `firewall_last_good`, then the sanitized new config when it is the very first apply since boot), and `revert_last_good` re-applies it **and persists it**, so a restart never resurrects the reverted rules. A second apply followed by Revert goes back exactly one step, not to the first apply since boot. [`tests/test_firewall.py`]
+- **Revert semantics**: `safe_apply` writes the newly applied config to `firewall_last_good` and the config that was running *before* it to `firewall_prev_good` (falling back to `firewall_last_good`, then the sanitized new config when it is the very first apply since boot); `revert_last_good` re-applies `firewall_prev_good` (one-step undo) **and persists it**, so a restart never resurrects the reverted rules. After a Revert the reverted config becomes the new last-good and the undo is consumed — a second Revert is a no-op, never a toggle back to the config just reverted away from. [`tests/test_firewall.py`]
 - LAN mode: `fw_forward` accepts the local subnets before custom rules, so custom *deny* rules whose source is a local subnet cannot match (the UI says so on the rules card); `sanitize` also refuses client-subnet-wide denies and bans of protected IPs.
 - `reconcile` (every tick) re-applies when `nft list table inet quota_firewall` fails (external `flush ruleset`), and clears a sticky `available=False` after 60 s (not when nft is missing).
+
+**Validation boundary + atomic apply + quarantine (P0-1, 2026-11-29).** Before
+this fix an IPv6 value in any firewall field reached nft, where the first
+failing command aborted the script *after* the `flush table` had already run
+— the box sat fail-open (no rules, no bans, no WAN default-deny) until the
+next reconcile, and the poison was persisted first, so it re-poisoned on
+every boot. Three layers now stop that, in order:
+- **Gate 1 — API (Pydantic).** `api/schemas.py:543-574` validates every
+  firewall address field as IPv4-only (`_validate_ipv4_cidr` /
+  `_validate_ipv4_address`, `parsed.version != 4` raises); the typed
+  `SynFlood` / `BruteForce` / `ScanDetect` models replace the bare
+  `Optional[dict]`s, with bounds shared with `quota/firewall.py:139`
+  (`SYN_FLOOD_RATE_MIN/MAX`, …). A failure is an HTTP 422 with a
+  structured error (`{code: "ipv6_not_supported" | "bad_cidr" |
+  "bad_number", field, value}`), and the UI maps `code` → a translated
+  string (`web/js/pages/security.js`) instead of showing the raw Pydantic
+  message. Client-side v4 pre-validation in the dialogs is hardening only;
+  the server is the gate.
+- **Gate 2 — `validate_config()` (`quota/firewall.py:335`).** The pure
+  validator behind both the API and the manager: `_check_ip` flags any v6
+  value in `rules[].src/dst`, `services[].source`,
+  `port_forwards[].target_ip`, `allow_cidrs[]`, `deny_cidrs[]`, `dmz`,
+  `probe_ip` (reason `ipv6_not_supported`), and `_GUARD_BOUNDS` flags
+  out-of-range / non-numeric guard values (reason `bad_number`). Field
+  names use the `rules[0].src` / `allow_cidrs[1]` / `syn_flood.rate`
+  shape, so one message fits both surfaces. Garbage (non-v6) CIDRs are
+  NOT flagged here — `sanitize()` drops those with a warning (the
+  legacy-tolerant path for stored configs).
+- **Gate 3 — `safe_apply()` re-validation (`:1439`).** The manager
+  re-runs `validate_config()` before any persist or nft call, so direct
+  callers (reconcile, watchdog) hit the same gate as the API. `_cidr` /
+  `_as_ip` (`:102-130`) are the narrowest gate: they parse with
+  `ip_network` / `ip_address` and return `None` unless `.version == 4`,
+  so a v6 value is indistinguishable from garbage downstream and can
+  never be rendered into a rule. A v6 *deny* value used to crash
+  `sanitize()` with an uncaught `TypeError` → HTTP 500 (mixed-family
+  `subnet_of` raises `TypeError`, not `ValueError`); `is_protected()`
+  (`:1058`) now catches both, so it is a clean 422 like every other v6
+  field (AC1.6). `sanitize()` (`:1042`) returns a per-entry drop reason
+  for ALL lists — allow-drops were silent before (P1-9), so the dashboard
+  showed entries as enforced that the kernel never saw; the warnings ride
+  in `load_warnings` / `status()` / `GET /api/firewall`.
+- **Atomic apply (`apply()`, `:1341`).** The already-rendered command
+  list is serialized to ONE nft script — `add table` then `flush table`
+  (`render_commands`, `:457-458`) then all chains/rules/sets — written by
+  `_write_nft_script()` (`:1404`) as a temp file under the state dir,
+  created atomically with `os.open(O_CREAT | O_EXCL, 0o600)` (no 0644
+  window) and deleted after the apply (`finally` + `unlink`). The script
+  runs as `nft --check -f <file>` (dry run) then `nft -f <file>`; a
+  mid-script failure rolls the whole batch back — including the flush,
+  which is inside the transaction. The `--check` call goes through
+  `_run_command` directly, NOT `_run`: a validation failure is a config
+  error, not an nft outage, and must not mark the firewall unavailable.
+  `_run`'s `"File exists"` tolerance stays only for the one-off
+  `add element` / `delete element` ban paths. (Build-then-swap was
+  considered and NOT adopted — no swap primitive exists in the code.)
+- **Persist-after-success + `firewall_last_good` / `firewall_prev_good`
+  semantics (`safe_apply()`, `:1439`).** Order is the fix: validate → sanitize →
+  snapshot the pre-apply ruleset → apply (in-memory config only) → on
+  success: `persist_config` (DB setting + mirror file + runtime master)
+  + write `firewall_last_good` (the newly applied config) and
+  `firewall_prev_good` (the config in force before the apply). A failed
+  apply leaves the DB setting, the mirror, the in-memory master,
+  `firewall_last_good` and `firewall_prev_good` all untouched. **Two
+  rollback targets, not one (M-88-1, review fix on PR #88):**
+  `firewall_last_good` is the config that JUST applied — the fallback a
+  poisoned stored config boots onto (quarantine) — so a good apply is
+  never lost to a later poisoned save; `firewall_prev_good` is the
+  config in force before the last successful apply and is read ONLY by
+  the watchdog auto-revert and manual Revert (one-step undo). The
+  `enabled=False` branch now checks `apply()`'s return (it used to
+  ignore it and report success) and writes both keys as well.
+  `revert_last_good()` (`:1524`) loads its candidate through the
+  validating loaders (`_load_prev_good()`, falling back to
+  `_load_last_good()`), never raw from the DB — a stored rollback
+  target that fails validation makes Revert fail naming the fields
+  instead of applying anything (L-88-2); on success the reverted config
+  becomes the new last-good and the undo is consumed, so a second
+  Revert cannot toggle back to the config just reverted away from. It
+  checks its apply result and persists only on success (it used to return
+  `{"ok": True, "applied": True}` unconditionally and persist even on
+  failure); the reverted rules become the stored config too, so a restart
+  never resurrects them. A second apply followed by Revert goes back
+  exactly one step, not to the first apply since boot. `ban_ip` /
+  `unban_ip` (`:1610-1660`) check `_run()`'s return and return `False` on
+  failure (P1-10) — kernel first, memory second, so a failed nft call
+  never records a ban the kernel never saw; the route returns 400/500 and
+  the UI does not toast `fw.banned`. (Side-effect this ends: a v6 value
+  recorded in `_bans` used to make every later apply's `_reseed_bans`
+  fail.) The watchdog re-verifies management reachability after
+  `watchdog_seconds` and auto-reverts to the pre-apply config
+  (`firewall_prev_good`) on failure.
+- **Quarantine-on-load (`load_config()` / `_quarantine_poison()`,
+  `:863-1000`).** `load_config` is the single choke point for reconcile,
+  `GET /api/firewall` and `POST /api/firewall`. A stored config that fails
+  `validate_config` (IPv6 values, bad numeric guards — the poison the old
+  persist-before-apply bug wrote) is QUARANTINED, never applied. The
+  poison is renamed, never deleted, in BOTH stores: the DB setting becomes
+  `firewall_config_quarantined_<UTC ts>` (`%Y%m%d-%H%M%S`, gmtime) and
+  the mirror file becomes `firewall_config.json.quarantined-<ts>` — the
+  mirror rename happens only when the mirror's own content is poison too
+  (a good mirror is overwritten with the replacement, not renamed away);
+  quarantining only the DB would re-poison on the next boot via the
+  mirror-restore path. The box then runs `firewall_last_good` if present
+  and valid, else factory defaults (`FirewallConfig()`); the replacement
+  good config is written into both stores. Visibility: `log.warning` + a
+  DB event (`FW: quarantined invalid firewall config …; backup: …`),
+  `status()` gains `quarantined: {reason, fields, backup}` (`:1804`),
+  exposed via `GET /api/firewall`, and the Security page renders it with
+  the `fw.quarantined` / `fw.quarantined.defaults` /
+  `fw.quarantined.file` strings (`web/js/pages/security.js:167`).
+  Idempotence: quarantine happens once per process (`self._quarantine`
+  flag, `:777-778`) — a stored poison that survives (e.g. a failed
+  good-config write) is ignored, never re-flushed, and reconcile never
+  retries a quarantined config. Asymmetry to know: a v6 *deny* value
+  never persisted (the `TypeError` crash path), so there is nothing to
+  quarantine for it; quarantine targets are v6 allow / service / forward
+  / dmz / geo values and bad numeric dicts, which DID persist. A stored
+  config that merely carries garbage (invalid CIDRs, bad ports) is NOT
+  quarantined — it is sanitized on the display path with named warnings
+  and the stored JSON is left untouched (silently rewriting it would
+  destroy the admin's original data with no backup; the next save
+  sanitizes + stores a clean config anyway).
+- **KNOWN LIMITATION — set staleness (NOT fixed in this PR, follow-up).**
+  Removing an allow/deny entry from the config never removes it from the
+  kernel set: `flush table` clears rules but NOT set elements (proved in a
+  user namespace; `FakeNft` models this, `tests/test_firewall.py:323-325`),
+  and render emits `add element` for the current lists but no `delete
+  element` — the only `delete element` in the firewall path is the
+  one-off `unban_ip`. `add table` on an existing table is a no-op, and no
+  code path destroys the table, so a removed allow/deny entry stays
+  enforced in the kernel across re-applies and restarts while the
+  dashboard shows the stored (clean) config. Fixing it needs its own
+  design decision (emit explicit `delete element` for removed entries,
+  or destroy + recreate the table on apply) — it is tracked as follow-up
+  work, not fixed here; do not present it as fixed.
+
 
 ## Open when everyone is out of quota (on by default)
 
@@ -2662,3 +3226,28 @@ flag) and subtracted in `get_period_usage*`, `get_usage_before_and_on` and
 `get_user_usage_on`, so the GB added later is never eaten by it. Reports still show
 the real usage. Switch: setting `free_when_exhausted` (`/api/free-mode`, Quota page);
 the transition is logged as an event.
+
+### Keeping the gateway awake (`quota/power_policy.py`)
+
+A suspended gateway takes the internet down for everyone and stops all accounting; the
+default logind policy suspends a laptop on lid close. In Dec 2026 a real gateway slept for
+about five days (no DHCP/DNS log, no usage rows, `logrotate.timer` catching up on wake).
+`ensure_no_sleep()` runs from `_startup_self_heal` (so on every start/update, with no manual
+step): it masks `sleep/suspend/hibernate/hybrid-sleep.target` and writes
+`/etc/systemd/logind.conf.d/netrex-nosleep.conf` (lid/suspend keys/IdleAction = ignore), then
+HUPs `systemd-logind` (never `restart`, which can end login sessions). It is idempotent (a
+second run changes nothing), never raises, and skips hosts without systemd. The setup script
+writes the identical drop-in (`tests/test_power_policy.py` keeps them in sync). Opt out with
+`engine.prevent_sleep: false` in `config.yaml`.
+
+### Admin session takeover notice
+
+The dashboard stays single-admin, single-session (`settings.session_token`). When a sign-in replaces
+a session that is still valid on ANOTHER browser (the request carries no cookie, or a different one),
+`_issue_session` stores who signed in (`_describe_client`: source IP, MAC from `EngineSnapshot.ip_to_mac`
+or the lease, device name from `devices`) under the SHA-256 of the OLD cookie in `settings.session_replaced`
+(last 5, `SESSION_TTL_SEC`), and writes a `warn` event. `GET /api/me` returns `replaced_by` only for a
+request whose cookie hashes to such a record, so nobody else learns about the last sign-in. Logout and a
+password change set the token to empty (not a takeover). The UI (`web/js/main.js`) asks `/api/me` on a 401
+and `boot()` and shows the notice on the sign-in screen (`login.replaced*` keys, en + ar).
+

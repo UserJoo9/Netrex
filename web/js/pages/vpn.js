@@ -13,15 +13,29 @@ function ensurePolling(ctx) {
   if (timer) return;
   timer = setInterval(async () => {
     if (!mine()) { clearInterval(timer); timer = null; return; }
-    await Promise.allSettled([loadStatus(), loadLogs()]);
+    await Promise.allSettled([loadStatus(), loadRouting(), loadLogs()]);
     ctx.touch();
   }, 3000);
 }
-const fail = (e) => toast(`${t("vpn.failed")}: ${e.message}`, "bad");
+const fail = (e) => {
+  // Verification failures carry a structured server message ("VPN
+  // verification failed at <check>: <detail> …") — toast its translated
+  // form instead of the raw English text; every other error keeps the
+  // existing "Failed: <message>" toast.
+  const m = String(e.message || "");
+  if (m.startsWith("VPN verification failed at pinning:")) {
+    const host = (m.match(/hostname '([^']+)'/) || [])[1];
+    if (host) return toast(t("vpn.pin_failed").replace("{host}", host), "bad");
+  }
+  if (m.startsWith("VPN verification failed at ")) {
+    return toast(t("vpn.verify_failed").replace("{msg}", m.slice("VPN verification failed at ".length)), "bad");
+  }
+  return toast(`${t("vpn.failed")}: ${m}`, "bad");
+};
 async function act(ctx, key, fn, ok) {
   busy = key; ctx.touch();
   try { await fn(); if (ok) toast(ok, "ok"); } catch (e) { fail(e); }
-  finally { busy = null; await Promise.allSettled([loadStatus(), loadNodes(), loadLogs()]); ctx.touch(); }
+  finally { busy = null; await Promise.allSettled([loadStatus(), loadNodes(), loadRouting(), loadLogs()]); ctx.touch(); }
 }
 
 function nodeDialog(ctx, node) {
@@ -69,13 +83,22 @@ function hero(ctx, st) {
   };
   const up = st?.uptime_seconds || 0;
   const mini = (l, v) => h("div", { class: "mini" }, h("div", { class: "l" }, l), h("div", { class: "v num" }, v));
+  // While connecting, verification can take up to 30 s — show the
+  // "verifying…" sub-label in the existing sub line so the hero does not
+  // look stuck on "Connecting…".
+  const nodeLine = st?.active_node_name ? `${st.active_node_name} · ${(st.protocol || "vless").toUpperCase()} · ${st.interface || ""}` : t("vpn.nonode");
+  const sub = state === "connecting" ? (st?.active_node_name ? `${nodeLine} · ${t("vpn.verifying")}` : t("vpn.verifying")) : nodeLine;
   return h("div", { class: "card" },
     h("div", { class: "hero" },
       h("div", { class: "state" }, h("span", { class: "badge-dot " + (on ? "on" : state === "connecting" ? "connecting" : state === "error" ? "error" : "") }),
         h("div", {}, h("h2", {}, label),
-          h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "13px" } },
-            st?.active_node_name ? `${st.active_node_name} · ${(st.protocol || "vless").toUpperCase()} · ${st.interface || ""}` : t("vpn.nonode")))),
+          h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "13px" } }, sub))),
       h("button", { class: "btn " + (on ? "danger" : "primary"), disabled: busy === "hero", onclick: onClick }, busy === "hero" ? t("common.loading") : on ? t("vpn.disconnect") : t("vpn.connect"))),
+    // P0-4 (b): the tunnel is IPv4-only — warn under the Connected label
+    // with the same weight as the last_error warnbox, so the hero never
+    // reads as "everything goes through the VPN". Keep this here: if it is
+    // ever dropped, the "Via VPN" pills below become the lie again.
+    on ? h("div", { class: "warnbox" }, t("vpn.v6warn")) : null,
     st?.last_error ? h("div", { class: "warnbox" }, st.last_error) : null,
     h("div", { class: "grid g-6", style: { "margin-block-start": "16px" } },
       mini(t("vpn.down"), fmtBytes((st?.speed_down_bps || 0) / 8) + t("unit.ps")), mini(t("vpn.up"), fmtBytes((st?.speed_up_bps || 0) / 8) + t("unit.ps")),
@@ -130,12 +153,19 @@ function routing(ctx) {
   requestAnimationFrame(() => { list.scrollTop = routeTop; });
   const fill = () => { const items = visible(); list.replaceChildren(...(items.length ? items.map((x) => h("div", { class: "route-row" },
       h("div", { class: "grow" }, h("div", { class: "name" }, x.name), x.mac ? h("div", { class: "sub mono" }, iso(x.mac)) : null),
-      h("span", { class: "pill " + (x.route_vpn ? "ok" : "") }, x.route_vpn ? t("vpn.via_vpn") : t("vpn.direct")),
+      h("span", { class: "pill " + (x.route_vpn_effective ? "ok" : "") }, x.route_vpn_effective ? t("vpn.via_vpn") : t("vpn.direct")),
       toggle(x.route_vpn, x.name, () => set([x], !x.route_vpn)))) : [h("div", { class: "empty" }, t("ov.nousers"))])); };
   fill();
+  // Why the pills read Direct even for Via-VPN rows: the server reports
+  // the effective state; when the VPN is off it wins over a share-off
+  // state (one line, never on the healthy path).
+  const vpnState = vpn.routing.vpn || {};
+  const note = vpnState.connected === false ? t("vpn.routing.note.off")
+    : vpnState.share_enabled === false ? t("vpn.routing.note.shareoff") : null;
   return h("div", { class: "card" },
     h("div", { class: "card-head" }, h("div", {}, h("h2", { style: { margin: "0" } }, t("vpn.routing")), h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "12.5px" } }, t("vpn.routing.d"))), h("div", { class: "grow" }),
       h("button", { class: "btn sm", onclick: all(true) }, t("vpn.route_all")), h("button", { class: "btn sm", onclick: all(false) }, t("vpn.direct_all"))),
+    note ? h("div", { class: "sub", style: { color: "var(--text-3)", "font-size": "12.5px", "margin-block-end": "12px" } }, note) : null,
     h("div", { style: { display: "flex", gap: "8px", "margin-block-end": "12px", "flex-wrap": "wrap" } },
       h("div", { class: "seg" }, ["users", "devices"].map((k) => h("button", { "aria-pressed": String(tab === k), onclick: () => { tab = k; ctx.touch(); } }, t("vpn.tab." + k)))),
       h("input", { class: "input", style: { flex: "1", "min-width": "140px" }, placeholder: t("vpn.search"), value: query, "aria-label": t("vpn.search"), oninput: (e) => { query = e.target.value; fill(); } })),

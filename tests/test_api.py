@@ -110,6 +110,97 @@ def test_login_rate_limit(client):
     assert r.status_code == 429
 
 
+def test_login_settings_defaults(client):
+    """Fresh DB (no keys saved): the settings endpoint serves today's
+    behaviour — 12 attempts / 1800 s."""
+    c, _, _ = client
+    r = c.get("/api/login/settings")
+    assert r.status_code == 401  # auth required
+    _login(c)
+    r = c.get("/api/login/settings")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"lockout_attempts": 12, "lockout_seconds": 1800}
+
+
+def test_login_settings_persist_and_read_back(client):
+    """Saving new values persists them in the DB settings store and a
+    partial save leaves the other value untouched."""
+    c, db, _ = client
+    _login(c)
+    r = c.post("/api/login/settings",
+               json={"lockout_attempts": 3, "lockout_seconds": 60})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"lockout_attempts": 3, "lockout_seconds": 60}
+    r = c.get("/api/login/settings")
+    assert r.json() == {"lockout_attempts": 3, "lockout_seconds": 60}
+    stored = _get_loop().run_until_complete(
+        db.get_setting("login_lockout_attempts", ""))
+    assert stored == "3"
+    stored = _get_loop().run_until_complete(
+        db.get_setting("login_lockout_seconds", ""))
+    assert stored == "60"
+    # partial save: only the attempts change
+    r = c.post("/api/login/settings", json={"lockout_attempts": 5})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"lockout_attempts": 5, "lockout_seconds": 60}
+
+
+def test_login_settings_enforcement(client):
+    """The login path enforces the SAVED values: with attempts=3,
+    lockout=60, the 4th consecutive failure arms a 60 s lockout and the
+    next attempt gets 429 with Retry-After <= 61."""
+    c, _, _ = client
+    _login(c)
+    r = c.post("/api/login/settings",
+               json={"lockout_attempts": 3, "lockout_seconds": 60})
+    assert r.status_code == 200, r.text
+    for i in range(4):
+        r = c.post("/api/login", json={"password": f"wrong-{i}"})
+        assert r.status_code == 401, r.text
+    r = c.post("/api/login", json={"password": "wrong-4"})
+    assert r.status_code == 429, r.text
+    retry_after = int(r.headers.get("Retry-After", "0"))
+    assert 1 <= retry_after <= 61
+
+
+def test_login_settings_invalid(client):
+    """Out-of-range values are rejected (422): attempts 1-100,
+    seconds 60-86400."""
+    c, _, _ = client
+    _login(c)
+    for body in ({"lockout_attempts": 0}, {"lockout_attempts": 101},
+                 {"lockout_seconds": 30}, {"lockout_seconds": 86401},
+                 {"lockout_attempts": "three"}):
+        r = c.post("/api/login/settings", json=body)
+        assert r.status_code == 422, (body, r.text)
+    # rejected saves changed nothing
+    r = c.get("/api/login/settings")
+    assert r.json() == {"lockout_attempts": 12, "lockout_seconds": 1800}
+
+
+def test_login_settings_survive_restart(tmp_path):
+    """Saved values survive a restart: a second app instance over the
+    same DB reads them at startup (lifespan load)."""
+    database = _db.Database(tmp_path / "restart.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0, tzinfo=TZ))
+    holder = SnapshotHolder()
+
+    async def _init():
+        await database.connect()
+        await database.set_setting("login_lockout_attempts", "3")
+        await database.set_setting("login_lockout_seconds", "60")
+
+    _get_loop().run_until_complete(_init())
+    app = create_app(database, service, holder)
+    with TestClient(app) as c:
+        _login(c)
+        r = c.get("/api/login/settings")
+        assert r.status_code == 200, r.text
+        assert r.json() == {"lockout_attempts": 3, "lockout_seconds": 60}
+    _get_loop().run_until_complete(database.close())
+
+
 def test_legacy_password_hash_verified_and_rehashed(client):
     """Pre-v0.2.1 hashes were PBKDF2 at 200k in the 2-part format — they must
     still verify, and a successful login must upgrade the stored hash to the
@@ -446,6 +537,31 @@ def test_bundle_reset_day_0_disables_auto_reset(client):
     dash = c.get("/api/dashboard").json()
     assert dash["bundle"]["days_left"] == -1
     assert dash["bundle"]["period_end"] == ""
+    # no renewal date: the forecast falls back to a 30-day estimate
+    b = dash["bundle"]
+    assert b["forecast_estimated"] is True
+    assert b["forecast_end"]
+    assert 0 <= b["forecast_days_left"] <= 30
+
+
+def test_dashboard_forecast_not_estimated_with_renewal_day(client):
+    c, _, _ = client
+    _login(c)
+    assert c.post("/api/bundle", json={"reset_day": 10}).status_code == 200
+    b = c.get("/api/dashboard").json()["bundle"]
+    assert b["forecast_estimated"] is False
+    assert b["forecast_end"] == b["period_end"]
+    assert b["forecast_days_left"] == b["days_left"]
+
+
+def test_estimated_period_end():
+    import datetime as dt
+    from core import timeutil
+    d = dt.date(2026, 12, 8)
+    assert timeutil.estimated_period_end("2026-12-01", d) == ("2026-12-31", 23)
+    # ran past the estimated cycle: days left stays 0
+    assert timeutil.estimated_period_end("2026-10-01", d) == ("2026-10-31", 0)
+    assert timeutil.estimated_period_end("", d) == ("", -1)
 
 
 def test_bundle_period_type_round_trip(client):
@@ -1156,8 +1272,74 @@ def test_wan_endpoint_defaults(client):
     r = c.get("/api/wan")
     assert r.status_code == 200
     assert r.json() == {"pppoe_user": "", "pppoe_password": "********",
-                        "pppoe_has_password": False, "wan_if": ""}
+                        "pppoe_has_password": False, "wan_if": "",
+                        "lan_binding": {"state": "unknown", "reason": "not reported"}}
     assert c.get("/api/dashboard").json()["wan"] == {}
+
+
+def test_repair_lan_bindings_requires_auth_and_returns_live_state(tmp_path):
+    database = _db.Database(tmp_path / "lan-repair.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+
+    async def repair():
+        return {"state": "healthy", "active": "enp10s0f1",
+                "dhcp_v4": "enp10s0f1", "dhcp_v6": "enp10s0f1",
+                "shaper": "enp10s0f1", "reason": ""}
+
+    app = create_app(database, service, holder, lan_binding_repair=repair)
+    with TestClient(app) as client:
+        assert client.post("/api/wan/repair-lan").status_code == 401
+        _login(client)
+        response = client.post("/api/wan/repair-lan")
+        assert response.status_code == 200
+        assert response.json()["lan_binding"]["active"] == "enp10s0f1"
+    _get_loop().run_until_complete(database.close())
+
+
+def test_repair_lan_bindings_reports_unavailable_workflow(client):
+    c, _, _ = client
+    _login(c)
+    assert c.post("/api/wan/repair-lan").status_code == 503
+
+
+def test_repair_lan_bindings_returns_verified_state_when_incomplete(tmp_path):
+    database = _db.Database(tmp_path / "lan-repair-incomplete.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    observed = {"state": "degraded", "configured": "eno1",
+                "active": "enp10s0f1", "dhcp_v4": "eno1",
+                "dhcp_v6": "", "shaper": "enp10s0f1",
+                "reason": "dnsmasq DHCPv4 socket is still on eno1"}
+    app = create_app(database, service, holder,
+                     lan_binding_repair=lambda: observed)
+    with TestClient(app) as client:
+        _login(client)
+        response = client.post("/api/wan/repair-lan")
+        assert response.status_code == 503
+        assert response.json()["detail"]["lan_binding"] == observed
+        assert response.json()["detail"]["message"] == observed["reason"]
+    _get_loop().run_until_complete(database.close())
+
+
+def test_repair_lan_bindings_reports_ambiguous_selection_as_conflict(tmp_path):
+    database = _db.Database(tmp_path / "lan-repair-ambiguous.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    observed = {"state": "degraded", "configured": "eno1", "active": "",
+                "dhcp_v4": "", "dhcp_v6": "", "shaper": "eno1",
+                "reason": "Multiple active wired links remain; select the LAN link."}
+    app = create_app(database, service, holder,
+                     lan_binding_repair=lambda: observed)
+    with TestClient(app) as client:
+        _login(client)
+        response = client.post("/api/wan/repair-lan")
+        assert response.status_code == 409
+        assert response.json()["detail"]["lan_binding"] == observed
+    _get_loop().run_until_complete(database.close())
 
 
 def test_dashboard_surfaces_wan_status(tmp_path):
@@ -1183,6 +1365,7 @@ def test_dashboard_surfaces_wan_status(tmp_path):
             **expected,
             "pppoe_user": "", "pppoe_password": "********",
             "pppoe_has_password": False, "wan_if": "",
+            "lan_binding": {"state": "unknown", "reason": "not reported"},
         }
         assert c.get("/api/dashboard").json()["wan"] == expected
     _get_loop().run_until_complete(database.close())
@@ -3220,3 +3403,465 @@ def test_internet_schedule_api(client):
     assert c.delete(f"/api/schedules/{s['id']}").status_code == 200
     assert c.delete(f"/api/schedules/{s['id']}").status_code == 404
     assert c.get("/api/schedules").json()["schedules"] == []
+
+
+def test_dashboard_socket_is_closed_when_the_session_is_replaced(client):
+    c, _, _ = client
+    """Regression: the /ws handshake was the only auth check, so after another
+    sign-in (or a logout) the old browser kept getting live snapshots and never
+    returned to the login screen until a manual refresh. A new login/logout
+    must now end every older socket with code 4401."""
+    from starlette.websockets import WebSocketDisconnect
+
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        # A second sign-in (another device) rotates the single session token.
+        assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 4401
+
+
+def test_dashboard_socket_is_closed_on_logout(client):
+    c, _, _ = client
+    from starlette.websockets import WebSocketDisconnect
+
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        assert c.post("/api/logout").status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 4401
+
+
+def test_dashboard_socket_survives_while_the_session_is_current(client):
+    c, _, _ = client
+    _login(c)
+    with c.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        ws.send_text("ping")
+        assert ws.receive_json()["type"] == "pong"
+
+
+# -- single admin session: tell the signed-out device who took over ----------
+
+def _cookie_hdr(token):
+    return {"cookie": f"qmsession={token}"}
+
+
+def _new_session(c):
+    """Sign in as ANOTHER device (no cookie yet): the new session replaces the
+    previous one. Returns the new cookie."""
+    c.cookies.clear()
+    assert c.post("/api/login", json={"password": "admin"}).status_code == 200
+    return c.cookies.get("qmsession")
+
+
+def test_replaced_session_is_told_who_signed_in(client):
+    c, db, _ = client
+    first = _new_session(c)
+    # a second sign-in (another device) replaces the only session
+    second = _new_session(c)
+    assert not _me_state(c, first)["authenticated"]
+    me = c.get("/api/me", headers=_cookie_hdr(first)).json()
+    assert me["authenticated"] is False
+    who = me["replaced_by"]
+    assert set(who) == {"ip", "mac", "name", "at"}
+    assert who["ip"]  # the TestClient's source address
+    assert who["at"] > 0
+    # the NEW session is fine and learns nothing about the old one
+    assert c.get("/api/me", headers=_cookie_hdr(second)).json() == {"authenticated": True}
+
+
+def _me_state(c, token):
+    return c.get("/api/me", headers=_cookie_hdr(token)).json()
+
+
+def test_replaced_by_is_never_shown_to_a_stranger(client):
+    c, _, _ = client
+    _new_session(c)
+    _new_session(c)
+    assert c.get("/api/me", headers=_cookie_hdr("not-a-real-cookie")).json() == {"authenticated": False}
+    assert c.get("/api/me", headers={"cookie": ""}).json() == {"authenticated": False}
+
+
+def test_logout_then_login_is_not_reported_as_a_takeover(client):
+    c, db, _ = client
+    a = _new_session(c)
+    c.post("/api/logout", headers=_cookie_hdr(a))
+    _new_session(c)
+    assert "replaced_by" not in _me_state(c, a)
+    rows = _get_loop().run_until_complete(db.conn.execute_fetchall(
+        "SELECT message FROM events ORDER BY id DESC LIMIT 10"))
+    assert not any("ended" in r["message"] for r in rows)
+
+
+def test_takeover_is_written_to_the_activity_log_with_ip(client):
+    c, db, _ = client
+    _new_session(c)
+    _new_session(c)
+    rows = _get_loop().run_until_complete(db.conn.execute_fetchall(
+        "SELECT message, level FROM events ORDER BY id DESC LIMIT 5"))
+    ended = [r for r in rows if "ended" in r["message"]]
+    assert ended and ended[0]["level"] == "warn"
+    assert "signed in from" in ended[0]["message"]
+
+
+def test_the_device_name_and_mac_come_from_the_lease(client):
+    c, db, _ = client
+    host = "testclient"  # starlette TestClient's default client host
+    async def seed():
+        d = await db.upsert_device("aa:bb:cc:dd:ee:77", name="Youssef-Laptop")
+        await db.set_lease("aa:bb:cc:dd:ee:77", host)
+        return d
+    _get_loop().run_until_complete(seed())
+    first = _new_session(c)
+    _new_session(c)
+    who = _me_state(c, first)["replaced_by"]
+    assert who["name"] == "Youssef-Laptop"
+    assert who["mac"] == "aa:bb:cc:dd:ee:77"
+
+
+def test_signing_in_again_on_the_same_browser_is_not_a_takeover(client):
+    """Same cookie = the same person; only a DIFFERENT device is reported."""
+    c, db, _ = client
+    first = _new_session(c)
+    assert c.post("/api/login", json={"password": "admin"}).status_code == 200  # cookie kept
+    assert "replaced_by" not in _me_state(c, first)
+
+# ---------------------------------------------------------------------------
+# 9a: DNS-history writer health is observable in the dashboard payload.
+# (RED: on the base create_app takes no dnslog_health_getter and the gateway
+# section carries no "dnslog" key at all.)
+# ---------------------------------------------------------------------------
+
+def test_dns_health_exposed_when_writer_stale(tmp_path):
+    """A stale/dead writer surfaces in GET /api/dashboard's gateway section —
+    the payload the Insights banner reads."""
+    from quota.service import QuotaService
+
+    database = _db.Database(tmp_path / "dns-health.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0,
+                                                  tzinfo=TZ))
+    holder = SnapshotHolder()
+    stale = {"enabled": True, "running": False,
+             "last_write_at": "2026-11-29T13:08:00+03:00",
+             "last_error": "database locked", "error_count": 3,
+             "queue_depth": 0}
+
+    async def _init():
+        await database.connect()
+
+    _get_loop().run_until_complete(_init())
+    app = create_app(database, service, holder,
+                     dnslog_health_getter=lambda: dict(stale))
+    try:
+        with TestClient(app) as c:
+            _login(c)
+            r = c.get("/api/dashboard")
+            assert r.status_code == 200, r.text
+            assert r.json()["gateway"]["dnslog"] == stale
+    finally:
+        _get_loop().run_until_complete(database.close())
+
+
+def test_dns_health_defaults_to_none_without_getter(client):
+    """Without a health getter (tests / degraded boot) the gateway section
+    still carries the key — as None — so the UI can tell 'unknown' from
+    'stale' instead of guessing."""
+    c, _, _ = client
+    _login(c)
+    r = c.get("/api/dashboard")
+    assert r.status_code == 200, r.text
+    assert r.json()["gateway"]["dnslog"] is None
+
+
+def test_dns_health_probe_failure_returns_none(tmp_path):
+    """A raising dnslog health probe must surface as None ('unknown'), not
+    as {"enabled": False, ...} — the UI treats enabled=False as 'disabled'
+    and renders NO banner, so a failed probe was reported as
+    healthy-by-configuration. (RED: the except returned the disabled dict.)"""
+    from quota.service import QuotaService
+
+    database = _db.Database(tmp_path / "dns-health-probe.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0,
+                                                  tzinfo=TZ))
+    holder = SnapshotHolder()
+
+    def _boom():
+        raise RuntimeError("health probe exploded")
+
+    async def _init():
+        await database.connect()
+
+    _get_loop().run_until_complete(_init())
+    app = create_app(database, service, holder,
+                     dnslog_health_getter=_boom)
+    try:
+        with TestClient(app) as c:
+            _login(c)
+            r = c.get("/api/dashboard")
+            assert r.status_code == 200, r.text
+            assert r.json()["gateway"]["dnslog"] is None, \
+                "a failed probe must read as unknown (None), not disabled"
+    finally:
+        _get_loop().run_until_complete(database.close())
+
+
+# --- 8a: "Via VPN" pill must show the EFFECTIVE state (Phase 2, TDD red) ---
+
+def _routing_user(client, name="Alice", vpn_bypass=False):
+    _, db, _ = client
+    return _get_loop().run_until_complete(
+        db.create_user(name=name, vpn_bypass=vpn_bypass))
+
+
+def _set_vpn_share(client, enabled: bool):
+    _, db, _ = client
+    _get_loop().run_until_complete(
+        db.set_setting("vpn_share_enabled", "1" if enabled else "0"))
+
+
+def _set_vpn_state(client, state: str):
+    c, _, _ = client
+    c.app.state.vpn_manager.state = state
+
+
+def _get_routing(client):
+    c, _, _ = client
+    _login(c)
+    r = c.get("/api/vpn/routing")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_routing_effective_false_when_disconnected(client):
+    """Intent true + VPN disconnected + share on -> pill must read Direct."""
+    _routing_user(client)
+    _set_vpn_share(client, True)
+    _set_vpn_state(client, "disconnected")
+    body = _get_routing(client)
+    assert body["vpn"] == {"connected": False, "share_enabled": True}
+    row = body["users"][0]
+    assert row["route_vpn"] is True
+    assert row["route_vpn_effective"] is False
+
+
+def test_routing_effective_false_when_share_off(client):
+    """Intent true + VPN connected + share off -> pill must read Direct."""
+    _routing_user(client)
+    _set_vpn_share(client, False)
+    _set_vpn_state(client, "connected")
+    body = _get_routing(client)
+    assert body["vpn"] == {"connected": True, "share_enabled": False}
+    row = body["users"][0]
+    assert row["route_vpn"] is True
+    assert row["route_vpn_effective"] is False
+
+
+def test_routing_effective_true_when_connected_and_share_on(client):
+    """Intent true + connected + share on -> the only Via VPN case."""
+    _routing_user(client)
+    _set_vpn_share(client, True)
+    _set_vpn_state(client, "connected")
+    body = _get_routing(client)
+    assert body["vpn"] == {"connected": True, "share_enabled": True}
+    row = body["users"][0]
+    assert row["route_vpn"] is True
+    assert row["route_vpn_effective"] is True
+
+
+def test_routing_effective_false_when_intent_false_even_if_connected(client):
+    """Intent false gates effective: no free upgrade when connected."""
+    _routing_user(client, name="Bob", vpn_bypass=True)
+    _set_vpn_share(client, True)
+    _set_vpn_state(client, "connected")
+    body = _get_routing(client)
+    assert body["vpn"] == {"connected": True, "share_enabled": True}
+    row = body["users"][0]
+    assert row["route_vpn"] is False
+    assert row["route_vpn_effective"] is False
+
+
+def test_routing_tolerates_status_probe_failure(client):
+    """A raising manager status probe must not 500 the routing tab:
+    it reads as not-connected (debug-logged), rows stay Direct."""
+    _routing_user(client)
+    _set_vpn_share(client, True)
+    c, _, _ = client
+    mgr = c.app.state.vpn_manager
+
+    async def _boom():
+        raise RuntimeError("status probe exploded")
+
+    orig = mgr.get_status
+    mgr.get_status = _boom
+    try:
+        body = _get_routing(client)
+    finally:
+        mgr.get_status = orig
+    assert body["vpn"] == {"connected": False, "share_enabled": True}
+    assert body["users"][0]["route_vpn_effective"] is False
+
+
+# ---------------------------------------------------------------------------
+# Delete browsing records for a period (POST /api/{users,devices}/{id}/history/delete)
+# ---------------------------------------------------------------------------
+
+def _hist_count(database, dev_id):
+    async def _q():
+        rows = await database.conn.execute_fetchall(
+            "SELECT COUNT(*) FROM dns_history WHERE device_id=?", (dev_id,))
+        return rows[0][0]
+    return _get_loop().run_until_complete(_q())
+
+
+def test_history_delete_requires_auth(client):
+    c, _, _ = client
+    assert c.post("/api/devices/1/history/delete",
+                  json={"period": "24h"}).status_code == 401
+    assert c.post("/api/users/1/history/delete",
+                  json={"period": "24h"}).status_code == 401
+
+
+def test_history_delete_device_last_24h_keeps_older_and_usage(client):
+    """24h deletes only buckets inside the last day; older history, other
+    devices and the usage bytes (what the quota is computed from) survive."""
+    c, database, service = client
+    _login(c)
+    dev = _seed_history_device(database, service, "del-24h", "192.168.2.90")
+    other = _seed_history_device(database, service, "del-24h-b", "192.168.2.91")
+    now_minute = _now_str()
+    run = _get_loop().run_until_complete
+    run(database.batch_add_dns_history([
+        (dev, now_minute, "new.com", 3),
+        (dev, _hours_ago(now_minute, 5), "mid.com", 2),
+        (dev, _hours_ago(now_minute, 48), "old.com", 1),
+        (other, now_minute, "keep.com", 1),
+    ]))
+    today = service._now().date().isoformat()
+    run(database.add_usage(dev, today, 2 * GB, 3 * GB))
+
+    def _used():
+        users = c.get("/api/dashboard").json()["users"]
+        return next(u["used_gb"] for u in users if u["name"] == "del-24h")
+    used_before = _used()
+    assert used_before > 0
+    before_usage = run(database.conn.execute_fetchall(
+        "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM usage_daily"))[0][0]
+
+    # Confirmation step: a dry run counts but deletes nothing.
+    r = c.post(f"/api/devices/{dev}/history/delete",
+               json={"period": "24h", "dry_run": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["matched"] == 2 and r.json()["deleted"] == 0
+    assert _hist_count(database, dev) == 3
+
+    r = c.post(f"/api/devices/{dev}/history/delete", json={"period": "24h"})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["deleted"] == 2
+    assert data["usage_changed"] is False
+    rows = run(database.conn.execute_fetchall(
+        "SELECT domain FROM dns_history WHERE device_id=?", (dev,)))
+    assert [x[0] for x in rows] == ["old.com"]
+    assert _hist_count(database, other) == 1
+    after_usage = run(database.conn.execute_fetchall(
+        "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM usage_daily"))[0][0]
+    assert after_usage == before_usage
+    assert _used() == used_before  # quota/consumed totals unchanged
+    # The action lands in the audit log.
+    ev = run(database.list_events(10))
+    assert any("Browsing records deleted" in e["message"] for e in ev)
+
+
+def test_history_delete_user_all_covers_every_device_only(client):
+    c, database, service = client
+    _login(c)
+    run = _get_loop().run_until_complete
+
+    async def _seed():
+        u = await database.create_user("del-user", _db.QUOTA_FIXED, 10.0)
+        a = await database.upsert_device("de:ad:be:ef:10:01", name="A", user_id=u.id)
+        b = await database.upsert_device("de:ad:be:ef:10:02", name="B", user_id=u.id)
+        return u.id, a.id, b.id
+    uid, a, b = run(_seed())
+    stranger = _seed_history_device(database, service, "del-stranger", "192.168.2.92")
+    now_minute = _now_str()
+    run(database.batch_add_dns_history([
+        (a, now_minute, "x.com", 1),
+        (a, _hours_ago(now_minute, 24 * 60), "ancient.com", 1),
+        (b, now_minute, "y.com", 1),
+        (stranger, now_minute, "z.com", 1),
+    ]))
+    r = c.post(f"/api/users/{uid}/history/delete", json={"period": "all"})
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted"] == 3
+    assert _hist_count(database, a) == 0 and _hist_count(database, b) == 0
+    assert _hist_count(database, stranger) == 1
+
+
+def test_history_delete_custom_range_inclusive(client):
+    c, database, service = client
+    _login(c)
+    dev = _seed_history_device(database, service, "del-custom", "192.168.2.93")
+    run = _get_loop().run_until_complete
+    run(database.batch_add_dns_history([
+        (dev, "2026-08-01 09:59", "before.com", 1),
+        (dev, "2026-08-01 10:00", "start.com", 1),
+        (dev, "2026-08-01 12:30", "end.com", 1),
+        (dev, "2026-08-01 12:31", "after.com", 1),
+    ]))
+    r = c.post(f"/api/devices/{dev}/history/delete", json={
+        "period": "custom", "start": "2026-08-01T10:00", "end": "2026-08-01T12:30"})
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted"] == 2
+    rows = run(database.conn.execute_fetchall(
+        "SELECT domain FROM dns_history WHERE device_id=? ORDER BY domain", (dev,)))
+    assert [x[0] for x in rows] == ["after.com", "before.com"]
+
+
+def test_history_delete_validation(client):
+    c, database, service = client
+    _login(c)
+    dev = _seed_history_device(database, service, "del-bad", "192.168.2.94")
+    assert c.post(f"/api/devices/{dev}/history/delete",
+                  json={"period": "1y"}).status_code == 422
+    assert c.post(f"/api/devices/{dev}/history/delete",
+                  json={"period": "custom"}).status_code == 400
+    assert c.post(f"/api/devices/{dev}/history/delete", json={
+        "period": "custom", "start": "2026-08-02T10:00",
+        "end": "2026-08-01T10:00"}).status_code == 400
+    assert c.post("/api/devices/999999/history/delete",
+                  json={"period": "all"}).status_code == 404
+    assert c.post("/api/users/999999/history/delete",
+                  json={"period": "all"}).status_code == 404
+
+
+def test_admin_display_name_roundtrip_and_validation(client):
+    """The sidebar name is display-only: stored in settings, shown in the
+    dashboard payload, normalised, and an empty value resets it. The sign-in
+    password is unaffected."""
+    c, db, _ = client
+    assert c.post("/api/profile", json={"display_name": "x"}).status_code == 401
+    _login(c)
+    assert c.get("/api/dashboard").json()["admin_name"] == ""
+    r = c.post("/api/profile", json={"display_name": "  Youssef   Ahmed "})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"display_name": "Youssef Ahmed"}
+    assert c.get("/api/dashboard").json()["admin_name"] == "Youssef Ahmed"
+    assert _get_loop().run_until_complete(
+        db.get_setting("admin_display_name", "")) == "Youssef Ahmed"
+    # Arabic is fine; markup, control chars and over-long names are rejected.
+    assert c.post("/api/profile", json={"display_name": "يوسف"}).status_code == 200
+    for bad in ("<script>alert(1)</script>", "a\x00b", "x" * 33):
+        assert c.post("/api/profile", json={"display_name": bad}).status_code == 422
+    assert c.get("/api/dashboard").json()["admin_name"] == "يوسف"
+    # Reset to default, and the session / password still work.
+    assert c.post("/api/profile", json={"display_name": ""}).status_code == 200
+    assert c.get("/api/dashboard").json()["admin_name"] == ""
+    assert c.get("/api/me").json() == {"authenticated": True}

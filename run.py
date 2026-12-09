@@ -35,9 +35,11 @@ import logging
 import os
 import re
 import shutil
+import shlex
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from ipaddress import ip_address
 from pathlib import Path
@@ -294,6 +296,13 @@ class Gateway:
         self.holder = SnapshotHolder()
         self.engine: NftablesEngine | None = None
         self.shaper: object | None = None  # quota.shaping.TcShaper (tc/ifb)
+        self._lan_selection = None
+        self._wan_interface = ""
+        self._lan_binding_status: dict[str, object] = {
+            "state": "unknown", "configured": "", "active": "",
+            "dhcp_v4": "", "dhcp_v6": "", "shaper": "", "reason": "",
+        }
+        self._last_lan_reconcile = 0.0
         #: quota.disk_share.DiskShareManager, wired in main() (Share > Network drives)
         self.disk_shares: object | None = None
         #: internet schedules: the ``inet quota_schedule`` nft table
@@ -358,6 +367,42 @@ class Gateway:
             if cfg.updates.enabled else None)
         #: last DNS-history TTL prune's clock, for the hourly gate
         self._last_dns_prune = time.monotonic()
+        #: DNS-history writer health (9a — makes a silently dead writer
+        #: observable instead of silent). The exact live root cause of a
+        #: writer stop is UNKNOWN without live checks; these fields only
+        #: record what this process saw.
+        #: events drained from the tailer but not yet written (upsert
+        #: failure keeps them for the next tick, like _write_usage keeps
+        #: unsaved bytes — never silently dropped)
+        self._unsaved_dns_events: list[object] = []
+        #: cap on the kept list: a persistently-down DB must not grow it
+        #: without bound (oldest events are dropped with a warning past it)
+        self._dns_unsaved_max = 20000
+        #: wall-clock ISO time of the last successful dns_history write —
+        #: updated ONLY when rows were actually written, never on an empty
+        #: drain (an empty drain is not a write)
+        self._dns_last_write_at: str | None = None
+        #: monotonic clock of that write, for the staleness watchdog
+        self._dns_last_write_mono: float | None = None
+        #: last DNS-history write failure, as "Type: message" (None = the
+        #: last write succeeded or none was attempted yet)
+        self._dns_last_error: str | None = None
+        #: True when a cursor persist failed AFTER a batch landed (the rows
+        #: are already counted; only the cursor still needs saving). Retried
+        #: at the start of the next _dns_history_tick — never by re-queueing
+        #: the landed events (that would double their counts).
+        self._dns_cursor_dirty: bool = False
+        #: monotonic clock of the last watchdog warning (rate-limit: 15 min)
+        self._dns_last_warn_at = 0.0
+        #: monotonic clock of the last tailer-restart log line (rate-limit:
+        #: 15 min, same interval as the watchdog) — the restart itself is
+        #: attempted on every tick while the thread is dead; only the log
+        #: line is throttled, so a flap-dying thread cannot flood the journal
+        self._dns_last_restart_log_at = 0.0
+        #: monotonic clock of gateway construction — the watchdog only
+        #: calls a never-wrote writer stale once this age passes (a fresh
+        #: boot with no traffic yet is not a failure)
+        self._dns_started_mono = time.monotonic()
         #: last apt-source check (quota.apt_source): re-run every few hours
         #: until nothing names the legacy apt address any more
         self._last_apt_source_check = 0.0
@@ -379,6 +424,7 @@ class Gateway:
         #: briefly undo the user's fresh caps. Whoever runs second re-reads the
         #: DB, so the lock makes both orderings end on the fresh state.
         self._shaping_lock = asyncio.Lock()
+        self._lan_lock = asyncio.Lock()
         #: serializes DNS-rule regeneration the same way ``_shaping_lock``
         #: does for the tc tree (a maintenance tick and an API-triggered
         #: immediate apply must not race each other's DB read + file write).
@@ -407,6 +453,9 @@ class Gateway:
         self._wan_next_redial = 0.0
         self._maintenance_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
+        #: server migration (quota/migration); None = feature off / tests.
+        #: While its role is standby this box applies NOTHING on the LAN.
+        self.migration: Any = None
         #: last audit-trail (events table) prune's clock, for the hourly gate
         self._last_events_prune = time.monotonic()
         self._last_wan_renew = time.monotonic()
@@ -416,6 +465,12 @@ class Gateway:
         #: so a no-shaper boot (shaping off) never shows a stale warning.
         self._shaping_applied = True
         self._shaping_available = False
+        #: why speed caps would do nothing (None = they work, or shaping is
+        #: not available at all): "off" (shaping switched off) or "line"
+        #: (switched on but no line speed set). The dashboard shows a hint
+        #: next to every speed-limit field instead of letting an admin set
+        #: caps that silently never apply (issue #87).
+        self._shaping_idle_reason: str | None = None
         #: injectable `ip` runner for the source-interface (neighbor table)
         #: collector — tests fake it; defaults to the module runner.
         self._ip_run: Callable[[list[str]], tuple[int, str]] = _default_run_command
@@ -502,7 +557,8 @@ class Gateway:
         self.topology_manager = TopologyManager(
             self.cfg, self.database,
             config_path=self.config_path,
-            script_path=cfg_mod.PROJECT_ROOT / "scripts" / "topology.sh")
+            script_path=cfg_mod.PROJECT_ROOT / "scripts" / "topology.sh",
+            apply_lock=self._lan_lock)
         await self._seed_bundle_from_cfg()
         await self.service.ensure_period()
         try:
@@ -533,11 +589,24 @@ class Gateway:
             self.arp_scanner = ArpScanner(self.cfg)
         self._install_signal_handlers()
 
+    def _standby(self) -> bool:
+        """True while another box serves this network (migration role gate):
+        no DHCP, no gateway address, no NAT/firewall/shaping, no PPPoE."""
+        mig = self.migration
+        return mig is not None and not mig.may_serve()
+
     async def startup_subsystems(self) -> None:
         """Background initialization of kernel rules, shaping, firewall, tailers."""
+        if self._standby():
+            log.warning("STANDBY: another Netrex/DHCP server owns this network - "
+                        "nothing is applied on the LAN until this box takes it over "
+                        "(dashboard > Server migration)")
+            return
         # -- startup self-heal (infrastructure resilience) -----------------
         try:
-            await asyncio.to_thread(self._startup_self_heal)
+            self._wan_interface = await self.database.get_setting("wan_if", "")
+            await asyncio.to_thread(self._startup_self_heal,
+                                    self._wan_interface)
         except Exception as e:
             log.warning("startup self-heal notice: %s", e)
 
@@ -723,6 +792,9 @@ class Gateway:
         service restarts. This restores them in place. Returns what it fixed.
         """
         try:
+            mig = getattr(self, "migration", None)
+            if mig is not None and not mig.may_serve():
+                return []          # another box serves the LAN: repair nothing here
             eng = self.engine
             if eng is None or not getattr(eng, "available", False):
                 return []          # no kernel rules in play (tests, non-Linux)
@@ -763,7 +835,7 @@ class Gateway:
         except Exception:  # noqa: BLE001 — cosmetic follow-up, never stalls a tick
             log.debug("apt source check failed", exc_info=True)
 
-    def _startup_self_heal(self) -> None:
+    def _startup_self_heal(self, wan_interface: str = "") -> None:
         """Verify / recreate infrastructure the app depends on but doesn't own.
 
         The setup script creates ``quota_nat`` (masquerade NAT) and the NIC
@@ -773,6 +845,17 @@ class Gateway:
         """
         from quota.startup_health import (  # lazy: subprocess + /proc
             ensure_nat_table, ensure_network_infrastructure)
+        from quota.dnsmasq_binding import FragmentUpdate, probe_dhcp_binding
+        from quota.lan_interface import LanRequest, resolve_lan, LanResolutionError
+        from quota.startup_health import _SYS_NET
+
+        # -- never sleep: a suspended gateway takes the internet down ---------
+        if getattr(self.cfg.engine, "prevent_sleep", True):
+            try:
+                from quota.power_policy import ensure_no_sleep
+                ensure_no_sleep()   # logs by itself when it changes something
+            except Exception as e:  # noqa: BLE001
+                log.warning("sleep protection notice: %s", e)
 
         # -- PPPoE peer options (holdoff + LCP echo, issue #41) ---------------
         try:
@@ -812,13 +895,101 @@ class Gateway:
         uplink_ip = getattr(self.cfg.dhcp, "uplink_ip", "") or ""
         lan_cidr = getattr(self.cfg.dhcp, "lan_cidr", 24) or 24
         gateway_ip = getattr(self.cfg.dhcp, "gateway_ip", "") or "192.168.2.1"
-        ensure_network_infrastructure(
+        request = LanRequest(
             gateway_ip=gateway_ip,
             uplink_ip=uplink_ip,
-            lan_cidr=int(lan_cidr),
-            ipv6_gateway=(getattr(self.cfg.dhcp, "ipv6_gateway", "")
-                          if getattr(self.cfg.dhcp, "ipv6_enable", False) else ""),
+            last_applied=getattr(self.cfg.shaping, "interface", "") or "",
+            wan_interface=(wan_interface or self._wan_interface
+                           or getattr(self.cfg, "wan_interface", "") or ""),
         )
+        selection = None
+        for attempt in range(5):
+            try:
+                selection = resolve_lan(request, run=_default_run_command,
+                                        sysfs_net=_SYS_NET)
+                break
+            except LanResolutionError as exc:
+                if "no active wired" not in str(exc) or attempt == 4:
+                    log.error("LAN interface discovery failed: %s", exc)
+                    break
+                time.sleep(1)
+        if selection is not None:
+            previous = getattr(self.cfg.shaping, "interface", "") or ""
+            if previous and previous != selection.name:
+                log.warning("LAN interface changed: configured=%s active=%s — "
+                            "rebinding dnsmasq and shaper", previous, selection.name)
+            self._lan_selection = selection
+            self.cfg.shaping.interface = selection.name
+            self.cfg.dhcp.interface = selection.name
+            ipv6_enabled = bool(getattr(self.cfg.dhcp, "ipv6_enable", False))
+            ipv6_fragment = None
+            if ipv6_enabled:
+                from quota.ipv6_setup import DNSMASQ_FRAGMENT, dnsmasq_fragment
+                ipv6_fragment = FragmentUpdate(
+                    DNSMASQ_FRAGMENT,
+                    dnsmasq_fragment(
+                        getattr(self.cfg.dhcp, "ipv6_prefix", "")
+                        or "fd00:da7a:2::/64",
+                        getattr(self.cfg.dhcp, "ipv6_gateway", "")
+                        or "fd00:da7a:2::1"))
+            uplink_gateway = ""
+            if getattr(self.cfg.engine, "topology", "lan") != "wan":
+                uplink_gateway = getattr(self.cfg.dhcp, "router_ip", "") or ""
+            healthy = ensure_network_infrastructure(
+                gateway_ip=gateway_ip,
+                uplink_ip=uplink_ip,
+                lan_cidr=int(lan_cidr),
+                client_cidr=ipaddress.IPv4Network(
+                    f"0.0.0.0/{self.cfg.dhcp.subnet}").prefixlen,
+                ipv6_gateway=(getattr(self.cfg.dhcp, "ipv6_gateway", "")
+                              if ipv6_enabled else ""),
+                lan_selection=selection,
+                ipv6_fragment=ipv6_fragment,
+                uplink_gateway=uplink_gateway,
+                wan_interface=request.wan_interface,
+                expect_ipv6=ipv6_enabled,
+            )
+            if self.config_path is not None:
+                try:
+                    self._persist_lan_interface(selection.name)
+                except Exception:
+                    log.exception("could not persist active LAN interface")
+                    healthy = False
+            if self.shaper is not None and previous != selection.name:
+                try:
+                    healthy = self.shaper.rebind(selection) and healthy
+                except Exception:
+                    log.exception("tc shaper failed to rebind to %s", selection.name)
+                    healthy = False
+            if getattr(self.cfg.engine, "topology", "lan") == "wan":
+                try:
+                    from quota.ppp_binding import reconcile_ppp_interface
+                    healthy = reconcile_ppp_interface(
+                        wan_interface=request.wan_interface or selection.name,
+                        run=_default_run_command) and healthy
+                except Exception:
+                    log.exception("could not reconcile the PPPoE interface")
+                    healthy = False
+            binding = probe_dhcp_binding(
+                run=_default_run_command, expect_ipv6=ipv6_enabled,
+                expected_interface=selection.name)
+            shaper_iface = getattr(self.shaper, "iface", "") or ""
+            healthy = (healthy and binding.healthy
+                       and (not shaper_iface or shaper_iface == selection.name))
+            self._lan_binding_status.update({
+                "state": "healthy" if healthy else "degraded",
+                "configured": previous, "active": selection.name,
+                "dhcp_v4": binding.ipv4_interface,
+                "dhcp_v6": binding.ipv6_interface,
+                "shaper": shaper_iface,
+                "reason": "" if healthy else binding.evidence or
+                "one or more LAN bindings failed verification",
+            })
+        else:
+            self._lan_binding_status.update({
+                "state": "degraded", "configured": request.last_applied,
+                "reason": "active LAN interface could not be determined",
+            })
 
         # -- IPv6 host config (dnsmasq RA + sysctl) -------------------------
         # Applied by the app itself so an update never needs a manual
@@ -828,10 +999,9 @@ class Gateway:
             try:
                 from quota.ipv6_setup import (disable_ipv6_host_config,
                                               ensure_box_ignores_ula_dns)
-                from quota.startup_health import _find_lan_interface, _SYS_NET, _default_run
                 ensure_box_ignores_ula_dns(
                     prefix=getattr(self.cfg.dhcp, "ipv6_prefix", "") or "fd00:da7a:2::/64",
-                    iface=_find_lan_interface(_default_run, _SYS_NET) or "",
+                    iface=(self._lan_selection.name if self._lan_selection else ""),
                     fallback_dns=list(getattr(self.cfg.dhcp, "dns_servers", []) or []))
                 if disable_ipv6_host_config()["dnsmasq_changed"]:
                     _reload_dnsmasq()
@@ -840,15 +1010,14 @@ class Gateway:
         else:
             try:
                 from quota.ipv6_setup import ensure_ipv6_host_config
-                from quota.startup_health import _find_lan_interface, _SYS_NET, _default_run
                 res = ensure_ipv6_host_config(
                     prefix=getattr(self.cfg.dhcp, "ipv6_prefix", "") or "fd00:da7a:2::/64",
                     gateway=getattr(self.cfg.dhcp, "ipv6_gateway", "") or "fd00:da7a:2::1",
-                    iface=_find_lan_interface(_default_run, _SYS_NET) or "")
+                    iface=(self._lan_selection.name if self._lan_selection else ""))
                 from quota.ipv6_setup import ensure_box_ignores_ula_dns
                 ensure_box_ignores_ula_dns(
                     prefix=getattr(self.cfg.dhcp, "ipv6_prefix", "") or "fd00:da7a:2::/64",
-                    iface=_find_lan_interface(_default_run, _SYS_NET) or "",
+                    iface=(self._lan_selection.name if self._lan_selection else ""),
                     fallback_dns=list(getattr(self.cfg.dhcp, "dns_servers", []) or []))
                 if res["dnsmasq_changed"]:
                     _reload_dnsmasq()
@@ -856,6 +1025,164 @@ class Gateway:
                 rollback_if_dnsmasq_down()
             except Exception:  # noqa: BLE001 — never block startup on IPv6 setup
                 log.exception("startup self-heal: IPv6 host config failed")
+
+    def _persist_lan_interface(self, interface: str) -> None:
+        """Persist the resolved NIC while preserving unknown config sections."""
+        import yaml
+
+        assert self.config_path is not None
+        data = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
+        data.setdefault("shaping", {})["interface"] = interface
+        data.setdefault("dhcp", {})["interface"] = interface
+        text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+        mode = self.config_path.stat().st_mode & 0o777
+        fd, name = tempfile.mkstemp(prefix=f".{self.config_path.name}.",
+                                    dir=self.config_path.parent)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.config_path)
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+
+    async def _reconcile_lan_bindings(self, reason: str = "tick") -> dict[str, object]:
+        """Converge addresses, dnsmasq, config and tc on the same active link."""
+        from quota.lan_interface import LanRequest, LanResolutionError, resolve_lan
+        from quota.dnsmasq_binding import FragmentUpdate, probe_dhcp_binding
+        from quota.startup_health import ensure_network_infrastructure
+
+        now = time.monotonic()
+        if reason == "tick" and now - self._last_lan_reconcile < 60:
+            return dict(self._lan_binding_status)
+        self._last_lan_reconcile = now
+        try:
+            wan_interface = await self.database.get_setting("wan_if", "")
+            self._wan_interface = wan_interface
+            selection = await asyncio.to_thread(
+                resolve_lan,
+                LanRequest(
+                    gateway_ip=self.cfg.dhcp.gateway_ip,
+                    uplink_ip=getattr(self.cfg.dhcp, "uplink_ip", "") or "",
+                    last_applied=getattr(self.cfg.shaping, "interface", "") or "",
+                    wan_interface=wan_interface,
+                ),
+                run=_default_run_command,
+            )
+        except LanResolutionError as exc:
+            self._lan_binding_status.update({
+                "state": "degraded", "active": "", "dhcp_v4": "",
+                "dhcp_v6": "", "reason": str(exc),
+            })
+            if reason == "manual":
+                return dict(self._lan_binding_status)
+            log.warning("LAN interface reconciliation deferred: %s", exc)
+            return dict(self._lan_binding_status)
+
+        async with self._lan_lock:
+            configured = getattr(self.cfg.shaping, "interface", "") or ""
+            dhcp_configured = getattr(self.cfg.dhcp, "interface", "") or ""
+            changed = configured != selection.name
+            if changed:
+                log.warning("LAN interface changed: configured=%s active=%s — "
+                            "rebinding dnsmasq and shaper",
+                            configured or "(unset)", selection.name)
+            self.cfg.shaping.interface = selection.name
+            self.cfg.dhcp.interface = selection.name
+            ipv6_enabled = bool(self.cfg.dhcp.ipv6_enable)
+            ipv6_fragment = None
+            if ipv6_enabled:
+                from quota.ipv6_setup import DNSMASQ_FRAGMENT, dnsmasq_fragment
+                ipv6_fragment = FragmentUpdate(
+                    DNSMASQ_FRAGMENT,
+                    dnsmasq_fragment(
+                        getattr(self.cfg.dhcp, "ipv6_prefix", "")
+                        or "fd00:da7a:2::/64",
+                        getattr(self.cfg.dhcp, "ipv6_gateway", "")
+                        or "fd00:da7a:2::1"))
+            uplink_gateway = ""
+            if getattr(self.cfg.engine, "topology", "lan") != "wan":
+                uplink_gateway = getattr(self.cfg.dhcp, "router_ip", "") or ""
+            healthy = await asyncio.to_thread(
+                ensure_network_infrastructure,
+                gateway_ip=self.cfg.dhcp.gateway_ip,
+                uplink_ip=getattr(self.cfg.dhcp, "uplink_ip", "") or "",
+                lan_cidr=int(getattr(self.cfg.dhcp, "lan_cidr", 24) or 24),
+                client_cidr=ipaddress.IPv4Network(
+                    f"0.0.0.0/{self.cfg.dhcp.subnet}").prefixlen,
+                ipv6_gateway=(getattr(self.cfg.dhcp, "ipv6_gateway", "")
+                              if ipv6_enabled else ""),
+                lan_selection=selection,
+                ipv6_fragment=ipv6_fragment,
+                uplink_gateway=uplink_gateway,
+                wan_interface=wan_interface,
+                expect_ipv6=ipv6_enabled,
+            )
+            if (changed or dhcp_configured != selection.name) \
+                    and self.config_path is not None:
+                try:
+                    await asyncio.to_thread(self._persist_lan_interface,
+                                            selection.name)
+                except Exception:
+                    log.exception("could not persist active LAN interface")
+                    healthy = False
+            if getattr(self.cfg.engine, "topology", "lan") == "wan":
+                try:
+                    from quota.ppp_binding import reconcile_ppp_interface
+                    ppp_ok = await asyncio.to_thread(
+                        reconcile_ppp_interface,
+                        wan_interface=wan_interface or selection.name,
+                        run=_default_run_command)
+                    healthy = ppp_ok and healthy
+                except Exception:
+                    log.exception("could not reconcile the PPPoE interface")
+                    healthy = False
+            if ipv6_enabled:
+                try:
+                    from quota.ipv6_setup import ensure_ipv6_sysctl
+                    sysctl_ok = await asyncio.to_thread(
+                        ensure_ipv6_sysctl, iface=selection.name)
+                    healthy = sysctl_ok and healthy
+                except Exception:
+                    log.exception("could not reconcile IPv6 sysctls for %s",
+                                  selection.name)
+                    healthy = False
+            if self.shaper is not None and getattr(self.shaper, "iface", "") != selection.name:
+                async with self._shaping_lock:
+                    try:
+                        rebound = await asyncio.to_thread(self.shaper.rebind, selection)
+                        healthy = rebound and healthy
+                    except Exception:
+                        log.exception("tc shaper failed to rebind to %s", selection.name)
+                        healthy = False
+            binding = await asyncio.to_thread(
+                probe_dhcp_binding, run=_default_run_command,
+                expect_ipv6=bool(self.cfg.dhcp.ipv6_enable),
+                expected_interface=selection.name,
+            )
+            shaper_iface = getattr(self.shaper, "iface", "") or ""
+            if shaper_iface and shaper_iface != selection.name:
+                log.warning("LAN bindings differ: DHCP=%s shaper=%s",
+                            selection.name, shaper_iface)
+            healthy = healthy and binding.healthy and (
+                not shaper_iface or shaper_iface == selection.name)
+            status = {
+                "state": "healthy" if healthy else "degraded",
+                "configured": configured, "active": selection.name,
+                "dhcp_v4": binding.ipv4_interface,
+                "dhcp_v6": binding.ipv6_interface,
+                "shaper": shaper_iface,
+                "reason": "" if healthy else binding.evidence or
+                "one or more LAN bindings failed verification",
+            }
+            self._lan_selection = selection
+            self._lan_binding_status = status
+            return dict(status)
 
     async def _apply_topology_override(self) -> None:
         """Apply a dashboard WAN-mode toggle (takes effect on the NEXT restart).
@@ -1081,6 +1408,7 @@ class Gateway:
             return
         await self._purge_phantom_devices()
         seen: set[str] = set()
+        candidates: dict[str, list[tuple[int, str]]] = {}
         for line in text.splitlines():
             parts = line.split()
             # format: <expiry-epoch> <mac> <ip> [hostname] [clientid]
@@ -1092,10 +1420,24 @@ class Gateway:
             # registered phantom "Guest" devices named "0" / "415503221".
             if ":" in ip or not _LEASE_MAC_RE.match(mac):
                 continue
-            if mac in seen:
-                continue
+            try:
+                expiry = int(parts[0])
+            except ValueError:
+                expiry = 0
+            candidates.setdefault(mac, []).append((expiry, ip))
+        reserved: dict[str, list[str]] = {}
+        if any(len(c) > 1 for c in candidates.values()):
+            try:
+                reserved = {
+                    m: [r["ip"] for r in rows]
+                    for m, rows in _db.static_leases_by_mac(
+                        await self.database.list_static_leases()).items()}
+            except Exception:  # noqa: BLE001 - fall back to newest lease
+                reserved = {}
+        for mac, cands in candidates.items():
             seen.add(mac)
-            await self._persist_lease(mac, ip)
+            await self._persist_lease(
+                mac, self._pick_lease_ip(cands, reserved.get(mac.lower(), [])))
         # Prune DB bindings for MACs dnsmasq no longer knows about (their lease
         # expired and wasn't renewed). Guarded on `seen` being non-empty so a
         # transiently empty lease file (dnsmasq just restarted) never wipes
@@ -1118,6 +1460,25 @@ class Gateway:
             self._new_devices_detected = False
             self._last_latency_sweep = 0
             log.debug("new device detected — scheduling immediate ARP sweep")
+
+    @staticmethod
+    def _pick_lease_ip(cands: list[tuple[int, str]], reserved: list[str]) -> str:
+        """One IPv4 per MAC when dnsmasq's lease file lists the MAC twice.
+
+        That happens right after a reservation (the old dynamic lease lingers
+        next to the new one) and its line order changes on every rewrite, so
+        "first line wins" made the dashboard flip between the two addresses.
+        Deterministic instead: the device's reserved IP (primary first), else
+        the lease that expires last (the one most recently handed out).
+        """
+        if len(cands) == 1:
+            return cands[0][1]
+        ips = {ip for _, ip in cands}
+        for ip in reserved:
+            if ip in ips:
+                return ip
+        # expiry 0 = an infinite lease in dnsmasq's file: newest of all
+        return max(cands, key=lambda c: (c[0] == 0, c[0], c[1]))[1]
 
     async def _collect_neigh_active(self) -> None:
         """Read the kernel neighbor table: IPv4 presence + IPv6 address map.
@@ -1414,41 +1775,170 @@ class Gateway:
         a device once, and batch-upserts the per-minute/domain counts. Runs on
         every tick while the tailer is alive. No ``asyncio.to_thread`` needed —
         there is no blocking call left in this path.
+
+        A failed write (DB locked, disk full) must not lose the drained
+        events or stop the tick: they are kept for the next tick (same
+        pattern as ``_write_usage``'s ``self._unsaved_usage``), the failure
+        is recorded for the health payload, and the prune gate still runs.
+
+        One exception: if the batch landed but persisting the read cursor
+        then fails, the events are NOT kept — re-upserting them would double
+        every affected count (``batch_add_dns_history`` adds to the stored
+        count). The cursor is marked dirty (``_dns_cursor_dirty``) and
+        retried at the start of the next tick; the rows stay counted once.
         """
-        events = self.dnslog.drain_events()
+        # Retry a cursor persist that failed after a landed batch. The rows
+        # are already counted; only the cursor still needs saving. This runs
+        # even on an empty drain, or a restart would re-read the log.
+        if self._dns_cursor_dirty:
+            try:
+                await self.database.set_setting(
+                    "dnslog_state", json.dumps(self.dnslog.state_snapshot()))
+            except Exception as exc:  # noqa: BLE001 - keep dirty, keep ticking
+                self._dns_last_error = f"{type(exc).__name__}: {exc}"
+                log.exception("dns history cursor retry failed; will retry "
+                              "on the next tick")
+            else:
+                self._dns_cursor_dirty = False
+                self._dns_last_error = None
+        events = list(self._unsaved_dns_events) + self.dnslog.drain_events()
+        self._unsaved_dns_events = []
         if not events:
             return
-        # Resolve each distinct requestor IP to a device once per drain.
-        device_by_ip: dict[str, int | None] = {}
-        for ev in events:
-            if ev.ip not in device_by_ip:
-                mac6 = self._ipv6_neigh.get(ev.ip.lower()) if ":" in ev.ip else None
-                if mac6:
-                    dev = await self.database.get_device(mac=mac6)
-                else:
-                    dev = await self.database.get_device_by_ip(ev.ip)
-                device_by_ip[ev.ip] = dev.id if dev else None
-        # Aggregate into (device_id, minute, domain) -> count buckets; an IP
-        # with no device (rogue / lease gap at drain time) is skipped — the
-        # same attribution rule the byte counters use.
+        batch_landed = False
+        cursor_failed = False
         buckets: dict[tuple[int, str, str], int] = {}
-        for ev in events:
-            dev_id = device_by_ip.get(ev.ip)
-            if dev_id is None:
-                continue
-            key = (dev_id, ev.minute, ev.domain)
-            buckets[key] = buckets.get(key, 0) + 1
-        if buckets:
-            await self.database.batch_add_dns_history(
-                [(k[0], k[1], k[2], v) for k, v in buckets.items()])
-        # Persist the read cursor so a restart resumes without re-reading.
-        await self.database.set_setting(
-            "dnslog_state", json.dumps(self.dnslog.state_snapshot()))
+        try:
+            # Resolve each distinct requestor IP to a device once per drain.
+            device_by_ip: dict[str, int | None] = {}
+            for ev in events:
+                if ev.ip not in device_by_ip:
+                    mac6 = self._ipv6_neigh.get(ev.ip.lower()) if ":" in ev.ip else None
+                    if mac6:
+                        dev = await self.database.get_device(mac=mac6)
+                    else:
+                        dev = await self.database.get_device_by_ip(ev.ip)
+                    device_by_ip[ev.ip] = dev.id if dev else None
+            # Aggregate into (device_id, minute, domain) -> count buckets; an IP
+            # with no device (rogue / lease gap at drain time) is skipped — the
+            # same attribution rule the byte counters use.
+            for ev in events:
+                dev_id = device_by_ip.get(ev.ip)
+                if dev_id is None:
+                    continue
+                key = (dev_id, ev.minute, ev.domain)
+                buckets[key] = buckets.get(key, 0) + 1
+            if buckets:
+                await self.database.batch_add_dns_history(
+                    [(k[0], k[1], k[2], v) for k, v in buckets.items()])
+                batch_landed = True
+            # Persist the read cursor so a restart resumes without re-reading.
+            await self.database.set_setting(
+                "dnslog_state", json.dumps(self.dnslog.state_snapshot()))
+        except Exception as exc:  # noqa: BLE001 - keep the events, keep going
+            if batch_landed:
+                # The rows are already counted; keeping the events would
+                # re-upsert them next tick and double every affected count.
+                # Drop them, record the cursor failure, and retry only the
+                # cursor persist on the next tick.
+                cursor_failed = True
+                self._dns_cursor_dirty = True
+                self._dns_last_error = f"{type(exc).__name__}: {exc}"
+                log.exception("dns history cursor persist failed after the "
+                              "batch landed; dropping %d events (already "
+                              "counted), will retry the cursor on the next "
+                              "tick", len(events))
+            else:
+                self._unsaved_dns_events = events
+                if len(self._unsaved_dns_events) > self._dns_unsaved_max:
+                    dropped = len(self._unsaved_dns_events) - self._dns_unsaved_max
+                    log.warning("dns history: dropping %d oldest unsaved events "
+                                "(DB down, kept list capped at %d)",
+                                dropped, self._dns_unsaved_max)
+                    self._unsaved_dns_events = \
+                        self._unsaved_dns_events[-self._dns_unsaved_max:]
+                self._dns_last_error = f"{type(exc).__name__}: {exc}"
+                log.exception("dns history write failed; keeping %d events for "
+                              "the next tick", len(events))
+        if batch_landed:
+            # Rows actually landed: this is the last successful write, even
+            # when the cursor persist after it failed (the failure is still
+            # recorded in _dns_last_error above). An empty drain (no buckets)
+            # is not a write and must not move it.
+            self._dns_last_write_at = _dt.datetime.now().astimezone().isoformat()
+            self._dns_last_write_mono = time.monotonic()
+            if not cursor_failed:
+                self._dns_last_error = None
         # Hourly TTL gate: prune each user's history at THEIR retention.
         now = time.monotonic()
         if now - self._last_dns_prune >= self.DNS_PRUNE_INTERVAL:
             self._last_dns_prune = now
             await self._prune_dns_history()
+
+    #: a DNS-history writer with no successful write for longer than this is
+    #: stale (dashboard banner + watchdog warning threshold)
+    DNS_STALE_AFTER_SEC = 300.0
+    #: the watchdog warning repeats at most this often (no log spam every tick)
+    DNS_WARN_INTERVAL_SEC = 900.0
+
+    def _dnslog_health(self) -> dict[str, object]:
+        """In-memory DNS-history writer health for the dashboard payload.
+
+        No DB/IO — the 5 s snapshot path calls this on every push, so it
+        only reads fields the tick and the tailer already maintain.
+        """
+        enabled = bool(getattr(self.cfg, "history", None) is not None
+                       and self.cfg.history.enabled)
+        tailer = self.dnslog.health() if self.dnslog is not None else None
+        last_error = self._dns_last_error
+        # The tailer never clears its own last_error, so fall back to it
+        # only while no successful write has landed yet — otherwise an old
+        # tailer error would keep resurfacing after the writer recovered
+        # (a successful write clears _dns_last_error above).
+        if (last_error is None and tailer is not None
+                and self._dns_last_write_at is None):
+            last_error = tailer["last_error"]  # type: ignore[assignment]
+        return {"enabled": enabled,
+                "running": bool(tailer is not None and tailer["running"]),
+                "last_write_at": self._dns_last_write_at,
+                "last_error": last_error,
+                "error_count": int(tailer["error_count"]) if tailer else 0,
+                "queue_depth": int(tailer["queue_depth"]) if tailer else 0}
+
+    def _dns_watchdog_tick(self) -> None:
+        """Warn (rate-limited) when history is enabled but the writer is
+        stale or dead — the server-side half of the Insights banner.
+
+        Stale = tailer missing / not running / no successful write for over
+        5 min. A writer that never wrote is only called stale once the
+        gateway is older than 5 min (a fresh boot with no traffic yet is
+        not a failure). Never raises: the watchdog must not break the tick.
+        """
+        try:
+            if not (getattr(self.cfg, "history", None) is not None
+                    and self.cfg.history.enabled):
+                return
+            now = time.monotonic()
+            if now - self._dns_last_warn_at < self.DNS_WARN_INTERVAL_SEC:
+                return
+            stale = False
+            reason = ""
+            if self.dnslog is None:
+                stale, reason = True, "tailer not built"
+            elif not self.dnslog.running:
+                stale, reason = True, "tailer not running"
+            elif self._dns_last_write_mono is None:
+                if now - self._dns_started_mono > self.DNS_STALE_AFTER_SEC:
+                    stale, reason = True, "no successful write yet"
+            elif now - self._dns_last_write_mono > self.DNS_STALE_AFTER_SEC:
+                stale, reason = True, "no successful write for over 5 min"
+            if stale:
+                self._dns_last_warn_at = now
+                log.warning("dns history writer stale: %s (last_write_at=%s, "
+                            "last_error=%s)", reason, self._dns_last_write_at,
+                            self._dns_last_error)
+        except Exception:  # noqa: BLE001 - the watchdog never breaks the tick
+            log.exception("dns history watchdog failed")
 
     async def _prune_dns_history(self) -> None:
         """Delete DNS-history rows older than each user's retention cutoff.
@@ -1540,8 +2030,18 @@ class Gateway:
         self._unsaved_usage = {}
 
     async def _maintenance_tick(self) -> None:
+        if self._standby():
+            return      # released / standby: the other box owns the network
         # 1. Roll the quota period if stale (covers month boundary).
-        await self.service.ensure_period()
+        # Every step below is guarded on its own: one failing step used to
+        # abort the whole tick (the loop only catches at whole-tick level),
+        # so a persistently-raising step before 1d silently starved the
+        # DNS-history writer for hours. A failure is still loud
+        # (log.exception) — the guard changes starvation, not silence.
+        try:
+            await self.service.ensure_period()
+        except Exception:  # noqa: BLE001 - a failed period roll must not starve the tick
+            log.exception("quota period roll failed")
         # A previous derived allowance write can fail after a voucher claim
         # committed. Retry it before evaluating device blocks this tick.
         try:
@@ -1550,21 +2050,33 @@ class Gateway:
             log.exception("guest voucher allowance recovery deferred")
 
         # 1b. Learn device bindings from dnsmasq's lease file.
-        await self._timed("_sync_dnsmasq_leases", self._sync_dnsmasq_leases())
+        try:
+            await self._timed("_sync_dnsmasq_leases", self._sync_dnsmasq_leases())
+        except Exception:  # noqa: BLE001 - never let a lease sync stall a tick
+            log.exception("dnsmasq lease sync failed")
 
         # 1b2. Learn each device's source NIC (NIC tag) from the kernel
         #      neighbor table. Only updates when a fresh value is seen, so an
         #      offline device keeps its last-known interface.
-        await self._timed("_collect_neigh_active", self._collect_neigh_active())
+        try:
+            await self._timed("_collect_neigh_active", self._collect_neigh_active())
+        except Exception:  # noqa: BLE001 - never let a neigh scan stall a tick
+            log.exception("neighbor collection failed")
 
         # 1b3. Passive WiFi probe: collects monitor-mode snapshots for the
         #      yield check in _maybe_latency_tick (when the monitor probe is
         #      available, the ARP-RTT probe yields).
-        await self._timed("_wifi_probe_tick", self._wifi_probe_tick())
+        try:
+            await self._timed("_wifi_probe_tick", self._wifi_probe_tick())
+        except Exception:  # noqa: BLE001 - never let a wifi probe stall a tick
+            log.exception("wifi probe tick failed")
 
         # 1b4. ARP-RTT probe (any hardware). Slow cadence,
         #      off the event loop (raw sockets + sleeps in a worker thread).
-        await self._timed("_maybe_latency_tick", self._maybe_latency_tick())
+        try:
+            await self._timed("_maybe_latency_tick", self._maybe_latency_tick())
+        except Exception:  # noqa: BLE001 - never let a latency probe stall a tick
+            log.exception("latency tick failed")
 
         # 1c. Rogue/unmanaged-host scan on a slow cadence (60 s): static-IP
         #     devices are not in the lease file, so they never show in the
@@ -1572,12 +2084,42 @@ class Gateway:
         now = time.monotonic()
         if now - self._last_rogue_scan >= self.ROGUE_SCAN_INTERVAL:
             self._last_rogue_scan = now
-            await self._scan_rogues()
+            try:
+                await self._scan_rogues()
+            except Exception:  # noqa: BLE001 - never let a rogue scan stall a tick
+                log.exception("rogue scan failed")
 
+        # 1d0. Revive a dead tailer (maintainer review, PR #81): start() is
+        #     only called at startup, so a thread that died on its own left
+        #     the writer dead forever. The tick restarts it whenever health()
+        #     reports the thread dead — the restart itself is attempted on
+        #     every tick, only the log line is rate-limited (a flap-dying
+        #     thread must not flood the journal). A failed restart never
+        #     breaks the tick.
+        if self.dnslog is not None and not self.dnslog.health()["running"]:
+            try:
+                self.dnslog.start()
+            except Exception:  # noqa: BLE001 - a failed restart must not stall a tick
+                now = time.monotonic()
+                if now - self._dns_last_restart_log_at >= self.DNS_WARN_INTERVAL_SEC:
+                    self._dns_last_restart_log_at = now
+                    log.exception("dns history tailer restart failed")
+            else:
+                now = time.monotonic()
+                if now - self._dns_last_restart_log_at >= self.DNS_WARN_INTERVAL_SEC:
+                    self._dns_last_restart_log_at = now
+                    log.warning("dns history tailer was not running; "
+                                "restarted it")
         # 1d. Drain dnsmasq's query log into per-device DNS history (the
         #     tailer thread did the file I/O; this only drains its queue).
         if self.dnslog is not None and self.dnslog.running:
-            await self._dns_history_tick()
+            try:
+                await self._dns_history_tick()
+            except Exception:  # noqa: BLE001 - a failed history drain must not stall a tick
+                log.exception("dns history tick failed")
+        # 1d2. Watchdog: history enabled but the writer stale/dead — warn
+        # (rate-limited), so the failure is visible in the log too.
+        self._dns_watchdog_tick()
 
         # 1e. Prune the audit trail (events table) on an hourly gate — the
         #     only real disk-growth risk on a months-long gateway.
@@ -1597,7 +2139,13 @@ class Gateway:
         # 1f. WAN public-IP auto-renew on schedule (the dashboard WAN tab).
         #     Only in WAN mode with ppp0 UP — a down dial means the internet
         #     isn't working, and renewing into a dead line is pointless.
-        await self._timed("_wan_ip_renew_tick", self._wan_ip_renew_tick())
+        #     Guarded like 1b-1d: detect_ppp (via asyncio.to_thread) is
+        #     unwrapped inside _wan_ip_renew_tick, so a raise there must not
+        #     abort the tick before step 2 (engine flush).
+        try:
+            await self._timed("_wan_ip_renew_tick", self._wan_ip_renew_tick())
+        except Exception:  # noqa: BLE001 - never let a WAN renew stall a tick
+            log.exception("wan ip renew tick failed")
 
         # 1h. GitHub self-update check (24 h gate lives inside the updater —
         #     maybe_check is a no-op until the interval elapses). A failure is
@@ -1698,9 +2246,18 @@ class Gateway:
         # ULA addresses learned from the neighbor table).
         ip_to_mac_all = dict(ip_to_mac)
         for s_row in await self.database.list_static_leases():
+            s_mac = (s_row.get("mac") or "").lower()
+            if s_mac not in state:
+                continue
             ip6 = (s_row.get("ip6") or "").strip().lower()
-            if ip6 and s_row["mac"].lower() in state:
-                ip_to_mac_all[ip6] = s_row["mac"].lower()
+            if ip6:
+                ip_to_mac_all[ip6] = s_mac
+            # A device may hold several reserved IPv4s: each one it uses is
+            # counted/cut as that device (the live lease of another MAC wins;
+            # dnsmasq never hands a reserved IP to someone else anyway).
+            ip4 = (s_row.get("ip") or "").strip()
+            if ip4 and ip4 not in ip_to_mac_all:
+                ip_to_mac_all[ip4] = s_mac
         ip_to_mac_all.update(self._tracked_ipv6({m.lower() for m in state}))
         self._last_ip_to_mac = ip_to_mac_all  # for an immediate shaping re-sync
         blocked = {mac: v["blocked"] for mac, v in state.items()}
@@ -1838,6 +2395,10 @@ class Gateway:
         # 9. Network self-heal: forwarding / NAT / engine table that something
         #    outside the app removed (a package install, an nftables restart).
         try:
+            await self._reconcile_lan_bindings("tick")
+        except Exception:  # noqa: BLE001
+            log.exception("LAN binding reconciliation failed")
+        try:
             fixed = await asyncio.to_thread(self._network_heal, "tick")
             if fixed:
                 await self.database.add_event(
@@ -1947,6 +2508,13 @@ class Gateway:
                         if total_up <= 0:
                             total_up = 10.0
 
+                if not shaping_enabled:
+                    self._shaping_idle_reason = "off"
+                elif total_down <= 0 and total_up <= 0:
+                    self._shaping_idle_reason = "line"
+                else:
+                    self._shaping_idle_reason = None
+
                 # A tree rebuild runs ~70-115+ sequential `tc` subprocesses
                 # (~1.5-5 s). Keep it OFF the event loop (WS pushes + API
                 # requests starve during the rebuild otherwise). The lock
@@ -2015,6 +2583,7 @@ class Gateway:
         return {
             "available": self._shaping_available,
             "applied": self._shaping_applied,
+            "idle_reason": self._shaping_idle_reason,
         }
 
     async def _sync_dns_rules(self) -> None:
@@ -2061,8 +2630,9 @@ class Gateway:
                     if dev.dns_server:
                         dns_servers.append((_db.DNS_SCOPE_DEVICE, dev.id, dev.dns_server))
                 static_leases_list = await self.database.list_static_leases()
-                static_map = {r["mac"]: (r.get("ip", ""), r.get("ip6", ""))
-                              for r in static_leases_list}
+                static_map = {
+                    mac: [(r.get("ip", ""), r.get("ip6", "")) for r in rows]
+                    for mac, rows in _db.static_leases_by_mac(static_leases_list).items()}
                 schedule_sites = await self.service.schedule_sites()
                 await asyncio.to_thread(
                     manager.apply, devices, rules, dns_servers, device_ids_by_user,
@@ -2670,6 +3240,7 @@ class Gateway:
             "pending": configured if source == "dashboard" else None,
             "ppp0": "n/a", "ppp_ip": "", "ppp_peer": "",
             "public_ip6": "", "ipv6_active": False,
+            "lan_binding": dict(self._lan_binding_status),
         }
         if getattr(self, "ipv6_probe", None) is not None:
             st6 = self.ipv6_probe.get_status()
@@ -2739,6 +3310,11 @@ class Gateway:
     # ------------------------------------------------------------- shutdown
 
     async def shutdown(self) -> None:
+        if self.migration is not None:
+            try:
+                await self.migration.stop()
+            except Exception:  # noqa: BLE001
+                log.debug("migration stop failed", exc_info=True)
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
             try:
@@ -2785,6 +3361,57 @@ class Gateway:
         log.info("shutdown complete")
 
 
+async def _prepare_migration(gateway: "Gateway", cfg: cfg_mod.Config, config_path: str) -> None:
+    """Identity + role, fresh-install preflight, standby/take-over network state."""
+    mcfg = getattr(cfg, "migration", None)
+    if mcfg is None or not mcfg.enabled:
+        return
+    from quota.migration.hostnet import HostNetwork
+    from quota.migration.identity import (ROLE_ACTIVE, ROLE_STANDBY, IdentityStore,
+                                          db_has_data)
+    from quota.migration.manager import MigrationManager
+    from quota.migration.preflight import run_preflight
+    from quota.version import __version__
+
+    store = IdentityStore(Path(cfg.db_path).parent, cfg.db_path)
+    fresh = not store.path.exists() and not db_has_data(store.db_path)
+    store.load(default_role=ROLE_STANDBY if fresh else ROLE_ACTIVE)
+    hostnet = HostNetwork.from_config(cfg, mcfg)
+    if fresh:
+        has_ip = await asyncio.to_thread(hostnet.has_gateway_ip)
+        res = await run_preflight(store, lan_iface=hostnet.lan_iface,
+                                  gateway_ip="" if has_ip else hostnet.gateway_ip,
+                                  version=__version__, disco_port=mcfg.discovery_port)
+        store.set_role(ROLE_STANDBY if res.conflict else ROLE_ACTIVE)
+
+    async def _counts() -> dict[str, int]:
+        users = await gateway.database.list_users()
+        devices = await gateway.database.list_devices()
+        return {"users": len(users), "devices": len(devices)}
+
+    async def _event(text: str, level: str) -> None:
+        await gateway.database.add_event(text, level)
+
+    def _restart() -> None:
+        cmd = (mcfg.restart_cmd or "").strip()
+        if cmd:
+            subprocess.Popen(shlex.split(cmd), start_new_session=True)
+        else:
+            gateway._stop_event.set()     # exit; systemd Restart=always starts us again
+
+    mgr = MigrationManager(
+        cfg, config_path=config_path, store=store, hostnet=hostnet, version=__version__,
+        counts=_counts, on_restart=_restart, before_snapshot=gateway._maintenance_tick,
+        on_event=_event, pair_port=mcfg.pair_port, disco_port=mcfg.discovery_port,
+        health_cmd=mcfg.health_cmd)
+    gateway.migration = mgr
+    if mgr.pending_takeover():
+        ok, _steps = await asyncio.to_thread(mgr.take_network_now)
+        log.warning("migration: take-over %s", "network taken" if ok else "FAILED to take the network")
+    elif not mgr.may_serve():
+        await asyncio.to_thread(hostnet.ensure_standby)
+
+
 def main() -> None:
     args = _parse_args()
     resolved_config_path = cfg_mod.resolve_config_path(args.config)
@@ -2801,9 +3428,22 @@ def main() -> None:
     gateway = Gateway(cfg, config_path=resolved_config_path)
 
     async def _serve() -> None:
+        # Server migration role gate FIRST: a fresh box that finds a live
+        # server stays standby; a box finishing a take-over claims the LAN
+        # before the normal startup re-applies it.
+        try:
+            await _prepare_migration(gateway, cfg, str(resolved_config_path))
+        except Exception:  # noqa: BLE001 - never block the gateway on this feature
+            log.exception("migration: setup failed - feature off for this run")
+            gateway.migration = None
         # Fast core boot: connects DB, re-arms config/bundle, instantiates managers (<20 ms)
         # Port 8080 binds immediately so web UI never gets ERR_CONNECTION_REFUSED on restart.
         await gateway.startup_core()
+        if gateway.migration is not None:
+            try:
+                await gateway.migration.start()
+            except Exception:  # noqa: BLE001
+                log.exception("migration: could not start discovery/pairing")
         # TLS fallback: enforce-https persists cert paths in BOTH config.yaml
         # AND the DB.  When the user copies the project folder to the box,
         # config.yaml gets overwritten (wiping the TLS keys) but the DB and
@@ -2859,7 +3499,9 @@ def main() -> None:
                          schedule_sites_apply=gateway._apply_schedule_sites_now,
                          vpn_apply=gateway._apply_vpn_now,
                          vpn_status_getter=gateway._vpn_status,
+                         dnslog_health_getter=gateway._dnslog_health,
                          wan_renew=gateway._renew_wan_ip,
+                         lan_binding_repair=lambda: gateway._reconcile_lan_bindings("manual"),
                          shaping_state_getter=gateway._shaping_state,
                          stop_new_sync=gateway._apply_stop_new_now,
                          decline_random_sync=gateway._apply_decline_random_now,
@@ -2878,7 +3520,8 @@ def main() -> None:
                          waf_config=cfg.waf,
                          ipv6_probe=lambda: gateway.ipv6_probe,
                          ipv6_map_getter=gateway._device_ipv6_map,
-                         ipv6_direct_getter=lambda: sorted(gateway._ipv6_direct_macs))
+                         ipv6_direct_getter=lambda: sorted(gateway._ipv6_direct_macs),
+                         migration=gateway.migration)
         # TLS (web.tls_certfile / web.tls_keyfile): uvicorn terminates HTTPS
         # itself — a self-signed cert is fine (one-time trust step in the
         # browser). When TLS is on, secure_cookies is forced True by the app.
@@ -2925,6 +3568,11 @@ def main() -> None:
         stop_task = asyncio.create_task(_stop_listener())
         # Launch kernel/subsystem background init concurrently with web server
         subsystems_task = asyncio.create_task(gateway.startup_subsystems())
+        if gateway.migration is not None and gateway.migration.pending_takeover():
+            async def _finish_takeover() -> None:
+                await subsystems_task
+                await gateway.migration.finish_takeover()
+            asyncio.create_task(_finish_takeover())
         side_task = None
         if side_server is not None and side_sock is not None:
             async def _side_serve() -> None:

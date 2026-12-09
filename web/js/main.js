@@ -23,6 +23,7 @@ import securityPage from "./pages/security.js";
 import insightsPage from "./pages/insights.js";
 import sharePage from "./pages/share.js";
 import schedulePage from "./pages/schedule.js";
+import migrationPage from "./pages/migration.js";
 
 const ROUTES = [
   { id: "overview", icon: "overview", group: "nav.main", page: overview },
@@ -35,6 +36,7 @@ const ROUTES = [
   { id: "vpn", icon: "vpn", group: "nav.net", page: vpnPage },
   { id: "insights", icon: "insights", group: "nav.tools", page: insightsPage },
   { id: "share", icon: "share", group: "nav.tools", page: sharePage },
+  { id: "migration", icon: "bolt", group: "nav.tools", page: migrationPage },
   { id: "system", icon: "system", group: "nav.tools", page: system },
 ];
 const store = createStore({ authed: null, dashboard: null, live: false, route: "overview", navOpen: false });
@@ -47,13 +49,20 @@ const refresh = async () => { try { store.set({ dashboard: await api.get("/api/d
 let loginPw = "";   // password kept in memory between the password and the 2FA step
 let loginBusy = false;   // one login request at a time, across every re-render
 let loginEpoch = 0;      // a response from an older screen must never redraw a newer one
-function renderLogin(step = "password", error = "") {
+let loginLockedUntil = 0;  // ms timestamp until a 429 lockout lifts (Enter-submit guard)
+let loginNotice = null;    // {ip, mac, name, at}: who signed in and replaced THIS browser's session
+function renderLogin(step = "password", error = "", lockedSec = 0) {
   const epoch = ++loginEpoch;
+  // A 429 from /api/login (or the passkey flow) means the sign-in is
+  // locked: show the translated wait, never the raw server string.
+  const isLocked = (ex) => ex.status === 429 || /too many failed logins/i.test(ex.message || "");
+  const lockedSecs = (ex) => (Number.isFinite(ex.retryAfter) && ex.retryAfter > 0 ? ex.retryAfter : 60);
+  const lockedMsg = (ex) => t("login.locked").replace("{s}", String(lockedSecs(ex)));
   const pw = h("input", { class: "input", type: "password", autocomplete: "current-password", "aria-label": t("login.password"), placeholder: t("login.password") });
   const code = h("input", { class: "input", inputmode: "numeric", autocomplete: "one-time-code", "aria-label": t("login.code"), placeholder: t("login.code") });
   const err = h("div", { class: "err", role: "alert", hidden: !error }, error);
   const label = step === "totp" ? t("login.verify") : t("login.submit");
-  const btn = h("button", { class: "btn primary", type: "submit" }, label);
+  const btn = h("button", { class: "btn primary", type: "submit", disabled: lockedSec > 0 }, label);
   const busy = (on) => { btn.disabled = on; btn.textContent = on ? t("login.wait") : label; btn.setAttribute("aria-busy", String(on)); };
   // Passkey sign-in: only on a device that holds one, and only where the browser can do it.
   const pkBtn = h("button", { class: "btn", type: "button", hidden: true, onclick: async () => {
@@ -66,15 +75,30 @@ function renderLogin(step = "password", error = "") {
       await boot();
     } catch (ex) {
       if (store.get().authed || epoch !== loginEpoch || isCancel(ex)) return;
+      if (isLocked(ex)) {
+        const s = lockedSecs(ex);
+        loginLockedUntil = Date.now() + s * 1000;
+        err.hidden = false; err.textContent = lockedMsg(ex);
+        btn.disabled = true;
+        setTimeout(() => { if (epoch === loginEpoch) { btn.disabled = false; err.hidden = true; } }, s * 1000);
+        return;
+      }
       const bad = /invalid credentials|unauthorized|401/i.test(ex.message);
       if (bad) setLocalPasskey(false);
       err.hidden = false; err.textContent = bad ? t("pk.login.fail") : ex.message;
     } finally { loginBusy = false; pkBtn.disabled = false; }
   } }, icon("shield", 15), t("pk.login"));
   if (step !== "totp" && hasLocalPasskey()) passkeyBlocker().then((b) => { if (b === null && epoch === loginEpoch) pkBtn.hidden = false; }).catch(() => {});
+  // Another device signed in with the admin password and took over: say who (IP, MAC, name, time).
+  const notice = loginNotice ? h("div", { class: "login-notice", role: "alert" },
+    h("b", {}, t("login.replaced")),
+    ...[["ip", loginNotice.ip], ["mac", loginNotice.mac], ["name", loginNotice.name]].map(([k, v]) =>
+      h("div", { class: "ln-row" }, h("span", {}, t("login.replaced." + k)), h("code", {}, v || t("login.replaced.unknown")))),
+    loginNotice.at ? h("div", { class: "ln-row" }, h("span", {}, t("login.replaced.at")), h("code", {}, new Date(loginNotice.at * 1000).toLocaleString())) : null,
+    h("p", {}, t("login.replaced.hint"))) : null;
   const form = h("form", { class: "login-card", onsubmit: async (e) => {
     e.preventDefault();
-    if (loginBusy) return;
+    if (loginBusy || Date.now() < loginLockedUntil) return;
     loginBusy = true; busy(true);
     try {
       if (step !== "totp") loginPw = pw.value;
@@ -87,15 +111,23 @@ function renderLogin(step = "password", error = "") {
     } catch (ex) {
       if (store.get().authed || epoch !== loginEpoch) return;
       if (step !== "totp") loginPw = "";
+      if (isLocked(ex)) { renderLogin(step, lockedMsg(ex), lockedSecs(ex)); return; }
       renderLogin(step, /invalid credentials|unauthorized|401|password/i.test(ex.message) ? t(step === "totp" ? "login.wrongcode" : "login.wrong") : ex.message);
     } finally { loginBusy = false; if (epoch === loginEpoch) busy(false); }
   } },
     h("img", { class: "logo-lg", src: "logo.svg", alt: "" }),
     h("div", {}, h("h1", {}, t("login.title")), h("p", {}, t("login.sub"))),
+    notice,
     step === "totp" ? code : pw, err,
     btn, pkBtn);
   mount(document.getElementById("root"), h("div", { class: "login" }, form));
   (step === "totp" ? code : pw).focus();
+  if (lockedSec > 0) {
+    // Submit stays disabled for the lockout; redraw a fresh sign-in
+    // form once the wait is over (only if this screen is still current).
+    loginLockedUntil = Date.now() + lockedSec * 1000;
+    setTimeout(() => { if (epoch === loginEpoch) renderLogin(step); }, lockedSec * 1000);
+  }
 }
 
 function sidebar(s) {
@@ -103,6 +135,7 @@ function sidebar(s) {
   for (const r of ROUTES) { let g = groups.find((x) => x.k === r.group); if (!g) groups.push(g = { k: r.group, items: [] }); g.items.push(r); }
   const b = s.dashboard?.bundle, pct = b && b.total_gb > 0 ? Math.round((b.used_gb / b.total_gb) * 100) : 0;
   const rail = getPrefs().rail;
+  const adminName = (s.dashboard?.admin_name || "").trim() || t("side.admin"), initial = (Array.from(adminName)[0] || "A").toUpperCase();
   return h("aside", { class: "side" },
     h("div", { class: "brand" }, h("img", { class: "logo", src: "logo.svg", alt: "" }), h("div", { class: "wm" }, "Net", h("b", {}, "rex")),
       h("button", { type: "button", class: "collapse-btn", "aria-label": rail ? t("common.expand") : t("common.collapse"), title: rail ? t("common.expand") : t("common.collapse"),
@@ -113,8 +146,8 @@ function sidebar(s) {
         r.count && s.dashboard ? h("span", { class: "nav-badge" }, num(s.dashboard.users.filter((u) => !u.protected).length, 0)) : null))))),
     b ? h("div", { class: "side-meter" }, h("div", { class: "sm-top" }, h("span", {}, t("side.bundle")), h("b", {}, num(pct, 0) + "%")),
       bar(pct), h("div", { class: "sm-sub" }, `${num(Math.max(0, b.remaining_gb))} ${t("common.gb")} ${t("side.left")}`)) : null,
-    h("div", { class: "side-foot" }, h("span", { class: "av", style: { background: "linear-gradient(135deg,var(--accent),var(--accent-2))", color: "var(--accent-ink)" } }, "A"),
-      h("div", { class: "who" }, h("b", {}, "Admin"), h("span", {}, h("i", { class: "dot " + (s.live ? "ok" : "") }), s.live ? t("common.live") : t("common.offline"))),
+    h("div", { class: "side-foot" }, h("span", { class: "av", style: { background: "linear-gradient(135deg,var(--accent),var(--accent-2))", color: "var(--accent-ink)" } }, initial),
+      h("div", { class: "who" }, h("b", { title: adminName }, adminName), h("span", {}, h("i", { class: "dot " + (s.live ? "ok" : "") }), s.live ? t("common.live") : t("common.offline"))),
       h("button", { type: "button", class: "icon-btn", "aria-label": t("common.logout"), title: t("common.logout"), onclick: logout }, icon("logout", 16))));
 }
 
@@ -129,7 +162,7 @@ function renderShell() {
   if (lastRoute !== s.route) { page.classList.add("enter"); lastRoute = s.route; }
   const dark = effTheme() === "dark", lang = getLang();
   const du = s.dashboard;
-  const sub = route.id === "people" ? (du ? `${num(du.users.filter((u) => !u.protected).length, 0)} ${t("sub.people")}` : "") : t(({ overview: "sub.overview", system: "sub.system", vpn: "sub.vpn", quota: "sub.quota", network: "sub.network", internet: "sub.internet", security: "sub.security", insights: "sub.insights", share: "sub.share" })[route.id] || "");
+  const sub = route.id === "people" ? (du ? `${num(du.users.filter((u) => !u.protected).length, 0)} ${t("sub.people")}` : "") : t(({ overview: "sub.overview", system: "sub.system", vpn: "sub.vpn", quota: "sub.quota", network: "sub.network", internet: "sub.internet", security: "sub.security", insights: "sub.insights", share: "sub.share", migration: "sub.migration" })[route.id] || "");
   const setLangTo = (l) => { setPref("lang", l); rerender(true); };
   mount(document.getElementById("root"), h("div", { class: "shell" + (s.navOpen ? " nav-open" : "") + (getPrefs().rail ? " rail" : "") },
     sidebar(s), h("div", { class: "nav-scrim", onclick: () => store.set({ navOpen: false }) }),
@@ -177,7 +210,8 @@ store.subscribe((s) => {
 async function boot() {
   let me = { authenticated: false };
   try { me = await api.get("/api/me"); } catch { /* server unreachable */ }
-  if (!me.authenticated) { store.set({ authed: false }); return; }
+  if (!me.authenticated) { loginNotice = me.replaced_by || null; store.set({ authed: false }); return; }
+  loginNotice = null;
   store.set({ authed: true, route: routeId() });
   await refresh();
   maybeWelcome(refresh);
@@ -187,7 +221,12 @@ async function boot() {
   if (!stopLive) stopLive = startLive((snap) => { let j = ""; try { j = JSON.stringify(snap); } catch { /* draw anyway */ } if (j && j === lastSnap) return; lastSnap = j; store.set({ dashboard: snap }); }, (live) => { clearTimeout(offTimer); if (live) store.set({ live: true }); else offTimer = setTimeout(() => store.set({ live: false }), 2500); });
 }
 
-setUnauthorizedHandler(() => { if (stopLive) stopLive(); stopLive = null; closeDrawer(); store.set({ authed: false, dashboard: null, live: false }); });
+setUnauthorizedHandler(() => {
+  if (stopLive) stopLive(); stopLive = null; closeDrawer();
+  // Ask the server whether this session was replaced (and by whom) before the sign-in screen draws.
+  api.get("/api/me").then((me) => { loginNotice = (me && me.replaced_by) || null; }).catch(() => {})
+    .finally(() => store.set({ authed: false, dashboard: null, live: false }));
+});
 window.addEventListener("hashchange", () => { if (store.get().authed) { closeDrawer(); store.set({ route: routeId(), navOpen: false }); } });
 
 // A chosen <select> keeps focus, which would pause live refresh; release it once a value is picked.

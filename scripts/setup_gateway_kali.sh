@@ -53,6 +53,21 @@ _DISTRO_LIB="$(dirname "${BASH_SOURCE[0]}")/distro.sh"
 # shellcheck source=scripts/distro.sh
 . "$_DISTRO_LIB"
 
+# --- keep the admin's network across a re-run (package upgrade / updater) -----
+# Environment wins, then the values already in the installed config.yaml, then the
+# factory defaults below. Without this every update silently reset the client
+# subnet, DHCP pool, lease time and uplink addresses to the defaults.
+_CARRY_PY="$(dirname "${BASH_SOURCE[0]}")/config_carry.py"
+_CARRY_CFG="${CONF_DIR:-/etc/quota-gateway}/config.yaml"
+if [ -f "$_CARRY_CFG" ] && [ -f "$_CARRY_PY" ] && command -v python3 >/dev/null 2>&1; then
+    while IFS='=' read -r _k _v; do
+        case "$_k" in
+            WAN_GATEWAY|LAN_IP|LAN_CIDR|SUBNET_MASK|CLIENT_IP|CLIENT_NET|POOL_START|POOL_END|UPSTREAM_DNS|LEASE_HOURS)
+                if [ -z "${!_k+x}" ] && [ -n "$_v" ]; then printf -v "$_k" '%s' "$_v"; fi ;;
+        esac
+    done < <(python3 "$_CARRY_PY" defaults "$_CARRY_CFG" 2>/dev/null || true)
+fi
+
 # --- overridable settings (defaults match config.yaml) ------------------------
 WAN_GATEWAY="${WAN_GATEWAY:-192.168.1.1}"      # upstream router
 LAN_IP="${LAN_IP:-192.168.1.110}"              # this laptop's uplink IP
@@ -87,32 +102,15 @@ PPPOE_PASSWORD="${PPPOE_PASSWORD:-}" # WAN mode: PPPoE password
 # interface. Override with LAN_IF=ethX when auto-detection still misses.
 LAN_IF="${LAN_IF:-}"
 if [ -z "$LAN_IF" ]; then
-    # Two passes (issue #36):
-    #  1. the default-route NIC. It is trusted even when it is a bridge, bond or
-    #     VLAN (a box can legitimately live on br0), but never a shaping / PPP /
-    #     tunnel / container device.
-    #  2. otherwise scan sysfs for a PHYSICAL NIC only. Software interfaces
-    #     (ifb0, bridges, veth, ...) report type=1 + carrier=1 like a real NIC,
-    #     and in WAN mode (default route on ppp0) ifb0 used to win this scan:
-    #     dnsmasq, the firewall and shaping were then bound to it.
-    _lan_ok() {   # $1 = interface, $2 = "phys" to accept physical NICs only
-        case "$1" in lo|ifb*|ppp*|tun*|tap*|veth*|docker*|virbr*) return 1 ;; esac
-        [ -d "/sys/class/net/$1/wireless" ] && return 1                   # skip WiFi
-        if [ "$2" = phys ] && [ -e "/sys/devices/virtual/net/$1" ]; then return 1; fi
-        [ "$(cat "/sys/class/net/$1/type" 2>/dev/null || echo 0)" = "1" ] \
-            || return 1                                                    # Ethernet only
-        [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null || echo 0)" = "1" ] \
-            || return 1                                                    # cable present
-        return 0
+    _PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    _resolved="$(PYTHONPATH="$_PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+        python3 -m quota.lan_interface resolve --gateway-ip "$CLIENT_IP" \
+        --uplink-ip "$LAN_IP" --wan-interface "$WAN_IF" \
+        --sysfs-net "${LAN_SYSFS_NET:-/sys/class/net}" 2>/dev/null)" || {
+        echo "Could not uniquely detect an active wired LAN interface. Set LAN_IF explicitly after checking carrier and operstate." >&2
+        exit 1
     }
-    for cand in $(ip route | awk '/default/ {print $5}'); do
-        if _lan_ok "$cand" any; then LAN_IF="$cand"; break; fi
-    done
-    if [ -z "$LAN_IF" ]; then
-        for cand in $(ls /sys/class/net | grep -v '^lo$'); do
-            if _lan_ok "$cand" phys; then LAN_IF="$cand"; break; fi
-        done
-    fi
+    LAN_IF="${_resolved%%$'\t'*}"
 fi
 
 CONF_DIR="/etc/quota-gateway"
@@ -189,6 +187,10 @@ iftype="$(cat "/sys/class/net/$LAN_IF/type" 2>/dev/null || echo 0)"
 [ "$iftype" = "1" ] || die \
     "LAN_IF=$LAN_IF is not an Ethernet NIC (type=$iftype) — the gateway must be \
 wired. Set LAN_IF=ethX (the auto-detect may have picked a WiFi/VPN default route)"
+[ "$(cat "/sys/class/net/$LAN_IF/carrier" 2>/dev/null || echo 0)" = "1" ] \
+    || die "LAN_IF=$LAN_IF has no carrier; connect the LAN cable and retry"
+[ "$(cat "/sys/class/net/$LAN_IF/operstate" 2>/dev/null || echo down)" = "up" ] \
+    || die "LAN_IF=$LAN_IF is not up; bring the wired interface up and retry"
 if wan_mode && [ -n "$WAN_IF" ]; then
     ip link show "$WAN_IF" >/dev/null 2>&1 \
         || die "WAN_IF=$WAN_IF not found (two-NIC WAN layout: the NIC that reaches \
@@ -225,12 +227,28 @@ net.ipv6.conf.all.disable_ipv6 = 0
 net.ipv6.conf.default.disable_ipv6 = 0
 net.ipv6.conf.all.forwarding = 1
 net.ipv6.conf.default.forwarding = 1
-net.ipv6.conf.$LAN_IF.disable_ipv6 = 0
-net.ipv6.conf.$LAN_IF.accept_ra = 2
 EOF
 sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-quota-gateway.conf >/dev/null
 
 log "   IPv4 + IPv6 dual-stack kernel forwarding active"
+
+# A gateway that suspends (laptop lid closed, idle) takes the internet down for
+# everyone. Same drop-in the app writes at start (quota/power_policy.py).
+if command -v systemctl >/dev/null 2>&1; then
+    mkdir -p /etc/systemd/logind.conf.d
+    cat > /etc/systemd/logind.conf.d/netrex-nosleep.conf <<EOF
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+HandleSuspendKey=ignore
+HandleHibernateKey=ignore
+IdleAction=ignore
+EOF
+    systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1 || true
+    systemctl kill -s HUP systemd-logind >/dev/null 2>&1 || true
+    log "   sleep/suspend disabled (the gateway must stay awake)"
+fi
 
 # --- 2. install dnsmasq + nftables + iproute2 ---------------------------------
 # The QUOTA_NO_APT=1 guard: when this script runs from the package's postinst,
@@ -934,6 +952,7 @@ log_file: /var/log/quota-gateway/quota.log
 timezone: $TIMEZONE
 dhcp:
   enable: true
+  interface: $LAN_IF
   gateway_ip: $CLIENT_IP
   router_ip: $CFG_ROUTER_IP
   dns_servers: $CFG_DNS_SERVERS
@@ -993,39 +1012,7 @@ web:
 EOF
 echo "  example config written to $CONF_DIR/config.yaml"
 if [ -n "$_CFG_BACKUP" ] && command -v python3 >/dev/null 2>&1; then
-    if python3 - "$_CFG_BACKUP" "$CONF_DIR/config.yaml" <<'MERGEPY'
-import re, sys
-old_path, new_path = sys.argv[1], sys.argv[2]
-key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):")
-
-def sections(text):
-    """top-level key -> verbatim block (its comment header + body)."""
-    out, order, cur, pend = {}, [], None, []
-    for line in text.splitlines():
-        m = key_re.match(line)
-        if m:
-            cur = m.group(1)
-            out[cur] = pend + [line]
-            order.append(cur)
-            pend = []
-        elif cur is not None and (line.startswith((" ", "\t")) or not line.strip()):
-            out[cur].append(line)
-        elif line.startswith("#"):
-            pend.append(line)
-            cur = None
-        else:
-            pend = []
-    return out, order
-
-old, old_order = sections(open(old_path, encoding="utf-8").read())
-new, _ = sections(open(new_path, encoding="utf-8").read())
-extra = [k for k in old_order if k not in new]
-if extra:
-    with open(new_path, "a", encoding="utf-8") as f:
-        f.write("\n# --- carried over from the previous config.yaml ---\n")
-        for k in extra:
-            f.write("\n".join(old[k]).rstrip() + "\n")
-MERGEPY
+    if python3 "$(dirname "${BASH_SOURCE[0]}")/config_carry.py" merge "$_CFG_BACKUP" "$CONF_DIR/config.yaml"
     then
         log "   kept your existing settings sections from the previous config.yaml"
     else

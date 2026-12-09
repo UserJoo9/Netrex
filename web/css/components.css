@@ -8,10 +8,17 @@
 .g-prog{stroke-linecap:round;transition:stroke-dasharray .9s cubic-bezier(.2,.8,.2,1)}
 .g-prog.over{stroke:var(--danger)!important}
 :root[data-fx=rich] .g-prog{filter:drop-shadow(0 0 9px color-mix(in srgb,var(--accent) 65%,transparent))}
-.g-center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
+.gauge-wrap{display:flex;flex-direction:column;align-items:center;gap:6px;flex:none;margin-inline:auto;max-width:100%}
+.gauge-wrap .gauge{margin-inline:0}
+/* text lives inside the ring's inner circle (~136px of 190px): keep it short, centred and clipped */
+.g-center{position:absolute;inset:26px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;text-align:center;overflow:hidden}
 .g-num{font-size:34px;font-weight:700;letter-spacing:-.03em;line-height:1}
+.g-num.long{font-size:28px}.g-num.xl{font-size:22px}
 :root[dir=rtl] .g-num,:root[dir=rtl] .kpi-big{letter-spacing:0}
-.g-sub{font-size:12px;color:var(--text-3);margin-top:4px}
+.g-sub{font-size:12px;color:var(--text-3);margin-top:6px;max-width:100%;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.g-pct{position:absolute;inset-inline:0;bottom:10px;text-align:center;font-size:12px;font-weight:600;color:var(--text-2);font-variant-numeric:tabular-nums}
+.g-pct.over{color:var(--danger)}
+.g-cap{font-size:12px;color:var(--text-3);text-align:center;line-height:1.4;max-width:220px}
 .hero-stats{flex:1 1 200px;display:flex;flex-direction:column;gap:18px;min-width:0}
 .kpi-big{font-size:38px;font-weight:700;letter-spacing:-.03em;line-height:1.05}
 .kpi-big small,.kpi-grid small{font-size:13px;font-weight:500;color:var(--text-3);margin-inline-start:4px;letter-spacing:0}
@@ -143,6 +150,7 @@
 .d-main:hover{background:var(--surface-3)}
 .d-ic{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--surface-3);color:var(--text-2);flex:none}
 .d-name{font-weight:500;line-height:1.25;display:block}
+.d-name .chip{margin-inline-start:8px;vertical-align:middle}
 .d-meta{font-size:12px;color:var(--text-3);display:flex;gap:8px;flex-wrap:wrap}
 .d-live{display:flex;gap:16px;font-size:12.5px;color:var(--text-2);white-space:nowrap}
 .d-live b{color:var(--text);font-weight:600}
@@ -275,6 +283,10 @@ textarea.input{height:auto;min-height:120px;padding:10px 12px;resize:vertical;fo
 :root[dir=rtl] .login-card h1{letter-spacing:0}
 .login-card p{text-align:center;color:var(--text-2)}
 .login-card .err{text-align:center}
+.login-notice{padding:12px 14px;border-radius:14px;border:1px solid color-mix(in srgb,var(--warn,#e0a030) 55%,transparent);background:color-mix(in srgb,var(--warn,#e0a030) 12%,transparent);font-size:13px;display:flex;flex-direction:column;gap:6px}
+.login-notice .ln-row{display:flex;justify-content:space-between;gap:12px}
+.login-notice .ln-row code{direction:ltr;unicode-bidi:plaintext;word-break:break-all}
+.login-notice p{margin:4px 0 0;opacity:.85}
 
 /* ---------- compat aliases used by the VPN page ---------- */
 .seg button[aria-pressed=true]{background:var(--surface-3);color:var(--text)}
@@ -406,3 +418,15 @@ textarea.input{height:auto;min-height:120px;padding:10px 12px;resize:vertical;fo
 .sc-how{margin:0;padding-inline-start:18px;display:flex;flex-direction:column;gap:8px;color:var(--text-2);font-size:13px}
 details.field summary{cursor:pointer;font-weight:600;font-size:13px;margin-bottom:6px}
 @media (max-width:560px){.sc-head{grid-template-columns:1fr auto}.sc-head .sw{grid-row:1;grid-column:2}.sc-head .chip{grid-column:1/-1;justify-self:start}}
+/* server migration */
+.mg-code{font:700 44px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;text-align:center;padding:18px;margin:10px 0;border-radius:14px;background:var(--accent-soft);color:var(--accent)}
+.mg-code-in{max-width:200px;font:600 20px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em}
+.mg-steps{margin:14px 0 0;padding-inline-start:18px;display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:var(--text-2)}
+.mg-steps code{color:var(--text-3)}
+.mg-steps .mg-warn{color:var(--warn)}
+.mg-steps .mg-error{color:var(--danger)}
+.kv>div.mg-peer{flex-direction:column;align-items:flex-start;gap:6px}
+.mg-peer .note{margin-top:0}
+.mg-manual{display:flex;gap:8px;margin-top:12px}
+
+.est-note{margin:.5rem 0 0;font-size:.8rem;color:var(--muted,#8a94a6);line-height:1.5}

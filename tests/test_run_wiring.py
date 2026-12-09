@@ -1514,6 +1514,41 @@ def test_shaper_applies_vpn_fair_sharing_with_vpn_manager_and_zero_totals(tmp_pa
         _get_loop().run_until_complete(gw.shutdown())
 
 
+def test_shaping_state_reports_why_speed_caps_would_do_nothing(tmp_path):
+    """Issue #87: per-person/device caps only apply with shaping ON and a line
+    speed set. The snapshot carries the reason so the dashboard can say so."""
+    cfg = _cfg(tmp_path)
+    gw = Gateway(cfg, internet_probe=lambda: True)
+    _get_loop().run_until_complete(gw.startup())
+    _cancel_maintenance(gw)
+    try:
+        mac1 = "aa:bb:cc:dd:ee:01"
+        _get_loop().run_until_complete(gw._persist_lease(mac1, "192.168.2.101"))
+
+        class _MockShaper:
+            available = True
+            applied = True
+            def start(self): pass
+            def stop(self): pass
+            def update_state(self, *a, **k): pass
+
+        gw.shaper = _MockShaper()
+        gw.vpn_core = None
+        gw.vpn_manager = None
+        ips = {"192.168.2.101": mac1}
+
+        def reason(**kw):
+            _get_loop().run_until_complete(gw.service.set_shaping(**kw))
+            _get_loop().run_until_complete(gw._sync_shaping(ips))
+            return gw._shaping_state()["idle_reason"]
+
+        assert reason(enabled=False, total_down_mbps=100.0, total_up_mbps=20.0) == "off"
+        assert reason(enabled=True, total_down_mbps=0.0, total_up_mbps=0.0) == "line"
+        assert reason(enabled=True, total_down_mbps=100.0, total_up_mbps=0.0) is None
+    finally:
+        _get_loop().run_until_complete(gw.shutdown())
+
+
 # --------------------------------------------------------------------------- #
 # v18 WAN-mode wiring: the dashboard toggle persists a topology preference that
 # applies on the NEXT restart (mirrors bundle_source). The override must land
@@ -3253,3 +3288,347 @@ def test_upnp_in_lan_mode_never_touches_the_firewall(tmp_path):
         assert ("clear",) in gw.upnp.calls
     finally:
         loop.run_until_complete(gw.database.close())
+
+
+# ---------------------------------------------------------------------------
+# 9a: tick guards — one failing step must not starve the rest of the tick,
+# and a failed DNS upsert must keep its events for the next tick.
+# (RED: on the base the tick aborts at the first bare raise, and the drained
+# events are dropped.)
+# ---------------------------------------------------------------------------
+
+def _boot_dns_gateway(tmp_path):
+    """Gateway with the DNS-history tailer on, pointed at a temp log file.
+
+    Returns (gw, loop, logf); the caller owns the tick schedule (the
+    background maintenance loop is cancelled) and must shut down + close.
+    """
+    logf = tmp_path / "dns.log"
+    logf.write_bytes(b"")
+    cfg = _cfg(tmp_path)
+    cfg.history.enabled = True
+    cfg.history.dnsmasq_log_file = str(logf)
+    gw = Gateway(cfg)
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(gw.startup())
+        task = getattr(gw, "_maintenance_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                loop.run_until_complete(task)
+            except asyncio.CancelledError:
+                pass
+    except BaseException:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+        raise
+    return gw, loop, logf
+
+
+def _seed_dns_device(gw, loop):
+    """One device + lease so 192.168.2.100 resolves; returns the device id."""
+    async def _seed():
+        uid = (await gw.database.create_user("u1")).id
+        dev = await gw.database.upsert_device("aa:bb:cc:dd:ee:01",
+                                              user_id=uid)
+        await gw.database.upsert_lease("aa:bb:cc:dd:ee:01",
+                                       "192.168.2.100", 24)
+        return dev.id
+    return loop.run_until_complete(_seed())
+
+
+def _queue_dns_query(logf, domain="example.com"):
+    with open(logf, "a", encoding="utf-8") as fh:
+        fh.write(f"query[A] {domain} from 192.168.2.100\n")
+    # the tailer polls every 0.5 s; give it time to queue the line
+    time.sleep(1.5)
+
+
+def test_maintenance_tick_continues_past_failing_early_step(tmp_path,
+                                                            monkeypatch):
+    """An early step raising persistently must not prevent _dns_history_tick
+    (1d) from running on the same tick — the DNS row still lands."""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        dev_id = _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+
+        async def _boom():
+            raise RuntimeError("lease sync down")
+
+        monkeypatch.setattr(gw, "_sync_dnsmasq_leases", _boom)
+        calls: list[bool] = []
+        orig_tick = gw._dns_history_tick
+
+        async def _spy():
+            calls.append(True)
+            await orig_tick()
+
+        monkeypatch.setattr(gw, "_dns_history_tick", _spy)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert calls == [True], "the tick never reached _dns_history_tick"
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] >= 1, "DNS row lost to the early failure"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_dns_history_tick_keeps_events_on_upsert_failure(tmp_path,
+                                                         monkeypatch):
+    """batch_add_dns_history raising keeps the drained events for the next
+    tick (same pattern as _write_usage) and the tick still completes."""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        dev_id = _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+        orig_batch = gw.database.batch_add_dns_history
+
+        async def _boom(rows):
+            raise RuntimeError("database locked")
+
+        monkeypatch.setattr(gw.database, "batch_add_dns_history", _boom)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert getattr(gw, "_unsaved_dns_events", []), \
+            "drained events were dropped on upsert failure"
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] == 0, "failed write must not have landed"
+        # next tick, with the DB healthy, the kept events land
+        monkeypatch.setattr(gw.database, "batch_add_dns_history", orig_batch)
+        loop.run_until_complete(gw._maintenance_tick())
+        assert not getattr(gw, "_unsaved_dns_events", []), \
+            "kept events were not retried"
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] >= 1, "kept events never landed on retry"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+# ---------------------------------------------------------------------------
+# Maintainer review fixes (2026-12-04, UserJoo9 on PR #81):
+# (1) the tick must restart a dead tailer when health() reports it dead.
+# (RED: these fail on the rebased base — start() is only called at startup.)
+# ---------------------------------------------------------------------------
+
+def test_maintenance_tick_restarts_dead_tailer(tmp_path, monkeypatch):
+    """A tailer whose thread died is revived by the NEXT maintenance tick —
+    no gateway restart, and DNS rows land again on the following ticks."""
+    import time as _time
+
+    import quota.dnslog as _dnslog_mod
+
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        dev_id = _seed_dns_device(gw, loop)
+        # kill the thread: a BaseException in record_dns_reply escapes every
+        # guard (same trick as test_tailer_restartable_after_thread_exit)
+        original_record = _dnslog_mod.record_dns_reply
+
+        def _always_raise(line):
+            raise KeyboardInterrupt("boom: poison line")
+
+        monkeypatch.setattr("quota.dnslog.record_dns_reply", _always_raise)
+        _queue_dns_query(logf, domain="poison.com")
+        deadline = _time.monotonic() + 5
+        while gw.dnslog._thread is not None \
+                and gw.dnslog._thread.is_alive() \
+                and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert gw.dnslog._thread is not None \
+            and not gw.dnslog._thread.is_alive(), \
+            "setup failed: thread did not die"
+        assert gw.dnslog.running is False
+        assert gw.dnslog.health()["running"] is False
+        # the poison is gone: restore the real recorder, then ONE tick
+        monkeypatch.setattr("quota.dnslog.record_dns_reply",
+                            original_record)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert gw.dnslog.running is True, \
+            "the tick did not restart the dead tailer"
+        assert gw.dnslog._thread is not None \
+            and gw.dnslog._thread.is_alive()
+        # revival is real: a fresh query lands in dns_history on the next tick
+        _queue_dns_query(logf)
+        loop.run_until_complete(gw._maintenance_tick())
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] >= 1, "no DNS row landed after the revival"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_maintenance_tick_survives_restart_failure(tmp_path, monkeypatch):
+    """A restart that itself raises must not break the tick."""
+    import time as _time
+
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        def _always_raise(line):
+            raise KeyboardInterrupt("boom: poison line")
+
+        monkeypatch.setattr("quota.dnslog.record_dns_reply", _always_raise)
+        _queue_dns_query(logf, domain="poison.com")
+        deadline = _time.monotonic() + 5
+        while gw.dnslog._thread is not None \
+                and gw.dnslog._thread.is_alive() \
+                and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert gw.dnslog._thread is not None \
+            and not gw.dnslog._thread.is_alive(), \
+            "setup failed: thread did not die"
+
+        calls: list[bool] = []
+
+        def _boom():
+            calls.append(True)
+            raise RuntimeError("thread spawn down")
+
+        monkeypatch.setattr(gw.dnslog, "start", _boom)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert calls, "the tick never attempted to restart the dead tailer"
+        assert gw.dnslog.running is False, "setup failed: tailer came back"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+# ---------------------------------------------------------------------------
+# P1-9a review fixes (independent review of Phase 1).
+# ---------------------------------------------------------------------------
+
+def test_dns_history_tick_drops_landed_events_on_cursor_persist_failure(
+        tmp_path, monkeypatch):
+    """Batch lands but the cursor persist raises: the landed rows must NOT
+    be re-queued — batch_add_dns_history is `count = count + excluded.count`,
+    so a retry tick would double every affected (device, minute, domain)
+    count. The events are dropped, the cursor error is recorded, the
+    last-write time still advances (rows landed), and the next tick retries
+    the cursor persist (even with no new events) without re-upserting."""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        dev_id = _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+        orig_set = gw.database.set_setting
+        calls: list[str] = []
+
+        async def _flaky_cursor(key, value):
+            calls.append(key)
+            if len(calls) == 1:
+                raise RuntimeError("cursor persist down")
+            return await orig_set(key, value)
+
+        monkeypatch.setattr(gw.database, "set_setting", _flaky_cursor)
+        loop.run_until_complete(gw._dns_history_tick())
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] == 1, \
+            f"batch must land exactly once, got total={hist['total']}"
+        assert not getattr(gw, "_unsaved_dns_events", []), \
+            "landed events were re-queued after a cursor-persist failure"
+        assert gw._dns_last_error is not None, \
+            "the cursor-persist failure must be recorded"
+        assert gw._dns_last_write_at is not None, \
+            "rows landed, so the last-write time must advance"
+        assert getattr(gw, "_dns_cursor_dirty", False), \
+            "a failed cursor persist after a landed batch must be retried"
+        # next tick, cursor healthy again, no new events: the cursor is
+        # retried (persisted) and the count is NOT doubled
+        monkeypatch.setattr(gw.database, "set_setting", orig_set)
+        loop.run_until_complete(gw._dns_history_tick())
+        assert not getattr(gw, "_dns_cursor_dirty", False), \
+            "the cursor retry must clear the dirty flag"
+        state = loop.run_until_complete(
+            gw.database.get_setting("dnslog_state", "{}"))
+        assert state != "{}", "the cursor retry must persist the state"
+        hist = loop.run_until_complete(
+            gw.database.get_dns_history(dev_id, "2000-01-01 00:00"))
+        assert hist["total"] == 1, \
+            f"retry tick doubled the count: total={hist['total']}"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_maintenance_tick_continues_past_failing_wan_ip_renew_step(
+        tmp_path, monkeypatch):
+    """Step 1f (_wan_ip_renew_tick) raising — e.g. detect_ppp blowing up —
+    must not abort the tick: 1d already ran and the step-2 engine flush
+    still runs. (RED: the 1f await was bare, so the raise escaped the tick
+    before the flush.)"""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+
+        class _FakeEngine:
+            def __init__(self):
+                self.flushes: list[bool] = []
+
+            def flush(self) -> EngineSnapshot:
+                self.flushes.append(True)
+                return EngineSnapshot(by_ip={}, ip_to_mac={}, blocked={})
+
+            def update_state(self, *args):
+                pass
+
+            def set_gateway_blocked(self, blocked):
+                pass
+
+            def stop(self):
+                pass
+
+        engine = _FakeEngine()
+        gw.engine = engine  # type: ignore[assignment]
+
+        async def _boom():
+            raise RuntimeError("detect_ppp exploded")
+
+        monkeypatch.setattr(gw, "_wan_ip_renew_tick", _boom)
+        dns_calls: list[bool] = []
+        orig_tick = gw._dns_history_tick
+
+        async def _spy():
+            dns_calls.append(True)
+            await orig_tick()
+
+        monkeypatch.setattr(gw, "_dns_history_tick", _spy)
+        loop.run_until_complete(gw._maintenance_tick())  # must not raise
+        assert dns_calls == [True], "1d (_dns_history_tick) never ran"
+        assert engine.flushes, \
+            "the step-2 engine flush never ran after the 1f failure"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_dnslog_health_drops_stale_tailer_error_after_recovery(tmp_path):
+    """The tailer never clears its own _last_error, so once the writer has
+    landed a successful write the health payload must stop surfacing that
+    old tailer error — otherwise a recovered writer keeps looking broken.
+    Before any successful write the tailer error still surfaces (it is the
+    only signal available)."""
+    gw, loop, logf = _boot_dns_gateway(tmp_path)
+    try:
+        assert gw.dnslog is not None
+        gw.dnslog._last_error = "ValueError: poison line"
+        assert gw._dnslog_health()["last_error"] == "ValueError: poison line", \
+            "with no successful write yet, the tailer error must surface"
+        _seed_dns_device(gw, loop)
+        _queue_dns_query(logf)
+        loop.run_until_complete(gw._dns_history_tick())
+        assert gw._dns_last_write_at is not None
+        assert gw._dns_last_error is None
+        # the tailer still holds its old error (it never clears it) — the
+        # payload must not resurrect it now that a write has landed
+        gw.dnslog._last_error = "ValueError: poison line"
+        assert gw._dnslog_health()["last_error"] is None, \
+            "stale tailer error resurfaced after the writer recovered"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()

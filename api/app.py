@@ -50,9 +50,10 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          FirewallGeoUpdate, FirewallUnbanRequest,
                          UpnpConfigUpdate, UpnpRemove,
                          GuestUpdate, GuestVoucherCreate, GuestVoucherRedeem,
-                         LoginRequest, MacListsUpdate,
+                         HistoryDelete,
+                         LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
-                         NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, RechargeCreate, SetupComplete,
+                         NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, ProfileUpdate, RechargeCreate, SetupComplete,
                          StaticLeaseCreate,
                          TopUpRequest, TotpEnableRequest,
                          UpdateSettings, UserCreate, UserUpdate,
@@ -67,10 +68,11 @@ from api import waf as _waf
 _MAC_RE_API = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 from core import passwords as _passwords
 from core import timeutil
-from core.config import WafConfig, WebConfig
+from core.config import WafConfig, WebConfig, atomic_write_text
 from quota import daily_plan as _dp
 from quota import db as _db
 from quota import dns_rules as _dns_rules
+from quota.firewall import dict_to_config as _firewall_dict_to_config
 from quota.guest_state import is_pending_guest
 from quota.guest_vouchers import VoucherAttemptLimiter, generate_voucher_code
 from quota import totp as _totp
@@ -93,7 +95,7 @@ from quota.local_share import (
 from quota.service import GB, QuotaService
 from quota.vendor import vendor_for
 from quota.version import __version__
-from quota.vpn_manager import VpnManager
+from quota.vpn_manager import STATE_CONNECTED, VpnManager
 from quota.vpn_parser import generate_sing_box_config, parse_vpn_link, validate_sing_box_config
 
 log = logging.getLogger("quota.api")
@@ -190,6 +192,12 @@ class _LoginLimiter:
     touching the PBKDF2 path. Past ``LOGIN_LOCKOUT_FAILURES`` consecutive
     failures the next_allowed jumps to a 30-minute lockout. A success resets
     every bucket. The global breaker mirrors the same shape over all sources.
+
+    The lockout budget and duration are admin-configurable (DB settings
+    ``login_lockout_attempts`` / ``login_lockout_seconds``, served by
+    ``GET/POST /api/login/settings``): ``configure()`` replaces the two
+    module constants for THIS instance only — the constants stay the
+    defaults, and a lockout already armed keeps its original expiry.
     """
 
     def __init__(self) -> None:
@@ -197,6 +205,15 @@ class _LoginLimiter:
         self._next_allowed: dict[str, float] = {}
         self._global_fails: list[float] = []       # timestamps of all failures
         self._global_next_allowed = 0.0
+        self._lockout_attempts = LOGIN_LOCKOUT_FAILURES
+        self._lockout_sec = float(LOGIN_LOCKOUT_SEC)
+
+    def configure(self, max_attempts: int, lockout_sec: float) -> None:
+        """Apply the admin-configured lockout (attempts, seconds). Only
+        failures AFTER the change use the new values; a lockout already
+        armed keeps the expiry it was given."""
+        self._lockout_attempts = max(1, int(max_attempts))
+        self._lockout_sec = max(1.0, float(lockout_sec))
 
     def _retry_after(self, key: str) -> float:
         """Seconds until the next attempt for ``key`` is processed (0 = now)."""
@@ -221,8 +238,8 @@ class _LoginLimiter:
         # No delay for the first LOGIN_FREE_FAILURES failures (typo-friendly);
         # the failure that CROSSES the free tier arms the first backoff step,
         # so the NEXT attempt is the first one throttled.
-        if fails > LOGIN_LOCKOUT_FAILURES:
-            self._next_allowed[key] = now + LOGIN_LOCKOUT_SEC
+        if fails > self._lockout_attempts:
+            self._next_allowed[key] = now + self._lockout_sec
         elif fails > LOGIN_FREE_FAILURES:
             delay = (LOGIN_BACKOFF_BASE_SEC *
                      (LOGIN_BACKOFF_FACTOR ** (fails - LOGIN_FREE_FAILURES - 1)))
@@ -232,7 +249,7 @@ class _LoginLimiter:
                               if now - t <= LOGIN_GLOBAL_WINDOW_SEC]
         self._global_fails.append(now)
         if len(self._global_fails) >= LOGIN_GLOBAL_MAX_FAILURES:
-            self._global_next_allowed = now + LOGIN_LOCKOUT_SEC
+            self._global_next_allowed = now + self._lockout_sec
 
     def success(self, key: str) -> None:
         self._fails.pop(key, None)
@@ -293,6 +310,49 @@ async def _ensure_admin_password(db: _db.Database) -> None:
 # App factory
 # ---------------------------------------------------------------------------
 
+def _validation_field(loc: Any) -> str:
+    """Pydantic error loc -> ``rules[0].src`` / ``syn_flood.rate`` shape."""
+    out = ""
+    for part in loc or ():
+        if part == "body":
+            continue
+        if isinstance(part, int):
+            out += f"[{part}]"
+        else:
+            out += ("." if out else "") + str(part)
+    return out
+
+
+def _firewall_validation_detail(exc: RequestValidationError) -> dict[str, Any] | None:
+    """First firewall validation error as {code, field, value}, or None.
+
+    The UI maps ``code`` to a translated message instead of showing the raw
+    Pydantic text. Only firewall-path 422s are reshaped; every other 422
+    keeps FastAPI's default list detail.
+    """
+    for err in exc.errors():
+        msg = str(err.get("msg", ""))
+        field = _validation_field(err.get("loc", ()))
+        m = re.search(r"'([^']+)' is not an IPv4 address(?:/CIDR)?", msg)
+        if m:
+            value = m.group(1)
+            try:
+                version = ipaddress.ip_network(value, strict=False).version
+            except ValueError:
+                try:
+                    version = ipaddress.ip_address(value).version
+                except ValueError:
+                    version = 4
+            code = "ipv6_not_supported" if version == 6 else "bad_cidr"
+            return {"code": code, "field": field, "value": value}
+        if err.get("type") in ("int_parsing", "int_from_float",
+                               "greater_than_equal", "less_than_equal",
+                               "greater_than", "less_than"):
+            return {"code": "bad_number", "field": field,
+                    "value": str(err.get("input", ""))}
+    return None
+
+
 def create_app(
     database: _db.Database,
     service: QuotaService,
@@ -300,11 +360,13 @@ def create_app(
     now_provider: Optional[Callable[[], _dt.datetime]] = None,
     log_path: str | Path | None = None,
     topology_manager: object | None = None,
+    lan_binding_repair: Optional[Callable[[], object]] = None,
     shaping_sync: Optional[Callable[[], object]] = None,
     report_config: object | None = None,
     dns_apply: Optional[Callable[[], object]] = None,
     vpn_apply: Optional[Callable[[], object]] = None,
     vpn_status_getter: Optional[Callable[[], dict]] = None,
+    dnslog_health_getter: Optional[Callable[[], dict]] = None,
     wan_renew: Optional[Callable[[], object]] = None,
     shaping_state_getter: Optional[Callable[[], dict]] = None,
     active_ips_getter: Optional[Callable[[], Optional[set[str]]]] = None,
@@ -328,6 +390,7 @@ def create_app(
     upnp_get: Optional[Callable[[], Any]] = None,
     upnp_save: Optional[Callable[[dict], Any]] = None,
     upnp_action: Optional[Callable[..., Any]] = None,
+    migration: Optional[Any] = None,
 ) -> FastAPI:
     web_cfg: WebConfig = web_config or WebConfig()
     tailscale = tailscale_manager or TailscaleManager()
@@ -359,6 +422,11 @@ def create_app(
             return JSONResponse(
                 status_code=422,
                 content={"detail": {"code": "voucher_request_invalid"}})
+        if request.url.path.startswith("/api/firewall"):
+            structured = _firewall_validation_detail(exc)
+            if structured is not None:
+                return JSONResponse(status_code=422,
+                                    content={"detail": structured})
         return await request_validation_exception_handler(request, exc)
 
     _vpn_manager: VpnManager = (
@@ -478,6 +546,67 @@ def create_app(
         stored = await database.get_setting("session_token", "")
         if not token or not stored or not hmac.compare_digest(token, stored):
             raise HTTPException(401, "not logged in")
+
+    # -- server migration (quota/migration) ---------------------------------
+    # While this box hands its network to a new one, every admin write is
+    # refused (423) so nothing changes after the final snapshot.
+    _MIGRATION_WRITE_OK = ("/api/migration", "/api/login", "/api/logout")
+
+    @app.middleware("http")
+    async def _migration_freeze(request: Request, call_next):
+        if (migration is not None and getattr(migration, "frozen", False)
+                and request.method not in ("GET", "HEAD", "OPTIONS")
+                and request.url.path.startswith("/api/")
+                and not request.url.path.startswith(_MIGRATION_WRITE_OK)):
+            return JSONResponse({"detail": "This server is handing its network over to a "
+                                           "new box - changes are paused."}, status_code=423)
+        return await call_next(request)
+
+    def _mig() -> Any:
+        if migration is None:
+            raise HTTPException(503, "server migration is off")
+        return migration
+
+    async def _mig_call(coro) -> dict[str, Any]:
+        from quota.migration.manager import MigrationError
+        try:
+            await coro
+        except MigrationError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return _mig().status()
+
+    @app.get("/api/migration", dependencies=[Depends(_require_auth)])
+    async def migration_status() -> dict[str, Any]:
+        return _mig().status()
+
+    @app.post("/api/migration/scan", dependencies=[Depends(_require_auth)])
+    async def migration_scan() -> dict[str, Any]:
+        _mig().scan()
+        await asyncio.sleep(1.5)
+        return _mig().status()
+
+    @app.post("/api/migration/connect", dependencies=[Depends(_require_auth)])
+    async def migration_connect(body: dict[str, Any]) -> dict[str, Any]:
+        return await _mig_call(_mig().connect(
+            instance_id=str(body.get("instance_id", ""))[:64],
+            addr=str(body.get("addr", ""))[:80], port=int(body.get("port", 0) or 0)))
+
+    @app.post("/api/migration/code", dependencies=[Depends(_require_auth)])
+    async def migration_code(body: dict[str, Any]) -> dict[str, Any]:
+        return await _mig_call(_mig().submit_code(str(body.get("code", ""))[:16]))
+
+    @app.post("/api/migration/approve", dependencies=[Depends(_require_auth)])
+    async def migration_approve() -> dict[str, Any]:
+        return await _mig_call(_mig().approve())
+
+    @app.post("/api/migration/takeover", dependencies=[Depends(_require_auth)])
+    async def migration_takeover() -> dict[str, Any]:
+        return await _mig_call(_mig().takeover())
+
+    @app.post("/api/migration/cancel", dependencies=[Depends(_require_auth)])
+    async def migration_cancel() -> dict[str, Any]:
+        _mig().cancel()
+        return _mig().status()
 
     # -- report IP gate (source-IP whitelist for /report) ---------------------
 
@@ -650,6 +779,23 @@ def create_app(
                 cfg["status"] = {"state": "error", "message": "status probe failed"}
         return cfg
 
+    def _dnslog_health_payload() -> dict[str, Any] | None:
+        """DNS-history writer health for the WS snapshot (gateway section).
+
+        In-memory reads only (the getter does no DB/IO) — a failing probe
+        must never 500 the dashboard. None when no getter is wired (tests /
+        degraded boot) AND when the probe itself raises: the UI treats that
+        as 'unknown', not 'stale' — and, crucially, not as 'disabled' (an
+        {"enabled": False, ...} payload would hide the banner entirely and
+        report a failed probe as healthy-by-configuration).
+        """
+        if dnslog_health_getter is None:
+            return None
+        try:
+            return dnslog_health_getter()
+        except Exception:  # noqa: BLE001 — a health probe must never 500 the panel
+            return None
+
     def _daily_user_view(u: _db.User, dst: dict[str, Any] | None,
                          feature_on: bool) -> dict[str, Any]:
         """The person's daily plan (settings) + today's live numbers."""
@@ -677,11 +823,11 @@ def create_app(
         leases = {l.mac: l.ip for l in await database.list_leases()}
         active_ips = active_ips_getter() if active_ips_getter else None
         static_leases = await database.list_static_leases()
-        static_ip6_map = {
-            s["mac"].lower(): s["ip6"]
-            for s in static_leases
-            if s.get("ip6")
-        }
+        static_ip6_map: dict[str, str] = {}
+        for _s_mac, _s_rows in _db.static_leases_by_mac(static_leases).items():
+            _ip6 = next((r["ip6"] for r in _s_rows if r.get("ip6")), "")
+            if _ip6:
+                static_ip6_map[_s_mac] = _ip6
         dynamic_ip6_map = ipv6_map_getter() if ipv6_map_getter else {}
         direct_macs = set(ipv6_direct_getter()) if ipv6_direct_getter else set()
         allowances = bundle.allowances
@@ -821,7 +967,17 @@ def create_app(
         total_used_bytes = await database.get_period_usage_total()
         total_used = total_used_bytes / GB
         days_left = timeutil.days_remaining(_now(), bundle.effective_reset_day)
+        # No renewal date (manual period): estimate one from the last manual
+        # reset so the dashboard forecast is never empty.
+        if days_left >= 0 and bundle.period_end:
+            forecast_end, forecast_days_left, forecast_estimated = (
+                bundle.period_end, days_left, False)
+        else:
+            forecast_end, forecast_days_left = timeutil.estimated_period_end(
+                bundle.period_start, _now().date())
+            forecast_estimated = bool(forecast_end)
         return {
+            "admin_name": await database.get_setting("admin_display_name", ""),
             "bundle_source": await database.get_setting("bundle_source", "config"),
             "bundle": {
                 "base_total_gb": bundle.total_gb,
@@ -833,6 +989,9 @@ def create_app(
                 "period_start": bundle.period_start,
                 "period_end": bundle.period_end,
                 "days_left": days_left,
+                "forecast_end": forecast_end,
+                "forecast_days_left": forecast_days_left,
+                "forecast_estimated": forecast_estimated,
                 "recharges": [_recharge_view(p) for p in packs],
             },
             "daily_enabled": daily_on,
@@ -861,6 +1020,11 @@ def create_app(
                     getattr(live, "engine_available", True)),
                 "engine_sync_error": str(
                     getattr(live, "engine_sync_error", "") or ""),
+                # DNS-history writer health (9a): the writer used to go
+                # silently dead for hours with no signal anywhere. The exact
+                # live root cause of a stop is UNKNOWN without live checks;
+                # this only exposes what this process saw.
+                "dnslog": _dnslog_health_payload(),
             },
             "wan": live.wan_status,
             # The VPN-share switch + live kernel state ride the WS snapshot so
@@ -1762,6 +1926,8 @@ def create_app(
         a password is only ever served to this explicit GET.
         """
         status = dict((await _dashboard_payload()).get("wan") or {})
+        if status.get("lan_binding") is None:
+            status["lan_binding"] = {"state": "unknown", "reason": "not reported"}
         status["pppoe_user"] = await database.get_setting("pppoe_user", "")
         status["pppoe_has_password"] = bool(
             await database.get_setting("pppoe_password", ""))
@@ -1773,6 +1939,27 @@ def create_app(
         status["pppoe_password"] = "********"
         status["wan_if"] = await database.get_setting("wan_if", "")
         return status
+
+    @app.post("/api/wan/repair-lan", dependencies=[Depends(_require_auth)])
+    async def repair_lan_bindings() -> dict[str, Any]:
+        if lan_binding_repair is None:
+            raise HTTPException(503, "LAN binding repair is unavailable")
+        try:
+            result = lan_binding_repair()
+            if hasattr(result, "__await__"):
+                result = await result
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 — return an actionable repair failure
+            log.exception("manual LAN binding repair failed")
+            raise HTTPException(500, f"LAN binding repair failed: {exc}") from exc
+        if isinstance(result, dict) and result.get("state") != "healthy":
+            code = 409 if not result.get("active") else 503
+            raise HTTPException(code, detail={
+                "message": result.get("reason") or "LAN binding repair is incomplete",
+                "lan_binding": result,
+            })
+        return {"lan_binding": result}
 
     @app.post("/api/wan", dependencies=[Depends(_require_auth)])
     async def set_wan(body: WanUpdate) -> dict[str, Any]:
@@ -1868,6 +2055,8 @@ def create_app(
             "mode": firewall.status().get("mode"),
             "config": cfg_data,
             "status": firewall.status(),
+            "quarantined": firewall.quarantine_info,
+            "warnings": firewall.load_warnings,
             "log": firewall.recent_log(100),
             "geo": geo if isinstance(geo, dict) else {},
         }
@@ -1890,6 +2079,16 @@ def create_app(
                          "them after switching to Strong (WAN) mode")
         result = await firewall.safe_apply(current, reason="dashboard")
         if not result.get("ok"):
+            # A manager-gate validation failure (safe_apply's own
+            # validate_config — the second gate behind Pydantic) keeps its
+            # structured shape: 422 with {code, field, value}, like the
+            # Pydantic 422s the UI maps to translated strings (L-88-1).
+            # Anything else (nft down, apply error) is still a 500.
+            if result.get("code") in ("ipv6_not_supported", "bad_cidr",
+                                      "bad_number"):
+                raise HTTPException(422, {"code": result["code"],
+                                          "field": result.get("field", ""),
+                                          "value": result.get("value", "")})
             raise HTTPException(500, result.get("error", "firewall apply failed"))
         return result
 
@@ -1898,7 +2097,10 @@ def create_app(
         """Re-apply the stored last-good config (manual rollback)."""
         if firewall is None:
             raise HTTPException(404, "firewall disabled in config")
-        return await firewall.revert_last_good()
+        result = await firewall.revert_last_good()
+        if not result.get("ok"):
+            raise HTTPException(500, result.get("error", "firewall revert failed"))
+        return result
 
     @app.post("/api/firewall/ban", dependencies=[Depends(_require_auth)])
     async def ban_firewall(body: FirewallBanRequest) -> dict[str, Any]:
@@ -1908,14 +2110,24 @@ def create_app(
             raise HTTPException(404, "firewall disabled in config")
         ok = await firewall.ban_ip(body.ip, body.seconds, body.reason)
         if not ok:
-            raise HTTPException(400, "refusing to ban the box itself or the client subnet")
+            raise HTTPException(
+                400, "could not ban that address (invalid or IPv6, the box "
+                     "itself / the client subnet, or the firewall is down)")
         return {"ok": True}
 
     @app.post("/api/firewall/unban", dependencies=[Depends(_require_auth)])
     async def unban_firewall(body: FirewallUnbanRequest) -> dict[str, Any]:
         if firewall is None:
             raise HTTPException(404, "firewall disabled in config")
-        await firewall.unban_ip(body.ip)
+        ok = await firewall.unban_ip(body.ip)
+        if not ok:
+            try:
+                valid = ipaddress.ip_address(body.ip).version == 4
+            except ValueError:
+                valid = False
+            if valid:
+                raise HTTPException(500, "firewall unban failed")
+            raise HTTPException(400, "not a valid IPv4 address")
         return {"ok": True}
 
     @app.post("/api/firewall/geo", dependencies=[Depends(_require_auth)])
@@ -2021,9 +2233,9 @@ def create_app(
             web_sec["tls_certfile"] = str(cert_path)
             web_sec["tls_keyfile"] = str(key_path)
             web_sec["secure_cookies"] = True
-            cfg_path.write_text(
-                yaml.safe_dump(data, sort_keys=False, default_flow_style=None),
-                encoding="utf-8")
+            atomic_write_text(
+                cfg_path,
+                yaml.safe_dump(data, sort_keys=False, default_flow_style=None))
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
                 500, f"could not update config.yaml: {exc}")
@@ -2089,9 +2301,9 @@ def create_app(
             web_sec.pop("tls_certfile", None)
             web_sec.pop("tls_keyfile", None)
             web_sec["secure_cookies"] = False
-            cfg_path.write_text(
-                yaml.safe_dump(data, sort_keys=False, default_flow_style=None),
-                encoding="utf-8")
+            atomic_write_text(
+                cfg_path,
+                yaml.safe_dump(data, sort_keys=False, default_flow_style=None))
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
                 500, f"could not update config.yaml: {exc}")
@@ -2536,6 +2748,75 @@ def create_app(
         if result is None:
             raise HTTPException(404, "device not found")
         return result
+
+    # -- delete browsing records for a period ------------------------------------
+    _HISTORY_PERIODS = {"24h": _dt.timedelta(hours=24),
+                        "7d": _dt.timedelta(days=7),
+                        "30d": _dt.timedelta(days=30)}
+
+    def _history_bounds(body: HistoryDelete) -> tuple[str | None, str | None]:
+        """(since, until) local minute buckets for a delete request, inclusive.
+
+        ``dns_history.bucket_minute`` is the box's local "%Y-%m-%d %H:%M", so
+        the bounds are built in the same clock and compare as strings."""
+        fmt = "%Y-%m-%d %H:%M"
+        if body.period == "all":
+            return None, None
+        if body.period in _HISTORY_PERIODS:
+            return (_now() - _HISTORY_PERIODS[body.period]).strftime(fmt), None
+        try:
+            start = _dt.datetime.fromisoformat((body.start or "").strip())
+            end = _dt.datetime.fromisoformat((body.end or "").strip())
+        except ValueError:
+            raise HTTPException(400, "custom range needs a valid start and end")
+        if start > end:
+            raise HTTPException(400, "start must be before end")
+        return start.strftime(fmt), end.strftime(fmt)
+
+    async def _delete_history(scope: str, label: str, device_ids: list[int],
+                              body: HistoryDelete, *, user_id: int | None = None,
+                              device_id: int | None = None) -> dict[str, Any]:
+        since, until = _history_bounds(body)
+        n = await database.delete_dns_history_range(
+            device_ids, since, until, dry_run=body.dry_run)
+        if not body.dry_run:
+            span = ("all time" if body.period == "all" else
+                    f"{since} to {until}" if body.period == "custom" else
+                    f"last {body.period}")
+            await database.add_event(
+                f"Browsing records deleted for {scope} '{label}' ({span}): "
+                f"{n} record(s). Data usage and quota are unchanged.",
+                "info", device_id=device_id, user_id=user_id)
+        return {"deleted": 0 if body.dry_run else n,
+                "matched": n, "dry_run": body.dry_run,
+                "since": since, "until": until,
+                # Explicit contract for the UI: usage bytes are never touched.
+                "usage_changed": False}
+
+    @app.post("/api/devices/{device_id}/history/delete",
+              dependencies=[Depends(_require_auth)])
+    async def delete_device_history(device_id: int,
+                                    body: HistoryDelete) -> dict[str, Any]:
+        """Delete one device's browsing records (DNS history) for a period.
+        Data usage (GB) and quota totals are NOT changed."""
+        dev = await database.get_device(device_id)
+        if dev is None:
+            raise HTTPException(404, "device not found")
+        return await _delete_history("device", dev.name or dev.mac, [dev.id],
+                                     body, device_id=dev.id, user_id=dev.user_id)
+
+    @app.post("/api/users/{user_id}/history/delete",
+              dependencies=[Depends(_require_auth)])
+    async def delete_user_history(user_id: int,
+                                  body: HistoryDelete) -> dict[str, Any]:
+        """Delete the browsing records of every device of one person for a
+        period. Data usage (GB) and quota totals are NOT changed."""
+        user = await database.get_user(user_id)
+        if user is None:
+            raise HTTPException(404, "user not found")
+        ids = [d.id for d in await database.list_devices(user_id=user_id)]
+        return await _delete_history("person", user.name or str(user_id), ids,
+                                     body, user_id=user_id)
 
     # -- daily quota (optional) -------------------------------------------------
 
@@ -3686,6 +3967,7 @@ def create_app(
     @app.get("/api/network/static-leases", dependencies=[Depends(_require_auth)])
     async def get_static_leases() -> list[dict[str, Any]]:
         leases = await database.list_static_leases()
+        primary_ids = {rows[0]["id"] for rows in _db.static_leases_by_mac(leases).values()}
         devices = await database.list_devices()
         dev_by_mac = {d.mac.lower(): d for d in devices}
         result = []
@@ -3693,11 +3975,15 @@ def create_app(
             mac_key = item["mac"].lower()
             dev = dev_by_mac.get(mac_key)
             result.append({
+                "id": item.get("id"),
                 "mac": item["mac"],
                 "ip": item["ip"],
                 "ip6": item.get("ip6") or "",
                 "hostname": item.get("hostname") or "",
                 "created_at": item.get("created_at"),
+                # A device may hold several reservations: the primary one is
+                # what DHCP hands out, the others are held for the device.
+                "primary": item.get("id") in primary_ids,
                 "device_id": dev.id if dev else None,
                 "device_name": dev.name if dev else "",
             })
@@ -3714,36 +4000,52 @@ def create_app(
         if existing and existing["mac"].lower() != mac:
             raise HTTPException(400, f"IPv4 {ip} is already assigned to MAC {existing['mac']}")
 
-        # Check if IPv6 is already assigned to a DIFFERENT MAC
+        # Check if IPv6 is already assigned to a DIFFERENT reservation
         if ip6:
             existing6 = await database.get_static_lease_by_ip6(ip6)
-            if existing6 and existing6["mac"].lower() != mac:
-                raise HTTPException(400, f"IPv6 {ip6} is already assigned to MAC {existing6['mac']}")
+            if existing6 and (existing6["mac"].lower() != mac or existing6["ip"] != ip):
+                owner = existing6["mac"] if existing6["mac"].lower() != mac else existing6["ip"]
+                raise HTTPException(400, f"IPv6 {ip6} is already assigned to {owner}")
 
+        # Several reservations per device: a new IP is ADDED, never replacing
+        # the device's existing ones (delete one explicitly to change it).
         saved = await database.set_static_lease(mac, ip, body.hostname or "", ip6=ip6)
+        all_for_mac = await database.list_static_leases_for_mac(mac)
+        primary = bool(all_for_mac) and all_for_mac[0].get("ip") == saved.get("ip", ip)
         dev = await database.get_device(mac=mac)
         label = dev.name if (dev and dev.name) else (body.hostname or mac)
         msg_ips = f"{ip}" + (f" + {ip6}" if ip6 else "")
         await database.add_event(f"Static IP reservation set: {label} ({mac}) -> {msg_ips}", "info")
         _schedule_dns_apply()
         return {
+            "id": saved.get("id"),
             "mac": saved.get("mac", mac),
             "ip": saved.get("ip", ip),
             "ip6": saved.get("ip6", ip6),
             "hostname": saved.get("hostname", body.hostname or ""),
+            "primary": primary,
+            "reserved_ips": [r["ip"] for r in all_for_mac],
             "device_id": dev.id if dev else None,
             "device_name": dev.name if dev else "",
         }
 
     @app.delete("/api/network/static-leases/{mac}", dependencies=[Depends(_require_auth)])
-    async def delete_static_lease(mac: str) -> dict[str, Any]:
+    async def delete_static_lease(mac: str, ip: Optional[str] = None) -> dict[str, Any]:
+        """Remove a device's reservations: all of them, or only ``?ip=``."""
         clean_mac = mac.strip().lower().replace("-", ":")
-        deleted = await database.delete_static_lease(clean_mac)
+        clean_ip = (ip or "").strip()
+        if clean_ip:
+            try:
+                ipaddress.IPv4Address(clean_ip)
+            except ValueError:
+                raise HTTPException(422, "Invalid IPv4 address") from None
+        deleted = await database.delete_static_lease(clean_mac, clean_ip or None)
         if not deleted:
             raise HTTPException(404, "Static lease not found")
-        await database.add_event(f"Static IP reservation removed: {clean_mac}", "info")
+        what = f"{clean_mac} ({clean_ip})" if clean_ip else clean_mac
+        await database.add_event(f"Static IP reservation removed: {what}", "info")
         _schedule_dns_apply()
-        return {"mac": clean_mac, "deleted": True}
+        return {"mac": clean_mac, "ip": clean_ip or None, "deleted": True}
 
     # -- IPv6 Dual-Stack Subsystem ---------------------------------------------
 
@@ -4005,6 +4307,19 @@ def create_app(
 
     @app.get("/api/vpn/routing", dependencies=[Depends(_require_auth)])
     async def get_vpn_routing() -> dict[str, Any]:
+        # Effective routing is computed server-side (single source of truth):
+        # "Via VPN" only when the row's intent is true AND the VPN is
+        # connected AND the share is enabled — the same predicate the
+        # kernel enforcement uses (state == STATE_CONNECTED). The pill
+        # must never re-derive this in JS, or it lies again the next
+        # time the rule changes.
+        try:
+            connected = (await _vpn_manager.get_status()).state == STATE_CONNECTED
+        except Exception as ex:  # noqa: BLE001 — a status probe must never 500 the panel
+            logging.getLogger("api").debug(
+                "VPN routing: status probe failed, treating as disconnected: %s", ex)
+            connected = False
+        share_enabled = (await service.get_vpn_config())["enabled"]
         users = await database.list_users()
         devices = await database.list_devices()
         rules = await database.get_vpn_routing_rules()
@@ -4017,6 +4332,7 @@ def create_app(
                 "id": u.id,
                 "name": u.name or f"User #{u.id}",
                 "route_vpn": route_vpn,
+                "route_vpn_effective": route_vpn and connected and share_enabled,
             })
 
         devices_list = []
@@ -4028,11 +4344,13 @@ def create_app(
                 "mac": d.mac,
                 "user_id": d.user_id,
                 "route_vpn": route_vpn,
+                "route_vpn_effective": route_vpn and connected and share_enabled,
             })
 
         return {
             "users": users_list,
             "devices": devices_list,
+            "vpn": {"connected": connected, "share_enabled": share_enabled},
         }
 
     @app.post("/api/vpn/routing", dependencies=[Depends(_require_auth)])
@@ -4110,6 +4428,41 @@ def create_app(
     #: same PBKDF2 time as a real one (no username-enumeration timing oracle).
     _DUMMY_HASH = _hash_password(secrets.token_hex(16))
 
+    async def _login_settings() -> dict[str, int]:
+        """Current login-protection values from the DB settings store;
+        absent (fresh DB) or unreadable keys fall back to today's
+        behaviour (12 attempts / 1800 s)."""
+        try:
+            attempts = int(await database.get_setting(
+                "login_lockout_attempts", "") or LOGIN_LOCKOUT_FAILURES)
+        except (TypeError, ValueError):
+            attempts = LOGIN_LOCKOUT_FAILURES
+        try:
+            seconds = int(await database.get_setting(
+                "login_lockout_seconds", "") or LOGIN_LOCKOUT_SEC)
+        except (TypeError, ValueError):
+            seconds = int(LOGIN_LOCKOUT_SEC)
+        return {"lockout_attempts": attempts, "lockout_seconds": seconds}
+
+    @app.get("/api/login/settings", dependencies=[Depends(_require_auth)])
+    async def get_login_settings() -> dict[str, Any]:
+        return await _login_settings()
+
+    @app.post("/api/login/settings", dependencies=[Depends(_require_auth)])
+    async def update_login_settings(body: LoginSettingsUpdate) -> dict[str, Any]:
+        """Persist the login-protection values and apply them to the
+        running limiter at once (a partial save leaves the other value
+        untouched). Returns the current values."""
+        if body.lockout_attempts is not None:
+            await database.set_setting("login_lockout_attempts",
+                                       str(body.lockout_attempts))
+        if body.lockout_seconds is not None:
+            await database.set_setting("login_lockout_seconds",
+                                       str(body.lockout_seconds))
+        cur = await _login_settings()
+        login_limiter.configure(cur["lockout_attempts"], cur["lockout_seconds"])
+        return cur
+
     def _secure_cookies() -> bool:
         return (bool(getattr(web_cfg, "tls_certfile", "")) or
                 bool(getattr(web_cfg, "secure_cookies", False)))
@@ -4167,10 +4520,20 @@ def create_app(
             # stronger second layer that blocks the attacker's NEW connections
             # entirely, independent of any per-IP app budget).
             if host and firewall is not None:
-                bf = getattr(firewall, "_config", {}) or {}
-                threshold = int((bf.get("brute_force", {}) or {}).get("threshold", 0) or 0)
+                # Typed-model access: the stored config is normalized through
+                # dict_to_config so brute_force is a BruteForceConfig, never
+                # a raw dict read with .get() + int() coercion. A corrupt
+                # stored value must never crash login — it just disables
+                # the kernel ban for this attempt.
+                try:
+                    bf = _firewall_dict_to_config(
+                        getattr(firewall, "_config", {}) or {}).brute_force
+                    threshold = int(getattr(bf, "threshold", 0) or 0)
+                    ban_seconds = int(getattr(bf, "ban_seconds", 0) or 0) or 1800
+                except (TypeError, ValueError):
+                    threshold, ban_seconds = 0, 1800
                 if threshold and login_limiter._fails.get(ip_key, 0) >= threshold:
-                    seconds = int((bf.get("brute_force", {}) or {}).get("ban_seconds", 0) or 0) or 1800
+                    seconds = ban_seconds
                     ban = getattr(firewall, "ban_ip", None)
                     if ban is not None:
                         try:
@@ -4204,12 +4567,68 @@ def create_app(
                 raise HTTPException(401, "invalid credentials")
             login_limiter.success(ip_key)
             login_limiter.success(acct_key)
-        await _issue_session(response)
+        await _issue_session(response, request)
         return {"ok": True}
 
-    async def _issue_session(response: Response) -> None:
+    def _hash_session_cookie(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    REPLACED_KEY = "session_replaced"
+    REPLACED_KEEP = 5
+
+    async def _describe_client(request: Request) -> dict[str, Any]:
+        """Who is behind this request: IP, MAC and device name when the gateway
+        knows them (a LAN client with a lease; empty for the box itself or a
+        remote path). Never raises."""
+        host = request.client.host if request.client else ""
+        mac = name = ""
+        try:
+            snap = holder.get() if holder else None
+            mac = (str(snap.ip_to_mac.get(host, "") or "").strip().lower()
+                   if snap else "")
+        except Exception:  # noqa: BLE001
+            mac = ""
+        try:
+            dev = await database.get_device_by_ip(host) if host else None
+            if dev is None and mac:
+                dev = await database.get_device(mac=mac)
+            if dev is not None:
+                name = dev.name or ""
+                mac = mac or (dev.mac or "")
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ip": host, "mac": mac, "name": name}
+
+    async def _replaced_notes() -> list[dict[str, Any]]:
+        raw = await database.get_setting(REPLACED_KEY, "")
+        try:
+            data = json.loads(raw) if raw else []
+        except ValueError:
+            data = []
+        now = time.time()
+        return [n for n in data if isinstance(n, dict) and isinstance(n.get("h"), str)
+                and now - float(n.get("at", 0) or 0) < SESSION_TTL_SEC]
+
+    async def _issue_session(response: Response, request: Request) -> None:
+        """Start THE admin session (one at a time). When it replaces a session
+        that is still valid on another device, remember who signed in (IP, MAC,
+        device name) under the OLD cookie's hash, so that device can tell its
+        owner on the sign-in screen who took over (see ``/api/me``)."""
+        old = await database.get_setting("session_token", "")
         token = secrets.token_hex(24)
         await database.set_setting("session_token", token)
+        await _close_stale_ws()  # the previous session's live feed ends now
+        who = await _describe_client(request)
+        label = " · ".join(x for x in (who["ip"], who["mac"], who["name"]) if x) or "unknown"
+        if old and old != request.cookies.get(COOKIE_NAME, ""):
+            notes = await _replaced_notes()
+            notes.append({"h": _hash_session_cookie(old), "at": time.time(), **who})
+            await database.set_setting(REPLACED_KEY, json.dumps(notes[-REPLACED_KEEP:]))
+            await database.add_event(
+                f"Admin session on another device ended: someone signed in from {label}",
+                "warn")
+        else:
+            await database.add_event(f"Admin signed in from {label}", "info")
         response.set_cookie(COOKIE_NAME, token, httponly=True,
                             samesite="lax", secure=_secure_cookies(),
                             max_age=SESSION_TTL_SEC)
@@ -4291,14 +4710,15 @@ def create_app(
             raise HTTPException(401, "invalid credentials")
         login_limiter.success(ip_key)
         login_limiter.success(acct_key)
-        await _issue_session(response)
+        await _issue_session(response, request)
         return {"ok": True}
 
     @app.post("/api/logout")
     async def logout(response: Response) -> dict[str, Any]:
         # Rotate the stored token so the just-deleted cookie can NEVER be
         # replayed against a session (defense-in-depth for a stolen cookie).
-        await database.set_setting("session_token", secrets.token_hex(24))
+        await database.set_setting("session_token", "")
+        await _close_stale_ws()
         response.delete_cookie(COOKIE_NAME)
         return {"ok": True}
 
@@ -4307,8 +4727,26 @@ def create_app(
         token = request.cookies.get(COOKIE_NAME, "")
         stored = await database.get_setting("session_token", "")
         if not token or not stored or not hmac.compare_digest(token, stored):
-            return {"authenticated": False}
+            out: dict[str, Any] = {"authenticated": False}
+            if token:
+                # Only the cookie that was REPLACED learns who replaced it —
+                # nothing about the last sign-in is shown to anyone else.
+                h = _hash_session_cookie(token)
+                for n in reversed(await _replaced_notes()):
+                    if n.get("h") == h:
+                        out["replaced_by"] = {k: n.get(k, "") for k in ("ip", "mac", "name")}
+                        out["replaced_by"]["at"] = n.get("at", 0)
+                        break
+            return out
         return {"authenticated": True}
+
+    @app.post("/api/profile", dependencies=[Depends(_require_auth)])
+    async def update_profile(body: ProfileUpdate) -> dict[str, Any]:
+        """Rename the admin shown in the sidebar. Display only: the sign-in
+        is password-based and has no username, so auth is untouched. An
+        empty name resets to the default."""
+        await database.set_setting("admin_display_name", body.display_name)
+        return {"display_name": body.display_name}
 
     @app.post("/api/password")
     async def change_password(request: Request, body: PasswordUpdate) -> dict[str, Any]:
@@ -4328,7 +4766,8 @@ def create_app(
         await database.set_setting("admin_password", _hash_password(body.new))
         # Password change invalidates every existing session (the current one
         # included — the client re-logs-in with the new password).
-        await database.set_setting("session_token", secrets.token_hex(24))
+        await database.set_setting("session_token", "")
+        await _close_stale_ws()
         # Clear the factory-default marker: WAN mode is now allowed.
         await database.set_setting("admin_password_default", "0")
         await database.add_event("Admin password changed", "warn")
@@ -4393,6 +4832,30 @@ def create_app(
     # -- websocket ------------------------------------------------------------
 
     active_ws: set[WebSocket] = set()
+    #: The session token each open socket authenticated with. The handshake is
+    #: the only place the cookie is checked, so a socket must be re-validated
+    #: whenever the stored token rotates (new login elsewhere, logout, password
+    #: change) — otherwise a replaced or logged-out session keeps receiving
+    #: live snapshots and the old browser never learns it was signed out.
+    ws_tokens: dict[WebSocket, str] = {}
+
+    async def _close_stale_ws() -> None:
+        """Close every dashboard socket whose session is no longer the current
+        one (code 4401, the same code the handshake uses). Never raises."""
+        try:
+            stored = await database.get_setting("session_token", "")
+            for sock in list(active_ws):
+                tok = ws_tokens.get(sock, "")
+                if stored and tok and hmac.compare_digest(tok, stored):
+                    continue
+                active_ws.discard(sock)
+                ws_tokens.pop(sock, None)
+                try:
+                    await sock.close(code=4401)
+                except Exception:  # noqa: BLE001 - already gone
+                    pass
+        except Exception:  # noqa: BLE001
+            log.exception("closing stale dashboard sockets failed")
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
@@ -4405,6 +4868,7 @@ def create_app(
             return
         await ws.accept()
         active_ws.add(ws)
+        ws_tokens[ws] = token
         try:
             # One snapshot on connect so the panel renders instantly; the
             # periodic pushes come from the single shared _push_loop below
@@ -4423,10 +4887,15 @@ def create_app(
             pass
         finally:
             active_ws.discard(ws)
+            ws_tokens.pop(ws, None)
 
     async def _push_loop() -> None:
         while True:
             await asyncio.sleep(5)
+            if not active_ws:
+                continue
+            # Safety net for every path that rotates the token.
+            await _close_stale_ws()
             if not active_ws:
                 continue
             payload = await _dashboard_payload()
@@ -4445,6 +4914,11 @@ def create_app(
     async def _lifespan(_app: FastAPI):
         # startup
         await _ensure_admin_password(database)
+        # Login-protection values saved by the admin survive a restart:
+        # load them into the limiter before the first login is served.
+        _saved_login = await _login_settings()
+        login_limiter.configure(_saved_login["lockout_attempts"],
+                                _saved_login["lockout_seconds"])
         await service.ensure_period()
         push_task = asyncio.get_running_loop().create_task(_push_loop())
         # Auto-restore persistent VPN tunnel if previously connected

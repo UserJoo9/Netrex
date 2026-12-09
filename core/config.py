@@ -107,6 +107,11 @@ class EngineConfig:
     #: engine captures the router's IP on the client subnet (ARP interception) so
     #: the rogue's frames reach the box, then drops client-subnet -> router-IP
     #: traffic. Requires root + the LAN interface; see quota/nftables.py.
+    #: Keep the host awake: the app masks the sleep targets and writes a
+    #: logind drop-in (lid close / idle never suspends the gateway). On by
+    #: default — a sleeping gateway cuts the internet for everyone. Set false
+    #: only if you manage power policy yourself.
+    prevent_sleep: bool = True
     gateway_arp_lock: bool = False
     #: Deployment topology. "lan" (default — byte-for-byte today): the box sits
     #: behind the router on the LAN, clients on their own subnet, router keeps
@@ -591,6 +596,28 @@ class WafConfig:
 
 
 @dataclass
+class MigrationConfig:
+    """Server-to-server migration (quota/migration). Defaults suit a real box;
+    the command strings exist so a test bench without systemd can drive it."""
+    enabled: bool = True
+    #: UDP discovery port (IPv6 link-local multicast + IPv4 broadcast).
+    discovery_port: int = 47820
+    #: TCP pairing / transfer port (TLS 1.3, LAN sources only).
+    pair_port: int = 47821
+    #: dnsmasq fragment that turns DHCP off while the box is standby.
+    standby_fragment: str = "/etc/dnsmasq.d/quota-standby.conf"
+    dnsmasq_restart: str = "systemctl restart dnsmasq"
+    dnsmasq_check: str = "systemctl is-active --quiet dnsmasq"
+    ppp_start: str = "systemctl start quota-wan-ppp"
+    ppp_stop: str = "systemctl stop quota-wan-ppp"
+    #: extra health check after a take-over (empty = ping dhcp.router_ip).
+    health_cmd: str = ""
+    #: how a box restarts itself after importing data (empty = exit and let
+    #: systemd's Restart=always start it again).
+    restart_cmd: str = ""
+
+
+@dataclass
 class Config:
     db_path: str = "data/quota.db"
     log_file: str = "logs/quota.log"
@@ -608,6 +635,7 @@ class Config:
     updates: UpdateConfig = field(default_factory=UpdateConfig)
     firewall: FirewallConfig = field(default_factory=FirewallConfig)
     waf: WafConfig = field(default_factory=WafConfig)
+    migration: MigrationConfig = field(default_factory=MigrationConfig)
     timezone: str = ""  # empty => system local timezone
 
 
@@ -639,6 +667,32 @@ def resolve_config_path(path: str | os.PathLike[str] | None = None) -> Path:
                 return candidate
         return cfg_path / "config.yaml"
     return cfg_path
+
+
+
+def atomic_write_text(path: str | os.PathLike[str], text: str) -> None:
+    """Write ``text`` to ``path`` so a crash or power cut never leaves a truncated
+    file: temp file in the same directory, fsync, then ``os.replace``. The mode of
+    an existing file (config.yaml is 0600: it holds PPPoE credentials) is kept."""
+    import tempfile
+    target = Path(path)
+    try:
+        mode = target.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    fd, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, target)
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
 
 
 def load_config(path: str | os.PathLike[str] | None = None) -> Config:

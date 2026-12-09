@@ -8,6 +8,60 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+Added:
+- **Tags for unlimited and VPN-exempt people and devices.** On the Persons & Devices page, a person or device with unlimited usage now shows an **Unlimited** tag, and one exempted from VPN sharing shows a **Skips VPN share** tag. A person who has such a device inside gets **Has an unlimited device** / **Has a device that skips VPN share**, and when you expand the person you can see which devices carry the tag.
+- **Change the admin name shown in the sidebar.** The user chip at the bottom of the sidebar no longer says "Admin" for good: open System, Account, Display name and type any name (up to 32 characters). The round picture shows its first letter, and an empty name goes back to "Admin". This is only the name shown in the dashboard; you still sign in with the same password.
+
+Changed:
+- **The usage forecast no longer goes blank when no renewal date is set.** If you leave the renewal day empty (manual mode), the dashboard now counts a 30-day cycle from the day of your last manual reset and uses it for "Projected at renewal", the days left, and the pace advice (comfortable, running out, or needs an extra bundle). It is clearly marked as an estimate, in English and Arabic. The daily "split what is left over the days" mode works in this case too, pacing towards the same estimated renewal.
+
+Fixed:
+- **Settings you changed no longer go back to the defaults when Netrex is updated.** Every update re-ran the setup step, which wrote a fresh settings file and only kept a few values (the bundle, time zone, WAN mode). Your own network layout (the client address range and DHCP pool, lease time, router and uplink addresses), the dashboard port, the HTTPS certificate settings, the browsing-history retention, the IPv6 options, the speed-limit tuning and any other option you had set in the settings file were silently reset on each update. They are now all carried over, so an update leaves them as you set them.
+- The settings file (`config.yaml`) is now saved safely when you turn HTTPS on or off or switch between LAN and WAN mode: it is written in one step, so a power cut at the wrong moment can no longer leave a half-written file behind.
+- Two-step verification, passkeys, saved VPN servers, the active VPN connection and your other dashboard settings were checked across restarts and now have automated tests proving they stay saved.
+- **The Netrex name now sits right next to the logo in the Arabic dashboard.** In Arabic the name was pushed to the far side of the sidebar, leaving a wide gap between it and the logo. It now stays beside the logo in both languages, with the collapse button at the other end.
+
+## [0.6.2] — 2026-12-08
+
+**Important: if you are on 0.6.1, your VPN is broken until you install this version.** In 0.6.1 the VPN refuses to connect ("TUN interface quota-vpn is not up") even with a perfectly good config. Update to 0.6.2 as soon as you can; nothing else needs to be done (issue #94).
+
+Added:
+- **Move the network to a new server without a second DHCP server.** Install Netrex on the new machine on the same network: before it hands out any address it looks for another Netrex, another DHCP server and anyone already using the gateway address. If it finds one, it stays on standby (no DHCP, no gateway address) and says so. Open **Server migration** on the new machine, pick the old server, type the 8-digit code the old server shows, press **Approve and hand over** on the old server and then **Take over now** on the new one. All people, devices, fixed IPs, usage and settings are copied over an encrypted link and checked before anything is replaced, the old server steps aside and the new one takes the network in a few seconds. Devices keep their IP addresses. If the new server is not healthy, the old one takes the network back by itself. To move back later, do the same thing the other way round.
+- **Delete browsing records for a person or a device.** Open a person's or a device's card (or pick a device on the Insights page) and press **Delete records…**. Choose the last 24 hours, the last 7 days, the last 30 days, a custom from/to range, or everything. The dialog first tells you how many records match and only deletes after you press **Delete** to confirm. For a person, the records of all their devices are deleted. This only erases the sites and apps that were recorded; the data they used (GB) still counts, so their quota and the bundle totals do not change. Each deletion is noted in the Activity log.
+- **More than one fixed IP for the same device.** Under Network → Fixed IP addresses you can now reserve several addresses for one device. Adding a new address no longer replaces the one it already had. The first address is the one the device gets automatically; the others stay held for that device only, so no other device is ever given them, and any traffic from them is counted on that device. Each address has its own delete button.
+
+Changed:
+- More of the old name is gone from the inside: the program now introduces itself as Netrex when it downloads blocklists, updates and VPN lists. Nothing you set up changes: the service names, folders, data, settings and update path are the same, so existing installs update with nothing to do.
+
+Fixed:
+- After reserving an IP for a device that was already connected, the Persons & Devices page could keep switching the device between its old and its new address. It now shows one address and stays on it.
+- The small text under the usage ring on Overview no longer spills outside the ring.
+- Since 0.6.1 the VPN could refuse to connect with "TUN interface quota-vpn is not up", even with a working config. The tunnel was up; the check only expected Linux to call it "up", while Linux reports a VPN tunnel as "unknown". The check now accepts that, so the VPN connects again. Reported by @Y3bs in #94.
+
+## [0.6.1] — 2026-12-06
+
+Added:
+- **Speed limits now tell you when they cannot work.** Limits set for a person or a device only apply when speed shaping is switched on and the line speed (total download / upload) is filled in under Network. If either is missing, the limit fields and the Network page now say so, instead of the limits silently doing nothing.
+- **You are told who signed you out.** The dashboard allows one signed-in device at a time. If someone else signs in with the admin password and your session ends, your sign-in screen now says who took over: their IP address, MAC address and device name (when the gateway knows them) and the time, so you can tell whether it was you or someone who has the password. Only the device that was signed out sees this, and the Activity log records the sign-in too. If it was not you, change the admin password.
+- **The gateway no longer goes to sleep.** Closing the laptop lid or leaving it idle used to suspend the gateway, which cut the internet for every device and stopped counting usage until the laptop woke up. The gateway now turns sleep off by itself when it starts (and the setup script does the same), with nothing to do after an update. If you really want the laptop to be able to sleep, set `prevent_sleep: false` under `engine:` in the config file.
+- **Login protection settings** (Security → Firewall). You can now choose how many wrong sign-in attempts lock the sign-in, and for how long, instead of the fixed 12 attempts and 30 minutes. The lockout still guards the dashboard against password guessing, and the sign-in page now tells you how long to wait when it locks. Contributed by @compnew2006.
+
+Fixed:
+- With speed limits switched off, the gateway no longer re-runs its speed-limit clean-up every few seconds and fills the log with warnings; in a LAN-only setup it also no longer complains about a missing second virtual network card.
+- Unbanning an address whose temporary ban had just expired no longer fails with an error or switches the firewall off.
+- Signing in on a second device, signing out or changing the password now ends the older dashboard session right away. Before, the older screen kept showing live data until you refreshed it, even though it was no longer signed in; now it returns to the sign-in page by itself.
+- A typo in a firewall rule could switch the whole firewall off until it was fixed; bad rules are now rejected before anything is applied. Contributed by @compnew2006.
+- If a saved firewall setup turned out to be broken, the gateway used to start with no firewall rules at all until you fixed it; it now starts with the last rules that worked, and keeps the broken setup aside so nothing is lost. Contributed by @compnew2006.
+- The DNS & ad blocking tab no longer tries to show thousands of domain rules at once — long rule lists are now split into pages of 50, so the tab stays fast even with very large imported blocklists. Contributed by @compnew2006.
+- Moving the cable to a different gateway network card could stop new devices from getting an address, even while DNS and internet still seemed to work. The gateway now detects the active card and reconnects DHCP and speed limits to it automatically, including after a restart, so devices can join and renew without manual network-file edits. Contributed by @compnew2006.
+- If the browsing-history recorder stopped working, the Insights page showed an empty history with no hint that anything was wrong. It now keeps recording through one-off errors, and if it does stop, the page says so with a warning and the time of the last record instead of showing an empty history. Contributed by @compnew2006.
+- If the browsing-history recorder stopped altogether, it stayed stopped until the gateway was restarted. It now restarts itself on the next check, so the history resumes on its own. Contributed by @compnew2006.
+- The VPN page could show "Via VPN" next to people and devices whose traffic was actually going direct, because the VPN was off or VPN sharing was off. The label now shows where traffic really goes, and the page says why when it is direct. Contributed by @compnew2006.
+- The Overview page showed two different usage totals — one for the current bundle period, one for the last 30 days — without saying which was which, so they looked contradictory. Each number now states the period it covers, and the daily averages say whether they are for this period or the last 30 days. Contributed by @compnew2006.
+- The VPN no longer says 'Connected' until the tunnel is actually verified. Contributed by @compnew2006.
+- If the gateway starts while the internet is still down, the VPN now retries on its own a few times with growing pauses instead of staying off until you press Connect. Contributed by @compnew2006.
+- VPN share now says clearly it covers IPv4 only — IPv6 traffic was never going through the tunnel. Contributed by @compnew2006.
+
 ## [0.6.0] — 2026-11-27
 
 Added:

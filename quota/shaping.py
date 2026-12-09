@@ -75,9 +75,12 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
+from pathlib import Path
 from typing import Any, Callable
 
 from quota.nftables import resolve_local_networks
+from quota.lan_interface import (LanRequest, LanResolutionError, LanSelection,
+                                 resolve_lan)
 
 log = logging.getLogger("quota.shaping")
 
@@ -142,33 +145,20 @@ def _effective(dev_cap: float, user_cap: float, total: float) -> float | None:
     return max(0.0, min(min(caps), total))
 
 
-def _find_interface_for(gateway_ip: str, run_command: RunCommand) -> str:
-    """Find the interface whose subnet contains ``gateway_ip`` (the client
-    alias) by parsing ``ip -o -4 addr show``. Returns '' when not found."""
+def _find_interface_for(gateway_ip: str, run_command: RunCommand,
+                        sysfs_net: Path = Path("/sys/class/net"),
+                        uplink_ip: str = "", wan_interface: str = "") -> str:
+    """Resolve the LAN link with the same carrier-aware policy as the app."""
     if not gateway_ip:
         return ""
-    code, out = run_command(["ip", "-o", "-4", "addr", "show"])
-    if code != 0:
-        return ""
     try:
-        target = ipaddress.ip_address(gateway_ip)
-    except ValueError:
+        return resolve_lan(
+            LanRequest(gateway_ip, uplink_ip=uplink_ip,
+                       wan_interface=wan_interface),
+            run=run_command, sysfs_net=sysfs_net).name
+    except LanResolutionError as exc:
+        log.warning("tc shaper could not resolve its LAN interface: %s", exc)
         return ""
-    for line in out.splitlines():
-        parts = line.split()
-        # e.g. "2: eth0    inet 192.168.2.1/24 brd 192.168.2.255 …"
-        if len(parts) < 4 or parts[2] != "inet":
-            continue
-        addr, _, prefix = parts[3].partition("/")
-        if not prefix:
-            continue
-        try:
-            net = ipaddress.ip_network(f"{addr}/{prefix}", strict=False)
-        except ValueError:
-            continue
-        if target in net:
-            return parts[1]
-    return ""
 
 
 def _derive_client_subnet(gateway_ip: str, mask: str) -> str:
@@ -265,7 +255,9 @@ class TcShaper:
         if not self.iface:
             self.iface = _find_interface_for(
                 getattr(getattr(cfg, "dhcp", None), "gateway_ip", ""),
-                self._run_command)
+                self._run_command,
+                uplink_ip=getattr(getattr(cfg, "dhcp", None), "uplink_ip", "") or "",
+                wan_interface=getattr(cfg, "wan_interface", "") or "")
         if not self.client_subnet:
             dhcp = getattr(cfg, "dhcp", None)
             self.client_subnet = _derive_client_subnet(
@@ -308,6 +300,13 @@ class TcShaper:
         self._warned = False
         #: last-applied state signature (None = not applied / needs rebuild).
         self._last_signature: Any = None
+        #: True while this process may have tc state to remove (an apply was
+        #: attempted since the last teardown). While shaping is off the tick
+        #: calls update_state every 15 s — without this gate it re-ran four
+        #: `tc qdisc del` commands each time and logged a warning for every
+        #: one that found nothing to delete (golden rule 2: idempotent,
+        #: cache-gated). start() clears stale rules from a previous process.
+        self._tree_dirty = False
         self._rate_map: list[dict[str, Any]] = []
         self._enabled = False
         self._fair_sharing = False
@@ -358,6 +357,37 @@ class TcShaper:
         nftables engine, a device that was capped stays capped if the service
         dies; a reboot clears all qdiscs and start() rebuilds fresh."""
         self.available = False
+
+    def rebind(self, selection: LanSelection) -> bool:
+        """Move the owned LAN trees and current rate policy to a new link."""
+        if self.iface == selection.name and self.available:
+            return True
+        previous = self.iface
+        if previous:
+            self._teardown()
+        self.iface = selection.name
+        self.own_addresses = _find_own_addresses(self.iface, self._run_command)
+        if not self.uplink_subnet:
+            self.uplink_subnet = _find_uplink_subnet(
+                self.iface, self.client_subnet, self._run_command)
+        self.available = True
+        self._warned = False
+        self._last_signature = None
+        self.start()
+        if not self.available:
+            # start() failed (tc/ifb unavailable): leave available False so
+            # the next rebind() retries start() instead of short-circuiting
+            # on `iface == selection.name and available` and reporting a
+            # healthy shaper that never programmed any tc rules. DHCP
+            # remains healthy even while tc is temporarily unavailable.
+            return False
+        self.update_state(
+            self._rate_map, self._enabled, self._total_down, self._total_up,
+            fair_sharing=self._fair_sharing, vpn_active=self._vpn_active,
+            rates_measured=self._rates_measured,
+            vpn_pct=getattr(self, "_vpn_pct", 0.0),
+        )
+        return self.available
 
     def _ensure_ifb(self) -> bool:
         """Load ifb so ``self.ifb`` (ifb0) exists and is up; False otherwise.
@@ -430,13 +460,15 @@ class TcShaper:
             # next tick. A direction whose total is 0 is UNLIMITED (0 means no
             # cap), so "0" for one direction must NOT tear down the other
             # direction's tree — see _build_cmds for the per-direction build.
-            self._teardown()
+            if self._tree_dirty:
+                self._teardown()
             self._last_signature = None
             return
         sig = self._state_signature()
         if sig == self._last_signature:
             return  # nothing changed — leave the kernel alone
         self._teardown()
+        self._tree_dirty = True
         if not self._apply():
             self._last_signature = None
             return
@@ -963,10 +995,18 @@ class TcShaper:
         """Remove the trees we own (best-effort — del errors when absent)."""
         if not self.iface:
             return
-        for argv in ([["tc", "qdisc", "del", "dev", self.iface, "root"],
-                      ["tc", "qdisc", "del", "dev", self.iface, "ingress"],
-                      ["tc", "qdisc", "del", "dev", self.ifb, "root"],
-                      ["tc", "qdisc", "del", "dev", self.wan_ifb, "root"]]):
+        self._tree_dirty = False
+        argvs = [["tc", "qdisc", "del", "dev", self.iface, "root"],
+                 ["tc", "qdisc", "del", "dev", self.iface, "ingress"],
+                 ["tc", "qdisc", "del", "dev", self.ifb, "root"]]
+        # ifb1 only exists once the WAN/VPN outer-download policer was set up;
+        # in plain LAN mode deleting its qdisc just logged "Cannot find
+        # device ifb1" on every teardown.
+        code, _ = self._run_command(["ip", "link", "show", "dev",
+                                     self.wan_ifb])
+        if code == 0:
+            argvs.append(["tc", "qdisc", "del", "dev", self.wan_ifb, "root"])
+        for argv in argvs:
             self._run_best_effort(argv)
         if self._ppp_dev_shaped:
             for argv in (["tc", "qdisc", "del", "dev", self._ppp_dev_shaped,

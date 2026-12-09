@@ -1,3 +1,4 @@
+import { pageCount, pageSlice } from "../core/pager.js";
 import { h, icon } from "../core/dom.js";
 import { t, num, iso } from "../core/i18n.js";
 import { api } from "../core/api.js";
@@ -6,7 +7,7 @@ import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
 const tr = (k, fb) => { const v = t(k); return v === k ? fb : v; };
 
-const dns = { presets: null, rules: null, loading: false, at: 0, failAt: 0, busy: new Set(), tier: "adblock-ultra", imp: { text: "", format: "auto", scope: "global", target: "", action: "block", result: "" } };
+const dns = { presets: null, rules: null, loading: false, at: 0, failAt: 0, busy: new Set(), tier: "adblock-ultra", page: 1, imp: { text: "", format: "auto", scope: "global", target: "", action: "block", result: "" } };
 const TIERS = ["adblock-ultra", "ads-tracking"];
 
 async function load(ctx, force) {
@@ -89,6 +90,11 @@ export default function dnsTab(ctx) {
     im.text = ""; im.result = t("dns.import.done").replace("{c}", res.created).replace("{s}", res.skipped);
   });
 
+  const total = dns.rules.length, pages = pageCount(total, 50);
+  const page = Math.min(Math.max(1, dns.page), pages);
+  dns.page = page;
+  const shown = pageSlice(dns.rules, page, 50);
+
   return h("div", { class: "grid" },
     h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("dns.shield")), h("span", { class: "sub" }, t("dns.shield.d"))),
@@ -110,10 +116,14 @@ export default function dnsTab(ctx) {
 
     h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("dns.rules")), h("span", { class: "sub" }, t("dns.rules.d"))), h("button", { type: "button", class: "btn primary sm", onclick: () => ruleDialog() }, icon("plus", 15), t("dns.rule.add"))),
-      dns.rules.length ? h("div", {}, dns.rules.map((r) => h("div", { class: "crow", style: { "grid-template-columns": "90px minmax(120px,1fr) minmax(120px,1fr) auto" } },
+      dns.rules.length ? h("div", {}, shown.map((r) => h("div", { class: "crow", style: { "grid-template-columns": "90px minmax(120px,1fr) minmax(120px,1fr) auto" } },
         chip(r.action === "allow" ? "ok" : r.action === "redirect" ? "accent" : "danger", r.action === "redirect" ? `→ ${r.target_ip || ""}` : t("dns.act." + r.action)),
         h("div", { class: "c-name ltr" }, r.domain), h("div", { class: "c-name" }, scopeLabel(r, d), r.scope !== "global" ? chip("warn", t("dns.scope.na")) : null, h("span", { class: "mono" }, r.source || "")), delRule(r))))
-        : h("div", { class: "empty" }, t("dns.rules.none"))),
+        : h("div", { class: "empty" }, t("dns.rules.none")),
+      total > 50 ? h("div", { class: "fa", style: { "margin-top": "12px", "align-items": "center" } },
+        h("button", { type: "button", class: "btn ghost sm", disabled: page <= 1, onclick: () => { dns.page = page - 1; ctx.touch(); } }, t("dns.page.prev")),
+        h("span", { class: "sub" }, t("dns.page.of").replace("{p}", String(page)).replace("{n}", String(pages))),
+        h("button", { type: "button", class: "btn ghost sm", disabled: page >= pages, onclick: () => { dns.page = page + 1; ctx.touch(); } }, t("dns.page.next"))) : null),
 
     h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("dns.import")), h("span", { class: "sub" }, t("dns.import.d")))),

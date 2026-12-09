@@ -88,6 +88,10 @@ engine:
   # frames. Needs root + the LAN interface; leave OFF unless you run the setup
   # gateway topology (clients on their own subnet with the box as gateway).
   gateway_arp_lock: false
+  # Keep the gateway awake: the app masks the sleep targets and writes a
+  # logind drop-in so closing the lid or being idle never suspends the box
+  # (a sleeping gateway takes the internet down for everyone). Default true.
+  # prevent_sleep: true
   # Deployment topology: "lan" (default) = the box sits behind the router —
   # clients on their own subnet, the router keeps WiFi + NAT, and the box counts
   # / blocks what the kernel forwards. "wan" (optional strong mode) = the box
@@ -179,6 +183,7 @@ shaping:
 #   download_url: ""       # empty = auto-built from the pinned release+arch
 #   download_sha256: ""    # empty = built-in per-arch pin; a binary without
 #                          # a pinned checksum is never installed
+# VPN share is IPv4 only — IPv6 is not routed (see Structure_README → VPN share limits).
 vpn_share:
   enabled: true
   interface: ""
@@ -192,6 +197,15 @@ vpn_share:
   binary: /usr/local/bin/tun2socks
   download_url: ""
   download_sha256: ""
+
+# Moving to a new server (dashboard > Server migration). A fresh install that finds
+# another Netrex / DHCP server / the gateway address in use on the LAN starts
+# in standby (no DHCP, no gateway address) until it takes the network over.
+# migration:
+#   enabled: true
+#   discovery_port: 47820     # UDP, LAN only
+#   pair_port: 47821          # TCP TLS 1.3, LAN sources only
+#   health_cmd: ""            # extra check after a take-over (default: ping dhcp.router_ip)
 
 web:
   host: 0.0.0.0

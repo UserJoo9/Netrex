@@ -11,7 +11,7 @@
   <a href="https://github.com/UserJoo9/Netrex/releases/latest"><img src="https://img.shields.io/badge/release-latest-2563EB?style=for-the-badge&labelColor=0B1220" alt="Latest release"></a>
   <a href="https://github.com/UserJoo9/Netrex/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-CI-16A34A?style=for-the-badge&labelColor=0B1220" alt="Tests"></a>
   <a href="https://github.com/UserJoo9/Netrex/stargazers"><img src="https://img.shields.io/badge/GitHub-star%20us-22D3EE?style=for-the-badge&logo=github&logoColor=white&labelColor=0B1220" alt="Stars"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22D3EE?style=for-the-badge&labelColor=0B1220" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-22D3EE?style=for-the-badge&labelColor=0B1220" alt="Apache 2.0 license"></a>
 </p>
 
 <p align="center">
@@ -49,6 +49,16 @@
 <p align="center">
   <img src="docs/screenshots/people-en.png" alt="People and devices" width="100%">
 </p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/schedule-en.png" alt="Internet schedule"></td>
+    <td width="50%"><img src="docs/screenshots/network-en.png" alt="Network and speed limits"></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/security-en.png" alt="Security and firewall"></td>
+  </tr>
+</table>
 
 ---
 
@@ -149,6 +159,15 @@ sudo nft list counters | grep -A2 q_up_192_168_2   # bytes grow while a phone br
 
 The card is found automatically (the one holding `192.168.2.1`), so a different name such as `ens34` is fine. After changing the VM's network, restart with `sudo systemctl restart quota-gateway`.
 
+**Devices have no internet for 2-3 minutes after the VM or the computer restarts?** The service is up, but the bridge on the Windows side takes a while to come back. These VMware settings fix or reduce it:
+
+1. **Virtual Network Editor** (run as Administrator): set `VMnet0` to **Bridged to** your Ethernet adapter by name, not "Automatic".
+2. Still in the editor, or in the adapter properties on Windows: untick **VMware Bridge Protocol** on Wi-Fi, Bluetooth, TAP and any other virtual adapter. Keep it only on the wired adapter.
+3. On the physical Ethernet adapter (Device Manager → Advanced / Power Management): disable **Energy-Efficient Ethernet** and **Green Ethernet**, and untick **Allow the computer to turn off this device to save power**.
+4. Disable Windows **Fast Startup** (Power Options → Choose what the power buttons do), so a shutdown is a real shutdown.
+5. In the VM settings → Network Adapter → Configure Adapters/Advanced, untick **Replicate physical network connection state**.
+6. Check the link negotiates **1 Gbps**. A 100 Mbps link on a gigabit adapter usually means a bad cable or port.
+
 Great for trying Netrex before buying anything.
 
 ### Old Android phone (rooted)
@@ -225,7 +244,7 @@ Many internet lines block or drop connections coming from outside, so opening a 
 | **Internet** | Line status, public IP, direct PPPoE mode, remote access with Tailscale |
 | **Security** | Firewall, ad & content blocking, UPnP, HTTPS |
 | **VPN** | Add servers, choose who goes through the VPN |
-| **Insights** | Daily usage, top devices, most visited domains |
+| **Insights** | Daily usage, top devices, most visited domains; delete a device's browsing records for a period |
 | **Share** | Send files and folders between devices, even straight to a nearby device; share a hard disk with every device |
 | **System** | Language, light/dark, colour themes, password and 2FA, updates, logs; restart, factory reset, turn off |
 
@@ -238,6 +257,7 @@ Handy to know:
 - The dashboard opens at the same address as always (`http://<gateway>:8080/`). Old bookmarks to `/ui/` forward there automatically.
 - **WAN | LAN switch** above the Overview chart: the same live speed, daily usage and top devices, for the internet or for traffic inside your home (NAS, router, the gateway itself).
 - **Guest vouchers:** in **Network** → *Guest vouchers*, create a one-time code with a GB allowance (and an optional expiry or note). A guest waiting on the portal page types the code and gets that allowance right away, without you approving them by hand. Each code works once; unused codes can be revoked from the same list. Waiting guests show as *Pending approval* in People & devices.
+- **VPN share covers IPv4 only:** when the VPN is shared with the whole network, only IPv4 traffic goes through the tunnel. A device that also has IPv6 keeps its real provider address for its IPv6 traffic — the VPN does not hide it — and the dashboard says so wherever the share shows as on. If you need everything hidden, you can switch IPv6 off entirely (`dhcp.ipv6_enable: false` in `config.yaml`); that turns off all IPv6, including the instant fallback to IPv4 the closed IPv6 gate gives you when the provider has no IPv6.
 - **Sharing**: drop files or folders on the Share page, or send them straight to another device on the WiFi (up to 50 MB; several files or folders arrive as one ZIP).
 - **Internet schedule** (new page): turn the internet off at set times for chosen people or devices, e.g. *School nights* 23:00-07:00 Sunday to Thursday. Start from a ready plan or set your own times (a time can run past midnight), mark holidays as days off, give **bonus time** (+15/+30/+60 min) without editing, and list sites that stay **always allowed** (school platform, study sites). The device's card shows when its internet comes back; the home network keeps working. The gateway frees each device at its end time on its own, even if the service restarts. Always-allowed sites only open on devices that use the gateway for DNS (turn off Private DNS / secure DNS on that device).
 - **Network drives** (Share page): plug a hard disk into the gateway and press *Share*, or add a folder another PC or the router already shares (`//192.168.1.5/Movies`). Devices open it at `\\192.168.2.1\<name>` (Windows) or `smb://192.168.2.1/<name>`, no password. **Access** on each share picks who gets in (every device with internet, or only the devices you choose) and gives any device read-write, read-only or no access; cut-off devices never get in. Shares are reachable from the home network only. The first time, the page offers to install Samba. Shares come back on their own after a reboot or when the disk is plugged back in.
@@ -245,6 +265,16 @@ Handy to know:
 - Risky buttons (kick, blacklist, enable HTTPS, remove an allow/block entry, clear all) ask you to **tap twice** — the second tap confirms.
 
 ---
+
+## Move to a new server
+
+Install Netrex on the new machine and plug it into the same network. It looks for a server that is already running first, and when it finds one it waits on **standby**: it hands out no addresses, so there is never a second DHCP server on your network.
+
+1. On the new machine open **Server migration**. The old server is listed as *Serving now*. Press **Take over from this server** (or type its IP address).
+2. The old server's dashboard shows an 8-digit code. Type it on the new machine.
+3. Press **Approve and hand over** on the old server, then **Take over now** on the new one.
+
+Everything moves over an encrypted link: people, devices, fixed IPs, this month's usage and your settings. It is checked before anything is replaced. The old server steps aside, the new one takes the network a few seconds later, and devices keep their IP addresses. The old server then stays on standby and you can switch it off. If the new server is not healthy, the old one takes the network back by itself. To move back later, run Netrex on the old machine again and do the same steps the other way round.
 
 ## Update & remove
 
@@ -291,4 +321,4 @@ Don't just copy `quota.db` with `cp` while the gateway runs: recent changes may 
 
 ---
 
-**Developers:** see [Structure_README.md](Structure_README.md) · **License:** [MIT](LICENSE) · Not affiliated with any ISP.
+**Developers:** see [Structure_README.md](Structure_README.md) · **License:** [Apache 2.0](LICENSE) · Not affiliated with any ISP.

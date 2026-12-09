@@ -26,13 +26,15 @@ function ensureData(ctx) {
 const DAY = 86400000;
 function period(b) {
   const start = b.period_start ? new Date(b.period_start + "T00:00:00") : null;
-  const end = b.period_end ? new Date(b.period_end + "T00:00:00") : null;
+  const endIso = b.forecast_end || b.period_end;
+  const end = endIso ? new Date(endIso + "T00:00:00") : null;
   const now = new Date();
   const elapsed = start ? Math.max(1, Math.ceil((now - start) / DAY)) : null;
   const total = start && end ? Math.max(1, Math.round((end - start) / DAY)) : null;
   return { elapsed, total };
 }
 
+const fill1 = (s, o) => s.replace(/\{(\w+)\}/g, (_, k) => o[k]);
 function tipBlock(ctx, { over, warn, elapsed, avg, b, forecastLeft }) {
   const fill = (s, o) => s.replace(/\{(\w+)\}/g, (_, k) => o[k]);
   let tip = null, actions = false;
@@ -56,6 +58,8 @@ function tipBlock(ctx, { over, warn, elapsed, avg, b, forecastLeft }) {
     actions ? h("p", { class: "tip-note" }, t("ov.tip.note")) : null);
 }
 
+// Big used-GB number shrinks for long values so it never touches the ring.
+const numSize = (txt) => { const n = String(txt).replace(/[^\d.,]/g, "").length; return n > 8 ? " xl" : n > 6 ? " long" : ""; };
 function hero(d, ctx) {
   const b = d.bundle, pct = b.total_gb > 0 ? (b.used_gb / b.total_gb) * 100 : 0;
   const { elapsed, total } = period(b);
@@ -65,23 +69,29 @@ function hero(d, ctx) {
   const fPct = forecastUsed != null && b.total_gb > 0 ? (forecastUsed / b.total_gb) * 100 : null;
   const over = b.total_gb > 0 && b.used_gb >= b.total_gb;
   const insight = over ? t("ov.insight.over") : fPct != null && fPct > 100 ? t("ov.insight.warn") : t("ov.insight.ok");
+  const est = !!b.forecast_estimated;
+  const daysLeft = b.days_left >= 0 ? b.days_left : (est ? b.forecast_days_left : -1);
   const chipText = b.days_left >= 0 ? `${t("ov.resets")} ${num(b.days_left, 0)} ${t("common.days")}`
     : b.period_type === "manual" ? `${t("ov.period.manual")} · ${iso(b.period_start || "—")}` : `${t("ov.since")} ${iso(b.period_start || "—")}`;
   return h("section", { class: "card c5" },
     h("header", { class: "card-h" }, h("h3", {}, t("side.bundle")), chip("", chipText)),
     h("div", { class: "hero-body" },
-      h("div", { class: "gauge" }, gauge(pct, fPct), h("div", { class: "g-center" },
-        h("div", { class: "g-num" }, num(b.used_gb)),
-        h("div", { class: "g-sub" }, `${t("common.gb")} ${t("ov.of")} ${num(b.total_gb)} ${t("common.gb")}`))),
+      h("div", { class: "gauge-wrap" },
+        h("div", { class: "gauge" }, gauge(pct, fPct), h("div", { class: "g-center" },
+          h("div", { class: "g-num" + numSize(num(b.used_gb)) }, num(b.used_gb)),
+          h("div", { class: "g-sub" }, `${t("common.gb")} ${t("ov.of")} ${num(b.total_gb)} ${t("common.gb")}`)),
+          h("div", { class: "g-pct" + (over ? " over" : "") }, `${num(pct, 0)}%`)),
+        h("div", { class: "g-cap" }, `${t("ov.used")} · ${t("ov.since")} ${iso(b.period_start || "—")}`)),
       h("div", { class: "hero-stats" },
         h("div", {}, h("span", { class: "lbl" }, t("ov.remaining")), h("div", { class: "kpi-big" }, num(Math.max(0, b.remaining_gb)), h("small", {}, t("common.gb")))),
         h("div", { class: "kpi-grid" },
-          h("div", {}, h("span", { class: "lbl" }, t("ov.daysleft")), h("b", {}, b.days_left >= 0 ? num(b.days_left, 0) : "–")),
-          h("div", {}, h("span", { class: "lbl" }, t("ov.avg")), h("b", {}, avg != null ? num(avg) : "–", avg != null ? h("small", {}, t("common.gb")) : null)),
-          h("div", {}, h("span", { class: "lbl" }, t("ov.forecast")), h("b", {}, forecastLeft != null ? num(forecastLeft) : "–", forecastLeft != null ? h("small", {}, t("common.gb")) : null))))),
+          h("div", {}, h("span", { class: "lbl" }, t("ov.daysleft")), h("b", {}, daysLeft >= 0 ? (est ? "~" : "") + num(daysLeft, 0) : "–")),
+          h("div", {}, h("span", { class: "lbl" }, t("ov.avg.period")), h("b", {}, avg != null ? num(avg, 2) : "–", avg != null ? h("small", {}, t("common.gb")) : null)),
+          h("div", {}, h("span", { class: "lbl" }, t(est ? "ov.forecast.est" : "ov.forecast")), h("b", {}, forecastLeft != null ? num(forecastLeft) : "–", forecastLeft != null ? h("small", {}, t("common.gb")) : null))))),
     h("div", { class: "hero-foot" },
-      h("div", { class: "insight" }, h("i", { class: "dot " + (over || (fPct != null && fPct > 100) ? "warn" : "ok") }), h("span", {}, insight))),
-    tipBlock(ctx, { over, warn: fPct != null && fPct > 100, elapsed, avg, b, forecastLeft }));
+      h("div", { class: "insight" }, h("i", { class: "dot " + (over || (fPct != null && fPct > 100) ? "warn" : "ok") }), h("span", {}, insight)),
+      est ? h("p", { class: "est-note" }, fill1(t("ov.est.note"), { d: num(b.forecast_days_left, 0), s: iso(b.period_start || "—") })) : null),
+    tipBlock(ctx, { over, warn: fPct != null && fPct > 100, elapsed, avg, b: { ...b, days_left: daysLeft }, forecastLeft }));
 }
 
 function yLabels(max, fmt) { return h("div", { class: "ylab" }, h("span", {}, fmt(max)), h("span", {}, fmt(max / 2)), h("span", {}, fmt(0))); }
@@ -118,8 +128,8 @@ function liveCard(ctx, live) {
       const max = Math.max(1, ...dd.map((x) => x.gb)) * 1.1, total = dd.reduce((a, x) => a + x.gb, 0), peak = dd.reduce((a, x) => (x.gb > a.gb ? x : a), dd[0]);
       body = h("div", {},
         h("div", { class: "sumrow" },
-          h("div", {}, h("span", { class: "lbl" }, t("ov.chart.total30")), h("b", {}, num(total), h("small", {}, t("common.gb")))),
-          h("div", {}, h("span", { class: "lbl" }, t("ov.chart.avg")), h("b", {}, num(total / dd.length), h("small", {}, t("common.gb")))),
+          h("div", {}, h("span", { class: "lbl" }, `${t("ov.chart.total30")} · ${t(lan ? "ov.net.lan" : "ov.net.wan")}`), h("b", {}, num(total), h("small", {}, t("common.gb")))),
+          h("div", {}, h("span", { class: "lbl" }, t("ov.chart.avg30")), h("b", {}, num(total / dd.length, 2), h("small", {}, t("common.gb")))),
           h("div", {}, h("span", { class: "lbl" }, t("ov.chart.peak")), h("b", {}, num(peak.gb), h("small", {}, `${t("common.gb")} · ${iso(peak.date.slice(5))}`)))),
         h("div", { class: "chart", dir: "ltr" }, barChart(dd.map((x, i) => ({ value: x.gb, title: `${x.date} · ${num(x.gb)} ${t("common.gb")}`, today: i === dd.length - 1 })), max),
           yLabels(max, (v) => `${num(v, 0)} ${t("common.gb")}`)),
@@ -153,7 +163,9 @@ function tiles(d, devices) {
   return h("section", { class: "c12 tiles" },
     tile("internet", net === false ? "bad" : net ? "" : "off", t("ov.tile.internet"), net === false ? t("ov.tile.offline") : net ? t("ov.tile.online") : t("ov.internet.unknown"), "", net === false ? "danger" : net ? "ok" : ""),
     tile("network", "", t("ov.tile.devices"), `${num(online, 0)} ${t("ov.of")} ${num(devices.length, 0)}`, `${num(d.blocked_count || 0, 0)} ${t("ov.tile.blocked")}`, online ? "ok" : ""),
-    tile("vpn", vOn ? "" : "off", t("ov.tile.vpn"), vOn ? t("vpn.connected") : t("ov.tile.vpn_off"), vOn ? (vpn.active_node_name || "") : "", vOn ? "ok" : ""),
+    // P0-4 (b): never a bare "Connected" — the tunnel is IPv4-only, so the
+    // same hero warning qualifies the tile sub-line (node name + warning).
+    tile("vpn", vOn ? "" : "off", t("ov.tile.vpn"), vOn ? t("vpn.connected") : t("ov.tile.vpn_off"), vOn ? [vpn.active_node_name || "", t("vpn.v6warn")].filter(Boolean).join(" · ") : "", vOn ? "ok" : ""),
     tile("security", attack > 5 ? "warn" : "", t("ov.tile.security"), attack > 5 ? t("ov.tile.sec_attack") : t("ov.tile.sec_ok"), `${num(sec.failed_logins_1h || 0, 0)} / ${num(sec.waf_blocks_1h || 0, 0)} · ${t("ov.tile.sec_sub")}`, attack > 5 ? "warn" : "ok"));
 }
 

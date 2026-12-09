@@ -156,6 +156,27 @@ class TopUpRequest(BaseModel):
     extra_gb: float = Field(..., gt=0)
 
 
+class HistoryDelete(BaseModel):
+    """Delete a person's / device's browsing records for a chosen period.
+
+    ``period``: ``24h`` | ``7d`` | ``30d`` | ``all`` | ``custom``. ``custom``
+    needs ``start`` and ``end`` as local ``YYYY-MM-DDTHH:MM`` (an
+    ``<input type="datetime-local">`` value), both inclusive to the minute.
+    ``dry_run`` only counts what would be deleted (the confirmation step).
+    """
+    period: str
+    start: Optional[str] = None
+    end: Optional[str] = None
+    dry_run: bool = False
+
+    @field_validator("period")
+    @classmethod
+    def _period(cls, v: str) -> str:
+        if v not in ("24h", "7d", "30d", "all", "custom"):
+            raise ValueError("period must be 24h, 7d, 30d, all or custom")
+        return v
+
+
 class BundleUpdate(BaseModel):
     total_gb: Optional[float] = Field(None, gt=0)
     #: 0 => never auto-reset (bundle is recharged manually mid-month).
@@ -221,6 +242,33 @@ class PasswordUpdate(BaseModel):
     #: Password policy (core/passwords.py) is enforced in the handler — this
     #: schema-level floor keeps obvious garbage out of the PBKDF2 path.
     new: str = Field(..., min_length=12)
+
+
+ADMIN_NAME_MAX = 32
+
+
+def clean_admin_name(value: str) -> str:
+    """Normalise the admin's display name: trimmed, inner whitespace collapsed,
+    at most ADMIN_NAME_MAX characters, no control characters or ``<``/``>``.
+    Empty string = reset to the built-in default ("Admin")."""
+    name = " ".join(str(value).split())
+    if len(name) > ADMIN_NAME_MAX:
+        raise ValueError(f"name too long (max {ADMIN_NAME_MAX} characters)")
+    if any(ord(c) < 32 or ord(c) == 127 or c in "<>" for c in name):
+        raise ValueError("name contains invalid characters")
+    return name
+
+
+class ProfileUpdate(BaseModel):
+    """Dashboard display name of the admin (NOT the sign-in credential: the
+    panel signs in with the password alone)."""
+
+    display_name: str = ""
+
+    @field_validator("display_name")
+    @classmethod
+    def _clean(cls, v: str) -> str:
+        return clean_admin_name(v)
 
 
 class SetupComplete(BaseModel):
@@ -534,6 +582,68 @@ class FirewallRule(BaseModel):
     dst_port: int = Field(0, ge=0, le=65535)
     log: bool = True
 
+    @field_validator("src", "dst")
+    @classmethod
+    def _validate_v4_cidr(cls, v: str) -> str:
+        return _v4_ip_or_cidr(v)
+
+
+def _v4_ip_or_cidr(v: str) -> str:
+    """Validate an IPv4 address or CIDR string; empty stays empty ("any").
+
+    Raises the ``'<value>' is not an IPv4 address/CIDR`` message the API
+    error handler maps to a structured ``ipv6_not_supported`` / ``bad_cidr``
+    422 (the firewall path is v4-only by design — P0-1).
+    """
+    v = (v or "").strip()
+    if not v:
+        return v
+    try:
+        parsed = ipaddress.ip_network(v, strict=False)
+    except ValueError:
+        raise ValueError(f"'{v}' is not an IPv4 address/CIDR") from None
+    if parsed.version != 4:
+        raise ValueError(f"'{v}' is not an IPv4 address/CIDR") from None
+    return v
+
+
+def _v4_bare_ip(v: str, *, allow_empty: bool = True) -> str:
+    """Validate a bare IPv4 address (no CIDR); empty stays empty (off)."""
+    v = (v or "").strip()
+    if not v:
+        if allow_empty:
+            return v
+        raise ValueError("a bare IPv4 address is required") from None
+    try:
+        parsed = ipaddress.ip_address(v)
+    except ValueError:
+        raise ValueError(f"'{v}' is not an IPv4 address") from None
+    if parsed.version != 4:
+        raise ValueError(f"'{v}' is not an IPv4 address") from None
+    return v
+
+
+class FirewallSynFlood(BaseModel):
+    """SYN-flood guard rates (typed — a bad value is a 422, never poison)."""
+
+    rate: int = Field(10, ge=1, le=1000)
+    burst: int = Field(20, ge=1, le=10000)
+
+
+class FirewallBruteForce(BaseModel):
+    """Login brute-force -> kernel ban (typed; bounds match quota/firewall)."""
+
+    threshold: int = Field(10, ge=1, le=1000)
+    ban_seconds: int = Field(1800, ge=60, le=604800)
+
+
+class FirewallScanDetect(BaseModel):
+    """Port-scan detection (typed)."""
+
+    enabled: bool = True
+    syn_threshold: int = Field(200, ge=1, le=100000)
+    ban_seconds: int = Field(3600, ge=60, le=604800)
+
 
 class FirewallService(BaseModel):
     """A box service exposed on the internet under WAN mode."""
@@ -542,6 +652,11 @@ class FirewallService(BaseModel):
     protocol: str = Field("tcp", pattern="^(tcp|udp)$")
     port: int = Field(..., ge=1, le=65535)
     source: str = "0.0.0.0/0"
+
+    @field_validator("source")
+    @classmethod
+    def _validate_v4_source(cls, v: str) -> str:
+        return _v4_ip_or_cidr(v)
 
 
 class FirewallPortForward(BaseModel):
@@ -556,12 +671,7 @@ class FirewallPortForward(BaseModel):
     @field_validator("target_ip")
     @classmethod
     def _validate_target_ip(cls, v: str) -> str:
-        v = v.strip()
-        try:
-            ipaddress.ip_address(v)
-        except ValueError:
-            raise ValueError(f"target_ip must be a bare IP address, got {v!r}") from None
-        return v
+        return _v4_bare_ip(v, allow_empty=False)
 
 
 class FirewallConfigUpdate(BaseModel):
@@ -581,11 +691,25 @@ class FirewallConfigUpdate(BaseModel):
     rules: Optional[list[FirewallRule]] = None
     allow_cidrs: Optional[list[str]] = None
     deny_cidrs: Optional[list[str]] = None
-    syn_flood: Optional[dict] = None
-    brute_force: Optional[dict] = None
-    scan_detect: Optional[dict] = None
+    syn_flood: Optional[FirewallSynFlood] = None
+    brute_force: Optional[FirewallBruteForce] = None
+    scan_detect: Optional[FirewallScanDetect] = None
     geo_block: Optional[bool] = None
     wan_confirmed: Optional[bool] = None
+
+    @field_validator("allow_cidrs", "deny_cidrs")
+    @classmethod
+    def _validate_cidr_list(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return v
+        return [_v4_ip_or_cidr(item) for item in v]
+
+    @field_validator("dmz", "probe_ip")
+    @classmethod
+    def _validate_bare_ip(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _v4_bare_ip(v)
 
 
 class FirewallBanRequest(BaseModel):
@@ -606,6 +730,28 @@ class FirewallGeoUpdate(BaseModel):
     off. Maintained externally (the module never refreshes geo databases)."""
 
     mapping: dict = Field(default_factory=dict)
+
+    @field_validator("mapping")
+    @classmethod
+    def _validate_v4_cidrs(cls, v: dict) -> dict:
+        """Every mapped CIDR must be IPv4 — a v6 value is a 422 like every
+        other firewall field (render used to drop it silently, so a bad
+        geo import looked stored-but-enforced while the kernel saw
+        nothing). Non-list country values are rejected the same way."""
+        for country, nets in (v or {}).items():
+            if not isinstance(nets, list):
+                raise ValueError(
+                    f"'{country}' must map to a list of CIDRs") from None
+            for net in nets:
+                # An empty string is inert: _v4_ip_or_cidr("") returns ""
+                # and the entry is dropped again on load — reject it here
+                # like every other bad geo value instead of storing a map
+                # that looks fine while the kernel sees nothing (L-88-3).
+                if not str(net).strip():
+                    raise ValueError(
+                        f"'{country}' contains an empty CIDR") from None
+                _v4_ip_or_cidr(str(net))
+        return v
 
 
 class UpdateSettings(BaseModel):
@@ -722,6 +868,13 @@ class VpnRoutingUpdateRequest(BaseModel):
 class VpnSettingsUpdate(BaseModel):
     """VPN subsystem settings."""
     allow_insecure: Optional[bool] = None
+
+
+class LoginSettingsUpdate(BaseModel):
+    """Login-protection settings (Security → Firewall). Bounds keep the
+    lockout usable: at least 1 attempt, 60 s – 24 h lockout."""
+    lockout_attempts: Optional[int] = Field(None, ge=1, le=100)
+    lockout_seconds: Optional[int] = Field(None, ge=60, le=86400)
 
 
 
