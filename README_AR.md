@@ -154,6 +154,15 @@ sudo nft list counters | grep -A2 q_up_192_168_2   # الـ bytes بتزيد و�
 
 الكارت بيتلاقى أوتوماتيك (اللي عليه `192.168.2.1`)، فلو اسمه مختلف زي `ens34` عادي. بعد ما تغيّر شبكة الآلة شغّل `sudo systemctl restart quota-gateway`.
 
+**الأجهزة بتفضل من غير إنترنت دقيقتين أو تلاتة بعد ريستارت الآلة أو الكمبيوتر؟** الخدمة بتكون شغالة، بس الـ bridge في ناحية ويندوز بياخد وقت يرجع. إعدادات VMware دي بتحل المشكلة أو بتقلّلها:
+
+1. **Virtual Network Editor** (شغّله كـ Administrator): خلّي `VMnet0` على **Bridged to** وإختار كارت الإيثرنت بالاسم، مش "Automatic".
+2. فك علامة **VMware Bridge Protocol** من الواي فاي والبلوتوث وTAP وأي كارت افتراضي تاني، وسيبه على الكارت السلك بس.
+3. على كارت الإيثرنت الفعلي (Device Manager ← Advanced / Power Management): عطّل **Energy-Efficient Ethernet** و**Green Ethernet**، وفك علامة **Allow the computer to turn off this device to save power**.
+4. عطّل **Fast Startup** في ويندوز (Power Options ← Choose what the power buttons do) عشان الإغلاق يبقى إغلاق حقيقي.
+5. في إعدادات الآلة ← Network Adapter ← Configure Adapters/Advanced فك علامة **Replicate physical network connection state**.
+6. اتأكد إن الوصلة بتتفاوض على **1 Gbps**. لو طلعت 100 Mbps على كارت جيجا فغالبًا الكابل أو المنفذ بايظ.
+
 طريقة ممتازة تجرّب بيها قبل ما تشتري أي حاجة.
 
 ### موبايل أندرويد قديم (روت)
