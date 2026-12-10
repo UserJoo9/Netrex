@@ -1576,3 +1576,16 @@ def test_dns_gate_tolerates_local_bind_failure(tmp_path, monkeypatch):
         assert ok is False
     finally:
         _phase2_cleanup(loop, mgr)
+
+
+def test_generated_config_hijacks_dns_after_sniff():
+    """Box/client DNS must be answered by sing-box (direct-dns), not sent raw
+    through the tunnel where an ISP resolver may refuse the VPN server's
+    address and every lookup hangs (DNS-through-tunnel timeout)."""
+    cfg = generate_sing_box_config({"type": "vless", "server": "1.2.3.4",
+                                    "server_port": 443, "uuid": "x"})
+    rules = cfg["route"]["rules"]
+    actions = [r.get("action") for r in rules]
+    assert "hijack-dns" in actions
+    assert actions.index("sniff") < actions.index("hijack-dns")
+    assert cfg["dns"]["final"] == "direct-dns"
