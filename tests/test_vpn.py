@@ -1542,8 +1542,8 @@ def _phase2_make_mgr_for_tun_gate(tmp_path):
 
 
 def test_dns_gate_tolerates_local_bind_failure(tmp_path, monkeypatch):
-    """Errno 99 from the TUN-bound probe socket is a local socket problem,
-    not DNS: a fresh public lookup still passes gate 5; a bogus address or no
+    """A failed fetch to the second host (Errno 99 or a timeout) is not DNS
+    evidence: a fresh public lookup still passes gate 5; a bogus address or no
     answer still fails it."""
     loop = _phase2_loop()
     database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
@@ -1561,11 +1561,17 @@ def test_dns_gate_tolerates_local_bind_failure(tmp_path, monkeypatch):
             monkeypatch.setattr(_vm, "_resolve_ipv4_host", lambda h, ip=ip: ip)
             ok, _ = loop.run_until_complete(mgr._probe_dns_through_tunnel(timeout=1.0))
             assert ok is expect, ip
-        # A real network failure (not Errno 99) is never excused.
+        # A timeout to the second host with a good public lookup also passes.
         async def _net_fail(target, timeout=10.0, **kw):
             return False, "no response from x in 10s"
         mgr._probe_tunnel = _net_fail
         monkeypatch.setattr(_vm, "_resolve_ipv4_host", lambda h: "104.16.132.229")
+        ok, _ = loop.run_until_complete(mgr._probe_dns_through_tunnel(timeout=1.0))
+        assert ok is True
+        # But a probe that itself reports a failed lookup is never excused.
+        async def _dns_fail(target, timeout=10.0, **kw):
+            return False, "DNS resolution failed for cp.cloudflare.com: no IPv4 address"
+        mgr._probe_tunnel = _dns_fail
         ok, _ = loop.run_until_complete(mgr._probe_dns_through_tunnel(timeout=1.0))
         assert ok is False
     finally:
