@@ -1539,3 +1539,34 @@ def test_tun_gate_rejects_down_or_missing_address(tmp_path):
 def _phase2_make_mgr_for_tun_gate(tmp_path):
     # _tun_interface_up only reads sysfs + `ip addr`; no database needed.
     return _VpnManager(db=None)
+
+
+def test_dns_gate_tolerates_local_bind_failure(tmp_path, monkeypatch):
+    """Errno 99 from the TUN-bound probe socket is a local socket problem,
+    not DNS: a fresh public lookup still passes gate 5; a bogus address or no
+    answer still fails it."""
+    loop = _phase2_loop()
+    database, node, mgr = _phase2_setup(loop, tmp_path, monkeypatch, "1.2.3.4")
+    err = ("TUN-bound probe to https://cp.cloudflare.com/generate_204 failed: "
+           "[Errno 99] Cannot assign requested address; curl --interface "
+           "returned HTTP 000")
+
+    async def _fail(target, timeout=10.0, **kw):
+        return False, err
+
+    mgr._probe_tunnel = _fail
+    try:
+        for ip, expect in (("104.16.132.229", True), ("198.18.0.5", False),
+                           ("0.0.0.0", False), (None, False)):
+            monkeypatch.setattr(_vm, "_resolve_ipv4_host", lambda h, ip=ip: ip)
+            ok, _ = loop.run_until_complete(mgr._probe_dns_through_tunnel(timeout=1.0))
+            assert ok is expect, ip
+        # A real network failure (not Errno 99) is never excused.
+        async def _net_fail(target, timeout=10.0, **kw):
+            return False, "no response from x in 10s"
+        mgr._probe_tunnel = _net_fail
+        monkeypatch.setattr(_vm, "_resolve_ipv4_host", lambda h: "104.16.132.229")
+        ok, _ = loop.run_until_complete(mgr._probe_dns_through_tunnel(timeout=1.0))
+        assert ok is False
+    finally:
+        _phase2_cleanup(loop, mgr)

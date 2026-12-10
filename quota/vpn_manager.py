@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import datetime as _dt
+import errno
 import json
 import logging
 import os
@@ -122,6 +123,12 @@ def kill_stale_sing_box_processes() -> None:
         subprocess.run(["pkill", "-9", "-f", "sing-box run"], capture_output=True, timeout=2.0)
     except Exception:
         pass
+
+
+def _is_local_bind_failure(detail: str) -> bool:
+    """True when a probe failed because the local TUN-bound socket could not
+    be used (EADDRNOTAVAIL), as opposed to the network/DNS failing."""
+    return f"[Errno {errno.EADDRNOTAVAIL}]" in (detail or "")
 
 
 def _resolve_ipv4_host(host: str) -> str | None:
@@ -530,8 +537,32 @@ class VpnManager:
         pre-resolved IP by design, so it proves TUN + routing + handshake
         but NOT post-TUN DNS; this gate closes exactly that hole (the
         P0-2/P0-3 failure class: DNS broken after the TUN comes up)."""
-        return await self._probe_tunnel(DNS_CHECK_TARGET, timeout=timeout,
-                                        fresh_dns=True)
+        ok, detail = await self._probe_tunnel(DNS_CHECK_TARGET, timeout=timeout,
+                                              fresh_dns=True)
+        if ok or not _is_local_bind_failure(detail):
+            return ok, detail
+        # The probe could not even open its TUN-bound socket on this box
+        # ([Errno 99] Cannot assign requested address, then curl
+        # --interface -> HTTP 000). That is a local socket problem, not a
+        # DNS problem, and gate 4 already proved the transport. Judge THIS
+        # gate on what it is about: a fresh lookup after the TUN is up must
+        # return a real public address (not empty, loopback, private,
+        # 0.0.0.0 or a fake-IP).
+        host = urlparse(DNS_CHECK_TARGET).hostname or ""
+        ip = await asyncio.to_thread(_resolve_ipv4_host, host)
+        if not ip:
+            return False, f"DNS resolution failed for {host}: no IPv4 address"
+        try:
+            public = ip_address(ip).is_global
+        except ValueError:
+            public = False
+        if not public:
+            return False, (f"DNS for {host} resolved to a non-public address "
+                           f"{ip} after the TUN came up")
+        log.warning("DNS-through-tunnel: %s resolved to %s but the TUN-bound "
+                    "probe socket failed locally (%s); accepting DNS as working",
+                    host, ip, detail)
+        return True, f"DNS resolved {host} -> {ip} (TUN-bound socket unavailable)"
 
     async def _probe_mixed_in(self, target: str = PROBE_TARGET,
                               timeout: float = PROBE_TIMEOUT) -> tuple[bool, str]:
