@@ -444,6 +444,15 @@ def generate_sing_box_config(outbound_or_config: dict[str, Any],
                 {
                     "action": "sniff",
                 },
+                # DNS asked by the box or its clients is answered by
+                # sing-box's own resolver (direct-dns, outside the tunnel)
+                # instead of being forwarded raw through the VPN. An ISP
+                # resolver often refuses queries that arrive from the VPN
+                # server's foreign address, which made every lookup hang.
+                {
+                    "protocol": "dns",
+                    "action": "hijack-dns",
+                },
                 {
                     "network": "udp",
                     "port": 443,

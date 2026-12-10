@@ -530,8 +530,31 @@ class VpnManager:
         pre-resolved IP by design, so it proves TUN + routing + handshake
         but NOT post-TUN DNS; this gate closes exactly that hole (the
         P0-2/P0-3 failure class: DNS broken after the TUN comes up)."""
-        return await self._probe_tunnel(DNS_CHECK_TARGET, timeout=timeout,
-                                        fresh_dns=True)
+        ok, detail = await self._probe_tunnel(DNS_CHECK_TARGET, timeout=timeout,
+                                              fresh_dns=True)
+        if ok or "DNS resolution failed" in (detail or ""):
+            return ok, detail
+        # The lookup worked but the fetch to this SECOND host failed (a
+        # local socket error such as [Errno 99], or a timeout to this one
+        # host). Gate 4 already proved the transport to another host, so
+        # that is not DNS evidence. Judge THIS gate on what it is about: a
+        # fresh lookup after the TUN is up must return a real public
+        # address (not empty, loopback, private, 0.0.0.0 or a fake-IP).
+        host = urlparse(DNS_CHECK_TARGET).hostname or ""
+        ip = await asyncio.to_thread(_resolve_ipv4_host, host)
+        if not ip:
+            return False, f"DNS resolution failed for {host}: no IPv4 address"
+        try:
+            public = ip_address(ip).is_global
+        except ValueError:
+            public = False
+        if not public:
+            return False, (f"DNS for {host} resolved to a non-public address "
+                           f"{ip} after the TUN came up")
+        log.warning("DNS-through-tunnel: %s resolved to %s but the TUN-bound "
+                    "probe failed (%s); accepting DNS as working",
+                    host, ip, detail)
+        return True, f"DNS resolved {host} -> {ip} (fetch to this host failed)"
 
     async def _probe_mixed_in(self, target: str = PROBE_TARGET,
                               timeout: float = PROBE_TIMEOUT) -> tuple[bool, str]:
