@@ -8,6 +8,10 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+## [0.6.3] — 2026-12-11
+
+**The first release with signed update checksums**: from now on the updater can verify what it downloads. Installs older than this version cannot verify it; update to 0.6.3 once and later updates are verified.
+
 Added:
 - **Tags for unlimited and VPN-exempt people and devices.** On the Persons & Devices page, a person or device with unlimited usage now shows an **Unlimited** tag, and one exempted from VPN sharing shows a **Skips VPN share** tag. A person who has such a device inside gets **Has an unlimited device** / **Has a device that skips VPN share**, and when you expand the person you can see which devices carry the tag.
 - **Change the admin name shown in the sidebar.** The user chip at the bottom of the sidebar no longer says "Admin" for good: open System, Account, Display name and type any name (up to 32 characters). The round picture shows its first letter, and an empty name goes back to "Admin". This is only the name shown in the dashboard; you still sign in with the same password.
