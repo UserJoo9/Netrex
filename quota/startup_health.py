@@ -21,6 +21,7 @@ app from starting (the rest of the stack degrades gracefully).
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -151,6 +152,38 @@ def ensure_nat_table(
         _ensure_dns_redirect6(run, ipv6_prefix)
     log.info("ensure_nat_table: quota_nat table ready (masquerade %s)", client_subnet)
     return True
+
+
+def drop_panel_port80_redirect(run: RunCommand | None = None) -> int:
+    """Remove the ``ip daddr <gateway> tcp dport 80 redirect to :<port>`` rule
+    from ``inet quota_nat prerouting`` (``engine.panel_port80_redirect: false``).
+
+    The rule is written by the setup script (and lives in ``nftables.gateway.nft``,
+    so it comes back on every reboot until the setup is re-run with the option off);
+    this makes the setting effective at app start too. Only the gateway-address rule
+    is touched: the guest captive-portal redirect lives in ``inet quota_gateway`` and
+    the DNS redirects match ``dport 53``. Idempotent, never raises; returns how many
+    rules were deleted.
+    """
+    run = run or _default_run
+    code, out = run(["nft", "-a", "list", "chain", NFT_TABLE, "prerouting"])
+    if code != 0:
+        return 0
+    removed = 0
+    for line in out.splitlines():
+        m = re.search(r"#\s*handle\s+(\d+)\s*$", line)
+        if (not m or "ip daddr" not in line or "tcp dport 80" not in line
+                or "redirect" not in line):
+            continue
+        dcode, dout = run(["nft", "delete", "rule", *NFT_TABLE.split(), "prerouting",
+                           "handle", m.group(1)])
+        if dcode == 0:
+            removed += 1
+        else:
+            log.warning("drop_panel_port80_redirect: delete failed: %s", dout.strip())
+    if removed:
+        log.info("panel port-80 redirect removed (engine.panel_port80_redirect: false)")
+    return removed
 
 
 # ------------------------------------------------------------------

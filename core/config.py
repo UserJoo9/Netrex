@@ -131,6 +131,12 @@ class EngineConfig:
     #: the active ``gateway_arp_lock`` flips to False in WAN mode but the LAN
     #: reality is preserved here.
     lan_gateway_arp_lock: bool = True
+    #: Redirect plain-HTTP requests to the gateway's own client-side address
+    #: (``ip daddr <gateway> tcp dport 80 redirect to :8080``, table
+    #: ``inet quota_nat``) to the dashboard. ``False`` leaves port 80 of the
+    #: gateway IP free for another web server (e.g. nginx). The captive-portal
+    #: redirect for pending guests is a separate rule and is not affected.
+    panel_port80_redirect: bool = True
     #: Count the gateway box's OWN internet traffic (input/output hooks,
     #: ``q_gw_up``/``q_gw_down``) and charge it to the protected "Gateway"
     #: user. Off => the box's traffic is uncounted (its quota block, if any,

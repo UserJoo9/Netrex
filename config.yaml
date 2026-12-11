@@ -109,6 +109,12 @@ engine:
   # setup script enables it in LAN mode). The ACTIVE gateway_arp_lock above
   # flips to false in WAN mode; this keeps the LAN reality for the revert.
   lan_gateway_arp_lock: true
+  # Send plain-HTTP requests to the gateway IP (port 80) to the dashboard on
+  # :8080 (nft rule `ip daddr <gateway> tcp dport 80 redirect to :8080` in
+  # table inet quota_nat). Set false when another web server (nginx, ...)
+  # listens on port 80 of the gateway IP. The guest captive-portal redirect is
+  # separate and stays on. Survives updates; applied at start and by the setup.
+  panel_port80_redirect: true
   # Count the gateway box's OWN internet consumption (its input/output traffic,
   # not the clients it forwards) and charge it to the protected "Gateway" user
   # that the dashboard seeds on first run — so the machine's bundle use sits
