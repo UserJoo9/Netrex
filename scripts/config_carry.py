@@ -34,7 +34,7 @@ import sys
 #: stays NEW — except the network variables, which ``defaults`` feeds back in.
 KEEP_OLD: dict[str, frozenset[str]] = {
     "dhcp": frozenset({"enable", "dns_forward", "lease_file"}),
-    "engine": frozenset({"enabled", "backend", "table"}),
+    "engine": frozenset({"enabled", "backend", "table", "panel_port80_redirect"}),
     "shaping": frozenset({"enabled", "lan_rate_mbps", "ifb"}),
     "history": frozenset({"enabled", "retention_days"}),
     "web": frozenset({"host", "port"}),
@@ -147,6 +147,10 @@ def defaults(old_text: str) -> dict[str, str]:
     lh = _get(s, "dhcp", "lease_hours")
     if lh and lh.isdigit() and int(lh) > 0:
         out["LEASE_HOURS"] = lh
+    redirect = (_get(s, "engine", "panel_port80_redirect") or "").lower()
+    if redirect in ("true", "false", "yes", "no", "on", "off", "1", "0"):
+        out["PANEL_PORT80_REDIRECT"] = (
+            "false" if redirect in ("false", "no", "off", "0") else "true")
     net = _net(_get(s, "engine", "client_subnet"))
     put("CLIENT_NET", net)
     dns = _get(s, "dhcp", "lan_dns_servers") or ""

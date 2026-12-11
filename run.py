@@ -887,6 +887,9 @@ class Gateway:
                 client_subnet,
                 ipv6_prefix=(getattr(self.cfg.dhcp, "ipv6_prefix", "")
                              if getattr(self.cfg.dhcp, "ipv6_enable", False) else ""))
+            if not getattr(self.cfg.engine, "panel_port80_redirect", True):
+                from quota.startup_health import drop_panel_port80_redirect
+                drop_panel_port80_redirect()
         else:
             log.warning("startup self-heal: cannot derive client_subnet — "
                         "skipping NAT table check")

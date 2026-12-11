@@ -2422,6 +2422,13 @@ engine:
   # engine.lan_gateway_arp_lock so a revert is exact.
   topology: lan
   lan_gateway_arp_lock: true   # ARP lock value restored when reverting to LAN
+  panel_port80_redirect: true  # nft rule `ip daddr <gateway> tcp dport 80 redirect to :8080`
+                               #   (table inet quota_nat, chain prerouting): plain-HTTP to the
+                               #   gateway IP lands on the dashboard. false => the rule is not
+                               #   written by the setup script and is deleted at app start
+                               #   (quota/startup_health.py), freeing port 80 for nginx etc.
+                               #   Carried across updates (scripts/config_carry.py). The guest
+                               #   captive-portal redirect (@pending_guests) is separate and unaffected.
 
 shaping:
   enabled: true               # speed shaping (Linux tc, per-device + per-user caps).

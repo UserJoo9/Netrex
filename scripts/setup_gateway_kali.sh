@@ -62,7 +62,7 @@ _CARRY_CFG="${CONF_DIR:-/etc/quota-gateway}/config.yaml"
 if [ -f "$_CARRY_CFG" ] && [ -f "$_CARRY_PY" ] && command -v python3 >/dev/null 2>&1; then
     while IFS='=' read -r _k _v; do
         case "$_k" in
-            WAN_GATEWAY|LAN_IP|LAN_CIDR|SUBNET_MASK|CLIENT_IP|CLIENT_NET|POOL_START|POOL_END|UPSTREAM_DNS|LEASE_HOURS)
+            WAN_GATEWAY|LAN_IP|LAN_CIDR|SUBNET_MASK|CLIENT_IP|CLIENT_NET|POOL_START|POOL_END|UPSTREAM_DNS|LEASE_HOURS|PANEL_PORT80_REDIRECT)
                 if [ -z "${!_k+x}" ] && [ -n "$_v" ]; then printf -v "$_k" '%s' "$_v"; fi ;;
         esac
     done < <(python3 "$_CARRY_PY" defaults "$_CARRY_CFG" 2>/dev/null || true)
@@ -78,6 +78,13 @@ CLIENT_NET="${CLIENT_NET:-192.168.2.0/24}"     # client subnet (for NAT)
 POOL_START="${POOL_START:-192.168.2.100}"      # first address handed to devices
 POOL_END="${POOL_END:-192.168.2.200}"          # last address handed to devices
 UPSTREAM_DNS="${UPSTREAM_DNS:-8.8.8.8}"        # DNS the laptop forwards to
+# true: gateway-IP:80 -> dashboard (:8080). false: leave port 80 to e.g. nginx.
+# Carried over from the installed config.yaml (engine.panel_port80_redirect).
+PANEL_PORT80_REDIRECT="${PANEL_PORT80_REDIRECT:-true}"
+case "$PANEL_PORT80_REDIRECT" in
+    false|no|off|0) PANEL_PORT80_REDIRECT=false ;;
+    *)              PANEL_PORT80_REDIRECT=true ;;
+esac
 LEASE_HOURS="${LEASE_HOURS:-24}"               # DHCP lease length, hours (fallback-recovery tuning)
 # IPv6 dual-stack: a private ULA /64 (RFC 4193) for the clients. Must match
 # dhcp.ipv6_prefix / dhcp.ipv6_gateway in config.yaml. Clients NAT66 out via the
@@ -702,6 +709,12 @@ log "[5/8] writing nftables NAT ruleset"
 # re-run of setup would fight the live app. This file holds only the NAT
 # infrastructure that makes the topology work; it lives in its own table
 # (`inet quota_nat`) the app never touches.
+if [ "$PANEL_PORT80_REDIRECT" = true ]; then
+    PORT80_RULE="# Direct gateway access on HTTP port 80 -> redirect to panel port 8080
+        ip daddr $CLIENT_IP tcp dport 80 redirect to :8080"
+else
+    PORT80_RULE="# (engine.panel_port80_redirect: false - port 80 of $CLIENT_IP is left to other services)"
+fi
 cat > "$CONF_DIR/nftables.gateway.nft" <<EOF
 #!/usr/sbin/nft -f
 # Quota Manager gateway — client-subnet NAT (infrastructure).
@@ -718,8 +731,7 @@ table inet quota_nat {
         ip saddr $CLIENT_NET tcp dport 53 redirect to :53
         ip6 saddr $ULA_PREFIX udp dport 53 redirect to :53
         ip6 saddr $ULA_PREFIX tcp dport 53 redirect to :53
-        # Direct gateway access on HTTP port 80 -> redirect to panel port 8080
-        ip daddr $CLIENT_IP tcp dport 80 redirect to :8080
+        $PORT80_RULE
     }
     chain postrouting {
         type nat hook postrouting priority 100; policy accept;
@@ -989,6 +1001,8 @@ engine:
   # LAN-reality ARP-lock value: the setup enables the lock in LAN mode, so the
   # WAN tab's Revert restores true (the active key above flips to false in WAN).
   lan_gateway_arp_lock: true
+  # Gateway-IP port 80 -> dashboard (:8080). false frees port 80 for e.g. nginx.
+  panel_port80_redirect: $PANEL_PORT80_REDIRECT
 # Speed shaping (tc/HTB + fq_codel): per-device + per-user internet speed caps
 # and low-latency (bufferbloat-free) queues. The dashboard Network tab stores
 # the runtime totals/caps in the DB; this block only picks the NIC to shape on.

@@ -216,6 +216,8 @@ Password: **`admin`** — you'll be asked to change it right away.
 > Can't open the dashboard? A device that still has an old address needs to reconnect. You can also try `http://192.168.1.110:8080`.
 >
 > Give the gateway a fixed address (reserve it on the router) — if its address changes, nobody gets internet.
+>
+> `http://192.168.2.1` (port 80) also lands on the dashboard: Netrex installs an nftables rule (`ip daddr <gateway> tcp dport 80 redirect to :8080`, table `inet quota_nat`) that sends everything addressed to the gateway on port 80 to port 8080. If you run another web server (nginx, ...) on the gateway address, set `panel_port80_redirect: false` under `engine:` in `/etc/quota-gateway/config.yaml` and restart `quota-gateway`; the rule is removed and stays off across updates. The guest sign-in page is a separate rule and is not affected.
 
 ---
 
