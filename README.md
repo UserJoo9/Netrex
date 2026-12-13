@@ -1,3 +1,18 @@
+> ## ⚠️ تحذير مهم — لمن يستخدم الإصدار 0.6.5 / IMPORTANT WARNING for 0.6.5 users
+>
+> **العربية:** التحديث من داخل لوحة التحكم في الإصدار **0.6.5** به عطل. لا تحمّل 0.6.5، ومن يستخدمه يجب أن يثبّت **0.6.6** يدويًا مرة واحدة فقط:
+>
+> **English:** The in-dashboard updater in **0.6.5** is broken. Do not install 0.6.5. If you already run it, install **0.6.6** by hand, once:
+>
+> ```bash
+> cd /tmp && wget https://github.com/UserJoo9/Netrex/releases/download/v0.6.6/netrex_0.6.6_all.deb
+> sudo apt-get install ./netrex_0.6.6_all.deb
+> ```
+>
+> اتركه حتى ينتهي تمامًا، وبعدها يعمل التحديث من لوحة التحكم عادي. / Let it finish; afterwards dashboard updates work normally.
+>
+> لو انقطع الإنترنت بعد أي تحديث نفّذ / If internet is lost after any update, run: `sudo netrex-rescue full`
+
 <p align="center">
   <img src="docs/brand/banner.png" alt="Netrex — fair internet for everyone at home" width="100%">
 </p>
