@@ -172,6 +172,35 @@ Description: Fair-split metered-internet quota gateway
  configures the network stack (dnsmasq + nftables + tc), installs the Python
  runtime into /opt/quota-manager, and runs the gateway as a systemd service.
 
+Package: netrex
+Architecture: all
+Version: 0.6.6
+Priority: optional
+Section: net
+Maintainer: Youssef Alkhodary <youssef.alkhodary@users.noreply.github.com>
+Depends: python3 (>= 3.10), python3-venv, python3-pip, dnsmasq, nftables,
+         iproute2, kmod, ppp, ca-certificates, gpgv
+Suggests: miniupnpd-nftables, miniupnpc
+Breaks: quota-manager (<< 0.6.0)
+Replaces: quota-manager (<< 0.6.0)
+Filename: pool/main/n/netrex/netrex_0.6.6_all.deb
+Size: 50753236
+MD5sum: 4009e4a2904b7f08d3dd032bc732234d
+SHA1: 8b1bbcfb7d4e71d19c6a6f34e366c1db9fe38aff
+SHA256: 0f6fb72ff0605ec243e85905ffd424f88cddf2a833a939acf29045bfbb1c88b6
+SHA512: a739773072f5cb6ec36ce2be6e3451bf80ac62ced0a24bea0ef681ad0914da015f952c641ad412bbba4a2e5aad246551d97967f63569c3c924f55f0edc85d502
+Homepage: https://github.com/UserJoo9/Netrex
+Description: Fair-split metered-internet quota gateway
+ Split a metered internet bundle fairly across users and devices. A person's
+ allowance covers all their devices; when it runs out every device they own is
+ cut at once (a per-device exemption keeps one device online). Per-device and
+ per-user speed caps with low-latency fq_codel queues, a dark-purple
+ glassmorphism admin dashboard, and a WebSocket live view.
+ .
+ The gateway needs a wired-NIC laptop running Debian/Kali as root. The package
+ configures the network stack (dnsmasq + nftables + tc), installs the Python
+ runtime into /opt/quota-manager, and runs the gateway as a systemd service.
+
 Package: quota-manager
 Architecture: all
 Version: 0.1.3
@@ -878,6 +907,25 @@ MD5sum: 4f29514f269a1ed4b1eeb37a66ade04a
 SHA1: 349f6d8081b7b5009fb42682d894abddea68db2a
 SHA256: 9c0606d397024d765468950038c4735317356117d7f99d1190d5feeb4f03ea3d
 SHA512: 5728bb554bb612588a4ce6ef13e6cb529ae41d9c304459138ef542f5125b7a2c179b9913811f7803b7f3f2d258d6e5736b598d82450e9b0f307526feb73ca23b
+Homepage: https://github.com/UserJoo9/Netrex
+Description: transitional package - Quota Manager is now Netrex
+ This empty package only exists so that existing installs of quota-manager
+ upgrade to the renamed netrex package. It can be removed once netrex is
+ installed.
+
+Package: quota-manager
+Architecture: all
+Version: 0.6.6
+Priority: optional
+Section: oldlibs
+Maintainer: Youssef Alkhodary <youssef.alkhodary@users.noreply.github.com>
+Depends: netrex (>= 0.6.6)
+Filename: pool/main/q/quota-manager/quota-manager_0.6.6_all.deb
+Size: 672
+MD5sum: aeaf6a72e8a2d32d95c7486547ab090b
+SHA1: 805b48a5661297dacac9ae6d28a196c3db99206f
+SHA256: 9460bef89bb2443a3d5cd6de377b62eedeebd34c4ee8188bb0669812d289ed64
+SHA512: ad15527a53e97234197d3f5661df45f764efb256f9ee1ba4ad25a76f68834c80ec7dfd76514dc2558790dc2089b910e6fad3f5e0cff9bfeb2e21fe1691adcea1
 Homepage: https://github.com/UserJoo9/Netrex
 Description: transitional package - Quota Manager is now Netrex
  This empty package only exists so that existing installs of quota-manager
