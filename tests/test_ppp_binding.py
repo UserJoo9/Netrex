@@ -93,3 +93,10 @@ def test_hardening_rewrites_the_unit_and_reloads_without_restarting(tmp_path):
                                     service_path=service) is False
     assert ensure_service_hardening(wan_interface="eno1", run=runner,
                                     service_path=tmp_path / "missing") is False
+
+
+def test_harden_slows_the_old_five_second_redial():
+    from quota.ppp_binding import harden_service_text
+    old = "[Unit]\nDescription=x\n\n[Service]\nRestart=always\nRestartSec=5\nExecStart=/usr/sbin/pppd call quota-wan nodetach\n"
+    new = harden_service_text(old, "eth1")
+    assert "RestartSec=30" in new and "RestartSec=5\n" not in new

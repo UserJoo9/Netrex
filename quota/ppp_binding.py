@@ -130,6 +130,9 @@ def harden_service_text(text: str, interface: str) -> str:
         return text
     if "StartLimitIntervalSec" not in text:
         text = text.replace("[Unit]\n", "[Unit]\nStartLimitIntervalSec=0\n", 1)
+    # Older units retried a failed dial every 5 s, which some ISPs treat as a
+    # flood and ignore; slow it down (the running session is not restarted).
+    text = text.replace("\nRestartSec=5\n", "\nRestartSec=30\n", 1)
     if "SuccessExitStatus" not in text:
         text = text.replace("[Service]\n", "[Service]\nSuccessExitStatus=5\n", 1)
     if "ip link set dev" not in text and _IFACE.fullmatch(interface):

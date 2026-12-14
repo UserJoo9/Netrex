@@ -8,6 +8,12 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Fixed
+- **WAN (PPPoE) after a restart:** when the line does not answer, the box now retries every 30 seconds instead of every 5, so providers that ignore a flood of attempts answer again. Existing installs pick this up automatically.
+- **Switching modes:** the switch no longer fails with "interface does not carry ..." when the network manager re-applies the card's addresses a moment late; it waits and re-adds them.
+- **"Test PPPoE connection":** the result (passed, failed or still running, with a spinner) now shows right under the button instead of only at the top of the card, and an unsaved edit no longer hides it.
+- **Internet page:** the spinner and scrollbar no longer flicker when the live data refresh changes nothing on the page.
+
 ## [0.6.6] — 2026-12-13
 
 > **⚠️ تحذير / WARNING — 0.6.5**

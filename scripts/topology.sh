@@ -155,6 +155,17 @@ _ip_add() { local cidr="${2:-$LAN_CIDR}"
             ip addr show "$LAN_IF" 2>/dev/null | grep -q "inet $1/" \
             || ip addr add "$1/$cidr" dev "$LAN_IF" >/dev/null 2>&1 || true; }
 
+# NetworkManager re-applies the profile in the background after `nmcli con up`
+# and can strip an address we added a moment ago. Wait for the address, adding
+# it back when it vanished, before declaring the switch failed.
+_wait_addr() { local want="$1" cidr="${2:-$LAN_CIDR}" i
+               for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+                   _ip_add "$want" "$cidr"
+                   ip addr show "$LAN_IF" 2>/dev/null | grep -q "inet $want/" && return 0
+                   sleep 1
+               done
+               return 1; }
+
 _nic_wan() {
     log "NIC $LAN_IF -> client subnet $CLIENT_IP/$CLIENT_CIDR + router-admin alias $LAN_IP/$LAN_CIDR"
     _nic_apply "$CLIENT_IP/$CLIENT_CIDR" "" "" "$LAN_IP/$LAN_CIDR"
@@ -168,7 +179,7 @@ _nic_wan() {
     # cannot reach the internet through the box.
     [ -n "$LAN_IP" ] && _ip_add "$LAN_IP"
     _validate_lan "$CLIENT_IP/$CLIENT_CIDR"
-    ip addr show "$LAN_IF" 2>/dev/null | grep -q "inet $CLIENT_IP/" \
+    _wait_addr "$CLIENT_IP" "$CLIENT_CIDR" \
         || die "interface $LAN_IF does not carry $CLIENT_IP — WAN mode is dead without it"
 }
 
@@ -180,10 +191,10 @@ _nic_lan() {
     [ -n "$WAN_GATEWAY" ] || die "WAN_GATEWAY not set (the app passes it)"
     ip route replace default via "$WAN_GATEWAY" dev "$LAN_IF" \
         || die "could not set the default route via $WAN_GATEWAY on $LAN_IF — is the router reachable and is $LAN_IP on that card?"
-    for expect in "$LAN_IP" "$CLIENT_IP"; do
-        ip addr show "$LAN_IF" 2>/dev/null | grep -q "inet $expect/" \
-            || die "interface $LAN_IF does not carry $expect — LAN mode is dead without it"
-    done
+    _wait_addr "$LAN_IP" "$LAN_CIDR" \
+        || die "interface $LAN_IF does not carry $LAN_IP — LAN mode is dead without it"
+    _wait_addr "$CLIENT_IP" "$CLIENT_CIDR" \
+        || die "interface $LAN_IF does not carry $CLIENT_IP — LAN mode is dead without it"
     _validate_lan "$CLIENT_IP/$CLIENT_CIDR"
 }
 
@@ -460,7 +471,10 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 Restart=always
-RestartSec=5
+# 30 s, not 5: a failed discovery retried every few seconds keeps some ISP
+# BRAS boxes in their cool-down, so a box restarted without a clean PPPoE
+# hang-up (VM restart, power cut) never got an answer. Slow, steady retries do.
+RestartSec=30
 # pppd exits with 5 when systemctl stop sends it SIGTERM (systemd prints that as
 # "status=5/NOTINSTALLED"): a normal stop, not a failure.
 SuccessExitStatus=5

@@ -948,7 +948,10 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 Restart=always
-RestartSec=5
+# 30 s, not 5: a failed discovery retried every few seconds keeps some ISP
+# BRAS boxes in their cool-down, so a box restarted without a clean PPPoE
+# hang-up (VM restart, power cut) never got an answer. Slow, steady retries do.
+RestartSec=30
 # pppd exits with 5 when systemctl stop sends it SIGTERM (systemd prints that as
 # "status=5/NOTINSTALLED"): a normal stop, not a failure.
 SuccessExitStatus=5

@@ -169,7 +169,7 @@ export default function wanCard(ctx) {
   const nothingToApply = !dirty && on === desired && !wanBroken;
   const diag = desired && live && !dirty && w.ppp_diag && w.ppp_diag.code && w.ppp_diag.code !== "ok" ? w.ppp_diag : null;
   const bindingText = (bindingMismatch ? t("wan.lan.mismatch") : t("wan.lan.degraded.message")) + (binding.reason ? "\n" + binding.reason : "") + (s.repairError ? "\n" + s.repairError : "");
-  const st = lineStatus({ p: s.prog, applying: s.applying, testing: s.testing, msg: s.msg, applyError: s.applyError, dirty, restarting, diag, bindingBad, bindingText, desired, live, linkUp, internet });
+  const st = lineStatus({ p: s.prog, applying: s.applying, testing: false, msg: null, applyError: s.applyError, dirty, restarting, diag, bindingBad, bindingText, desired, live, linkUp, internet });
 
   // The ONE primary action for the situation: apply a change, reconnect a broken WAN line, or repair a bad LAN binding.
   const target = on ? "wan" : "lan";
@@ -207,8 +207,15 @@ export default function wanCard(ctx) {
         field(t("wan.user"), h("input", { class: "input ltr", value: s.user, placeholder: "user@isp", spellcheck: "false", autocomplete: "username", oninput: (e) => { s.user = e.target.value; s.dirty = true; } })),
         field(t("wan.pass"), h("input", { class: "input ltr", type: "password", value: s.pass, autocomplete: "new-password", placeholder: s.hasPass ? t("wan.pass.stored") : t("wan.pass.enter"), oninput: (e) => { s.pass = e.target.value; s.dirty = true; } }))),
       field(t("wan.if"), h("input", { class: "input ltr", value: s.wanIf, placeholder: "eth1", spellcheck: "false", oninput: (e) => { s.wanIf = e.target.value; s.dirty = true; } }), t("wan.if.h")),
-      h("div", {}, h("button", { type: "button", class: "btn ghost sm", disabled: s.testing || working, onclick: runTest }, s.testing ? t("wan.t.running") : t("wan.t.btn")),
-        h("span", { class: "sub", style: { "margin-inline-start": "10px" } }, t("wan.t.h")))) : null,
+      h("div", {}, h("button", { type: "button", class: "btn ghost sm", disabled: s.testing || working, "aria-busy": String(s.testing), onclick: runTest }, s.testing ? spin() : null, s.testing ? " " + t("wan.t.running") : t("wan.t.btn")),
+        h("span", { class: "sub", style: { "margin-inline-start": "10px" } }, t("wan.t.h"))),
+      // The test result lives RIGHT HERE (not only in the status box at the top of the card, which is off-screen
+      // and which an unapplied edit used to replace), so pressing the button always visibly ends in pass or fail.
+      s.testing ? h("div", { class: "banner info", role: "status", "aria-live": "polite" }, h("div", { style: { display: "flex", gap: "8px", "align-items": "center" } }, spin(), h("b", {}, t("ln.s.testing"))))
+        : s.msg ? h("div", { class: "banner " + (s.msg.ok ? "info" : s.msg.ok === false ? "warn" : "info"), role: s.msg.ok === false ? "alert" : "status", "aria-live": "polite" },
+          h("b", {}, s.msg.ok ? t("ln.s.testok") : s.msg.ok === false ? t("ln.s.testbad") : t("wan.t.second")),
+          h("pre", { class: "wan-msg " + (s.msg.ok ? "ok" : s.msg.ok === false ? "bad" : ""), style: { "margin-top": "8px" } }, s.msg.text),
+          s.msg.raw ? h("details", {}, h("summary", { class: "sub" }, t("wan.t.details")), h("pre", { class: "wan-msg" }, s.msg.raw)) : null) : null) : null,
     h("div", { class: "fa", style: { "margin-top": "14px" } }, action, cancel),
     confirmHint || (nothingToApply && !onlyRepair ? h("p", { class: "sub" }, t("ln.info.nochange")) : null),
     ...ipBlock,

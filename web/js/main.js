@@ -155,7 +155,10 @@ function sidebar(s) {
 async function logout() { try { await api.post("/api/logout"); } catch { /* ignore */ } if (stopLive) stopLive(); stopLive = null; store.set({ authed: false, dashboard: null, live: false }); }
 
 let lastRoute = null;
-function renderShell() {
+// Keep every spinner turning smoothly across rebuilds: the animation phase follows the clock instead of restarting at 0
+// each time the page is redrawn (a restart looked like the spinner "trembling").
+function syncSpinners() { const d = -(Date.now() % 800); document.querySelectorAll(".spin").forEach((el) => { el.style.animationDelay = d + "ms"; }); }
+function renderShell(soft) {
   const s = store.get();
   const route = ROUTES.find((r) => r.id === s.route);
   const ctx = { dashboard: s.dashboard, live: s.live, getDashboard: () => store.get().dashboard, refresh, rerender, touch: () => store.set({}) };
@@ -165,7 +168,7 @@ function renderShell() {
   const du = s.dashboard;
   const sub = route.id === "people" ? (du ? `${num(du.users.filter((u) => !u.protected).length, 0)} ${t("sub.people")}` : "") : t(({ overview: "sub.overview", system: "sub.system", vpn: "sub.vpn", quota: "sub.quota", network: "sub.network", internet: "sub.internet", security: "sub.security", insights: "sub.insights", share: "sub.share", migration: "sub.migration" })[route.id] || "");
   const setLangTo = (l) => { setPref("lang", l); rerender(true); };
-  mount(document.getElementById("root"), h("div", { class: "shell" + (s.navOpen ? " nav-open" : "") + (getPrefs().rail ? " rail" : "") },
+  const shell = h("div", { class: "shell" + (s.navOpen ? " nav-open" : "") + (getPrefs().rail ? " rail" : "") },
     sidebar(s), h("div", { class: "nav-scrim", onclick: () => store.set({ navOpen: false }) }),
     h("main", { class: "main", id: "content" },
       h("header", { class: "top" },
@@ -177,7 +180,13 @@ function renderShell() {
             h("button", { type: "button", class: lang === "en" ? "on" : "", "aria-pressed": String(lang === "en"), onclick: () => setLangTo("en") }, "EN")),
           h("button", { type: "button", class: "icon-btn", "aria-label": t(privacyHidden() ? "common.priv.show" : "common.priv.hide"), title: t(privacyHidden() ? "common.priv.show" : "common.priv.hide"), "aria-pressed": String(!privacyHidden()), onclick: () => { setPrivacyHidden(!privacyHidden()); rerender(); } }, icon(privacyHidden() ? "eyeoff" : "eye")),
           h("button", { type: "button", class: "icon-btn", "aria-label": t("common.theme"), title: t("common.theme"), onclick: () => { setPref("theme", dark ? "light" : "dark"); rerender(true); } }, icon(dark ? "sun" : "moon")))),
-      updateBanner(ctx), page)));
+      updateBanner(ctx), page));
+  const root = document.getElementById("root");
+  // A live snapshot that changes nothing on this page redraws identical markup: leave the DOM alone, so nothing
+  // blinks, no scrollbar flickers and a running spinner is not recreated.
+  if (soft && s.route === "internet" && root.firstElementChild && root.childElementCount === 1 && root.firstElementChild.outerHTML === shell.outerHTML) { syncSpinners(); return; }
+  mount(root, shell);
+  syncSpinners();
 }
 function rerender(full) { if (full) { setLang(getPrefs().lang); document.title = "Netrex"; } if (store.get().authed) renderShell(); else renderLogin(); }
 
@@ -193,7 +202,7 @@ function drawChanged(prev, s) {
   // never rebuild under someone's cursor - but the very first draw after signing in must happen
   // even when a first-run dialog already holds focus, otherwise the login card stays underneath.
   if (typing && document.querySelector(".shell")) { refreshDrawer(); return; }
-  renderShell();
+  renderShell(true);
   window.scrollTo(0, sc);
   refreshDrawer();
 }

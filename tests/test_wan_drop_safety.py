@@ -97,10 +97,10 @@ def test_changed_password_redials_with_stop_settle_start(tmp_path):
 def test_unit_only_change_does_not_drop_the_session(tmp_path):
     _run_setup(tmp_path, user="u@isp", password="pw", active=False)
     unit = tmp_path / "etc/systemd/system/quota-wan-ppp.service"
-    unit.write_text(unit.read_text().replace("RestartSec=5", "RestartSec=9"))
+    unit.write_text(unit.read_text().replace("RestartSec=30", "RestartSec=9"))
     calls = _run_setup(tmp_path, user="u@isp", password="pw", active=True)
     assert _dial_calls(calls) == []
-    assert "RestartSec=5" in unit.read_text()
+    assert "RestartSec=30" in unit.read_text()
 
 
 def test_missing_password_keeps_the_saved_secret(tmp_path):
