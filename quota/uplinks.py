@@ -24,9 +24,13 @@ a silent no-op (issue #127). The preference sits after the VPN-share divert
 rule (pref 1000, table 200), so VPN-shared clients still enter the tunnel
 first and the tunnel's own egress rides whichever line is active. Removing
 the rule + flushing the table restores the primary exactly; disabling the
-feature leaves nothing behind, and a gateway without a backup configured
-never runs any of this. NAT needs no change: the client masquerade is not
-tied to an output interface.
+feature leaves nothing of ours behind. Cleanup is strictly limited to what
+Netrex can prove it created — the pref-2000 rule pointing at table 201,
+table 201 itself, and a legacy (<=0.6.6) metric-5 default on the configured
+backup interface — so foreign routes/rules that merely share a metric or a
+preference are never touched, and a gateway without a backup configured
+never has any route removed. NAT needs no change: the client masquerade is
+not tied to an output interface.
 
 Failover only (no load balancing).
 
@@ -226,10 +230,23 @@ class UplinkMonitor:
         rows = parse_default_routes(out) if code == 0 else []
         return rows[0] if rows else None
 
-    def _legacy_routes(self, routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Metric-5 defaults left by <=0.6.6, on ANY device (issue #127:
-        cleanup must not only look at the currently configured backup)."""
-        return [r for r in routes if r["metric"] == FAILOVER_METRIC]
+    def _legacy_routes(self, routes: list[dict[str, Any]],
+                       backup: str) -> list[dict[str, Any]]:
+        """Metric-5 defaults Netrex itself left behind (<=0.6.6 failover).
+
+        Proof of ownership is the device: <=0.6.6 only ever installed its
+        metric-5 default on the configured backup interface, so only a
+        metric-5 default on the *currently configured* backup interface is
+        ours to adopt or remove. A metric-5 default on any other device
+        (an admin's or NetworkManager's static route, e.g. on the LAN
+        card) is foreign and must never be touched — least of all on
+        gateways that never enabled failover (PR #131 review). With no
+        backup configured there is nothing we can prove, so nothing is
+        returned."""
+        if not backup:
+            return []
+        return [r for r in routes
+                if r["metric"] == FAILOVER_METRIC and r["dev"] == backup]
 
     def _backup_gateway(self, cfg: dict[str, Any], routes: list[dict[str, Any]]) -> str:
         if cfg["backup_gateway"]:
@@ -264,10 +281,14 @@ class UplinkMonitor:
                 return f"could not switch to the backup line: {(out or '').strip()}"
         return ""
 
-    def _teardown(self, routes: list[dict[str, Any]]) -> str:
-        """Remove rule + table + any legacy metric-5 route, whatever device
-        they point at. '' when the kernel is clean, else an error (the
-        caller keeps its state and retries next cycle)."""
+    def _teardown(self, routes: list[dict[str, Any]], backup: str = "") -> str:
+        """Remove only what Netrex can prove it created: the pref-2000 rule
+        when it points at our table 201 (the ``lookup`` in the delete makes
+        the kernel match both, so a foreign rule that merely shares the
+        preference is left alone), table 201 itself, and a legacy metric-5
+        default on the configured backup interface (see ``_legacy_routes``).
+        '' when the kernel is clean, else an error (the caller keeps its
+        state and retries next cycle)."""
         err = ""
         for _ in range(4):                      # in case duplicates piled up
             if not self._rule_present():
@@ -281,7 +302,7 @@ class UplinkMonitor:
             code, out = self.run(["ip", "route", "flush", "table", str(FAILOVER_TABLE)])
             if code != 0:
                 err = f"could not clear the backup routing table: {(out or '').strip()}"
-        for r in self._legacy_routes(routes):
+        for r in self._legacy_routes(routes, backup):
             args = ["default"] + (["via", r["via"]] if r["via"] else []) + \
                    ["dev", r["dev"], "metric", str(FAILOVER_METRIC)]
             code, out = self.run(["ip", "route", "del"] + args)
@@ -313,9 +334,11 @@ class UplinkMonitor:
         backup = cfg.get("backup_interface", "")
         routes = self._routes()
         if not cfg.get("enabled") or not backup:
-            # disabled (or backup cleared): leave nothing behind, even if
-            # the failover state points at a device no longer configured.
-            err = self._teardown(routes)
+            # Disabled (or backup cleared): remove our rule/table, and a
+            # legacy route only if the saved config still names the backup
+            # interface it sits on. With no backup configured we can prove
+            # nothing, so foreign routes are never touched (PR #131 review).
+            err = self._teardown(routes, backup)
             self.error = err
             if not err:
                 self.active, self.fails, self.ok_since = "primary", 0, None
@@ -327,7 +350,7 @@ class UplinkMonitor:
         # matches the configured backup line.
         rule = self._rule_present()
         table_default = self._table_default() if rule else None
-        legacy = self._legacy_routes(routes)
+        legacy = self._legacy_routes(routes, backup)
         if rule and table_default and table_default["dev"] == backup:
             self.active = "backup"            # restart/reload mid-failover
         elif rule or legacy:
@@ -335,20 +358,20 @@ class UplinkMonitor:
             # switch to a backup device that is no longer configured, or a
             # legacy metric-5 route: migrate a live legacy switch to policy
             # routing, otherwise tear the stale state down.
-            live_legacy = [r for r in legacy if r["dev"] == backup and r["via"]]
+            live_legacy = [r for r in legacy if r["via"]]
             if not rule and live_legacy and (self.active == "backup"
                                              or not self._seen_primary):
                 # A live switch made by <=0.6.6 (or adopted after a
                 # restart): migrate it to policy routing in place.
                 err = self._switch_to_backup(live_legacy[0]["via"], backup)
                 if not err:
-                    err = self._teardown_legacy(routes)
+                    err = self._teardown_legacy(routes, backup)
                 self.error = err
                 if err:
                     return events
                 self.active = "backup"
             else:
-                err = self._teardown(routes)
+                err = self._teardown(routes, backup)
                 self.error = err
                 if err:
                     return events
@@ -407,7 +430,7 @@ class UplinkMonitor:
         if not b_ok and p_ok:
             # Backup died while the primary is already answering: go back
             # now instead of blackholing for the whole failback delay.
-            err = self._teardown(routes)
+            err = self._teardown(routes, backup)
             if err:
                 self.error = err
                 return events
@@ -423,7 +446,7 @@ class UplinkMonitor:
             self.ok_since = now
         if now - self.ok_since < cfg["failback_delay_s"]:
             return events
-        err = self._teardown(routes)
+        err = self._teardown(routes, backup)
         if err:
             self.error = err
             return events
@@ -432,9 +455,9 @@ class UplinkMonitor:
                           f"{backup}. Open connections reset once.", "info", now_iso, change=True)
         return events
 
-    def _teardown_legacy(self, routes: list[dict[str, Any]]) -> str:
+    def _teardown_legacy(self, routes: list[dict[str, Any]], backup: str) -> str:
         err = ""
-        for r in self._legacy_routes(routes):
+        for r in self._legacy_routes(routes, backup):
             args = ["default"] + (["via", r["via"]] if r["via"] else []) + \
                    ["dev", r["dev"], "metric", str(FAILOVER_METRIC)]
             code, out = self.run(["ip", "route", "del"] + args)

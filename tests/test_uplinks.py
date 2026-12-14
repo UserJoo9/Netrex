@@ -296,6 +296,81 @@ def test_legacy_metric5_switch_is_adopted_and_migrated():
     assert not any("metric 5" in r for r in h.routes)             # legacy gone
 
 
+FOREIGN_OTHER_CARD = "default via 192.168.9.1 dev eth2 metric 5"
+FOREIGN_LAN_CARD = "default via 10.0.0.254 dev eth0 metric 5"
+
+
+@pytest.mark.parametrize("foreign", [FOREIGN_OTHER_CARD, FOREIGN_LAN_CARD])
+@pytest.mark.parametrize("cfg", [up.normalize({}),
+                                 up.normalize({"enabled": False,
+                                               "backup_interface": "eth1"})])
+def test_foreign_metric5_route_untouched_when_disabled(foreign, cfg):
+    """PR #131 review: cleanup must never delete a metric-5 default Netrex
+    did not create — not on another card, not on the LAN card, and not on
+    gateways that never enabled failover."""
+    h = Host()
+    h.routes.append(foreign)
+    m = h.mon()
+    for _ in range(3):
+        assert m.check_once(cfg, "") == []
+    assert foreign in h.routes
+    assert not any(c[:3] == ["ip", "route", "del"] for c in h.cmds)
+
+
+@pytest.mark.parametrize("foreign", [FOREIGN_OTHER_CARD, FOREIGN_LAN_CARD])
+def test_foreign_metric5_route_untouched_while_enabled(foreign):
+    """Same, through a full failover + failback cycle with failover on."""
+    h, cfg = Host(), _cfg()
+    h.routes.append(foreign)
+    m = h.mon()
+    _tick(h, m, cfg)
+    h.up["eth0"] = False
+    for _ in range(3):
+        _tick(h, m, cfg)
+    assert m.active == "backup" and h.effective_default_dev() == "eth1"
+    h.up["eth0"] = True
+    for _ in range(7):
+        _tick(h, m, cfg)
+    assert m.active == "primary" and h.rules == [] and h.table == []
+    assert foreign in h.routes
+    assert not any(c[:3] == ["ip", "route", "del"] for c in h.cmds)
+
+
+def test_own_legacy_route_cleaned_on_disable():
+    """A <=0.6.6 metric-5 default on the configured backup interface is
+    ours: disabling failover (config still names the backup) removes it."""
+    h = Host()
+    h.routes.append("default via 192.168.8.1 dev eth1 metric 5")
+    m = h.mon()
+    m.check_once(up.normalize({"enabled": False, "backup_interface": "eth1"}), "")
+    assert not any("metric 5" in r for r in h.routes)
+
+
+def test_legacy_route_left_when_backup_no_longer_configured():
+    """Once the config no longer names that backup interface we cannot
+    prove the route is ours, so it stays (migration/cleanup only when the
+    configured backup interface matches)."""
+    h = Host()
+    h.routes.append("default via 192.168.8.1 dev eth1 metric 5")
+    m = h.mon()
+    m.check_once(up.normalize({"enabled": False, "backup_interface": "eth2"}), "")
+    assert any("metric 5" in r for r in h.routes)
+
+
+def test_foreign_rule_at_our_pref_untouched_own_rule_removed():
+    """`ip rule del pref 2000` only ever removes the rule pointing at our
+    table 201; a foreign rule sharing the preference stays."""
+    h = Host()
+    h.rules.append((up.FAILOVER_RULE_PREF, "100"))            # foreign
+    m = h.mon()
+    m.check_once(up.normalize({}), "")
+    assert h.rules == [(up.FAILOVER_RULE_PREF, "100")]
+    h.rules.append((up.FAILOVER_RULE_PREF, str(up.FAILOVER_TABLE)))   # ours
+    h.table.append("default via 192.168.8.1 dev eth1")
+    m.check_once(up.normalize({}), "")
+    assert h.rules == [(up.FAILOVER_RULE_PREF, "100")] and h.table == []
+
+
 def test_lan_interface_rejected_as_either_line():
     with pytest.raises(ValueError, match="LAN interface"):
         up.normalize({"enabled": True, "backup_interface": "eth0"}, "eth0")
