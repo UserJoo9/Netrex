@@ -8,6 +8,9 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Added
+- **Speed priority per person.** In a person's settings you can now choose High, Normal, or Low. When the line is busy, High is served first, Normal keeps a fair share, and Low uses only the spare speed left over. When the line is not busy, everyone still gets their full speed. Priority never raises anyone's speed limits, and leaving everyone on Normal (the default) changes nothing at all.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.
