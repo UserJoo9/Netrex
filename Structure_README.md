@@ -658,6 +658,30 @@ device state  = resolve_device_state(u, dev):
 The cut is **resolved at render/enforcement time** (`service.resolve_device_state`),
 never written to device rows — so a user-level admin cut is lossless and
 clearing it restores all devices. A per-device `bypass` keeps one device online
+
+### Device identity, merge and archiving (`quota/identity.py`)
+
+Private-MAC rotation fragments one physical device into several `devices`
+rows. Identity hints are learned, never admin-typed: `devices.hostname`
+(DHCP lease hostname, stored by `run.py._persist_lease` via
+`db.touch_device_seen`), `devices.mdns_name` (mDNS instance label from a
+throttled 5-minute PTR query round in `run.py._maybe_identity_tick`,
+stdlib wire parsing in `identity.parse_mdns_response`), plus
+`devices.last_seen`. `identity.merge_suggestions` pairs rows sharing a
+normalized name (generic names like "android"/"iphone" carry no signal);
+merging is **admin-confirmed only** (`POST /api/devices/{id}/merge` →
+`db.merge_devices`): usage/LAN/free/DNS-history rows move to the survivor
+summed per day, events/vouchers/VPN-routing/domain-rules repoint, the
+duplicate MAC lands in `device_aliases`, and an emptied non-protected
+person shell is removed. Alias MACs resolve to the survivor everywhere
+the MAC is an enforcement/accounting key: `_persist_lease` (no
+re-register, no re-alert), `service.snapshot_state` (mirrored entry), and
+both counter drains in `run.py` (charged to the survivor).
+`devices.archived` hides long-offline rows from the people list
+(`identity` setting `archive_offline_days`, default 30, 0 = off; leased
+devices and the gateway are never archived, a returning device
+un-archives on its next lease). Archiving is display-only: accounting,
+allowances and enforcement are untouched.
 despite its user's quota block; an explicit per-device admin cut always wins
 (precedence above). The operator **MAC whitelist/blacklist** (`/api/mac-lists`,
 see the API table) rides the same resolver: a blacklisted MAC is always cut

@@ -205,6 +205,10 @@ export default function overview(ctx) {
       h("button", { class: "btn primary sm", onclick: act(() => actions.approveGuest(u.id)) }, t("dr.approve")),
       h("button", { class: "btn ghost sm", onclick: act(() => actions.rejectGuest(u.id)) }, t("dr.reject"))], { href: "#/people", label: "feed.open.people" }));
   for (const r of d.rogue || []) feed.push(fi("warn", "alert", t("feed.rogue"), [iso(r.mac || ""), r.ip ? iso(r.ip) : "", r.vendor || ""].filter(Boolean).join(" · "), null, { href: "#/people", focus: "rogue:" + (r.mac || ""), label: "feed.open.people" }));
+  // Unknown/unassigned devices (onboarding lock): one clickable card each,
+  // landing on the person row in People where the admin assigns or merges.
+  for (const u of users.filter((x) => x.quota_mode === "disabled" && !x.guest && !x.protected))
+    feed.push(fi("warn", "alert", t("feed.unassigned"), whoIs(u), null, { href: "#/people", focus: "user:" + u.id, label: "feed.open.people" }));
   if (d.security?.default_password) feed.push(fi("warn", "lock", t("feed.defpw"), t("feed.defpw.sub"), null, { href: "#/system", tab: "account" }));
   if ((d.security?.attack_new || 0) > 5)
     feed.push(fi("danger", "shield", t("feed.attack"), `${num(d.security.attack_new, 0)} ${t("feed.attack.sub")}`, [
@@ -218,7 +222,7 @@ export default function overview(ctx) {
         const st = userStatus(u), online = (u.devices || []).filter((x) => x.connected).length;
         return h("button", { type: "button", class: "crow", onclick: () => open(u) }, avatar(u.name, u.id),
           h("div", { class: "c-name" }, u.name, h("span", {}, `${num((u.devices || []).length, 0)} ${t("pp.devs")} · ${num(online, 0)} ${t("pp.on")}`)),
-          h("div", { class: "c-use" }, h("div", { class: "c-num" }, h("b", {}, `${num(u.used_gb)} ${t("common.gb")}`), h("span", {}, u.allowance_gb > 0 ? `${num(u.percent, 0)}%` : t("pp.unlimited"))), bar(u.allowance_gb > 0 ? u.percent : 0)),
+          h("div", { class: "c-use" }, h("div", { class: "c-num" }, h("b", {}, `${num(u.used_gb)} ${t("common.gb")}`), h("span", {}, u.exempt_quota ? t("pp.unlimited") : u.quota_mode === "disabled" ? t("pp.st.unassigned") : u.allowance_gb > 0 ? `${num(u.percent, 0)}%` : `${t("ov.of")} ${num(u.allowance_gb)}`)), bar(u.allowance_gb > 0 ? u.percent : 0)),
           chip(st.cls.replace("chip", "").trim(), st.text));
       })) : h("div", { class: "empty" }, t("ov.nousers"))),
     h("section", { class: "card c5" },

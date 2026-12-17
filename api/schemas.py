@@ -219,6 +219,22 @@ class AlertTestRequest(BaseModel):
     webhook_url: str = ""
 
 
+class IdentitySettingsUpdate(BaseModel):
+    """Device-identity settings (validated by ``quota.identity.normalize_settings``)."""
+
+    archive_offline_days: int = 30
+
+
+class DeviceMergeRequest(BaseModel):
+    """Fold ``duplicate_id`` into the device in the path (admin-confirmed)."""
+
+    duplicate_id: int
+
+
+class DeviceArchiveRequest(BaseModel):
+    archived: bool = True
+
+
 class GuestVlanUpdate(BaseModel):
     """Guest VLAN settings (validated again by ``quota.guest_vlan.normalize``)."""
 

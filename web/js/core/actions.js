@@ -18,4 +18,6 @@ export const actions = {
   createDevice: (body) => api.post("/api/devices", body),
   topupUser: (id, extra_gb) => api.post(`/api/users/${id}/topup`, { extra_gb }),
   topupDevice: (id, extra_gb) => api.post(`/api/devices/${id}/topup`, { extra_gb }),
+  mergeDevice: (survivorId, duplicateId) => api.post(`/api/devices/${survivorId}/merge`, { duplicate_id: duplicateId }),
+  archiveDevice: (id, archived) => api.post(`/api/devices/${id}/archive`, { archived }),
 };

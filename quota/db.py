@@ -125,6 +125,20 @@ class Device:
     #: Daily-quota fixed share (GB) used when the owner's ``daily_split`` is
     #: 'fixed' (0 = this device has no individual daily cap).
     daily_share_gb: float = 0.0
+    #: Identity hints learned from the network (never admin-typed): the DHCP
+    #: hostname the device sent with its lease, and the mDNS instance name it
+    #: advertises. A phone rotating its private MAC reappears as a new row;
+    #: these stable names are what let the dashboard suggest "same device?"
+    #: (quota/identity.py) instead of fragmenting one device into many rows.
+    hostname: str = ""
+    mdns_name: str = ""
+    #: Last time the device held a lease / was seen (epoch). 0 = never
+    #: recorded (rows predating identity tracking). Drives offline archiving.
+    last_seen: float = 0.0
+    #: Archived = long-offline row hidden from the people list. Purely a
+    #: display state: accounting, quota and enforcement are untouched, and
+    #: the device un-archives itself the moment it takes a lease again.
+    archived: bool = False
 
 
 @dataclass
@@ -300,7 +314,22 @@ CREATE TABLE IF NOT EXISTS devices (
     dns_server       TEXT NOT NULL DEFAULT '',
     access_interface TEXT NOT NULL DEFAULT '',
     access_override  TEXT NOT NULL DEFAULT '',
-    vpn_bypass       INTEGER NOT NULL DEFAULT 0
+    vpn_bypass       INTEGER NOT NULL DEFAULT 0,
+    hostname         TEXT NOT NULL DEFAULT '',
+    mdns_name        TEXT NOT NULL DEFAULT '',
+    last_seen        REAL NOT NULL DEFAULT 0,
+    archived         INTEGER NOT NULL DEFAULT 0
+);
+
+-- MACs folded into a surviving device by an admin-confirmed merge
+-- (quota/identity.py). A merged-away MAC is usually the same physical
+-- device under a rotated private address: when it takes a lease again it
+-- must resolve to the survivor (same person, same allowance, usage charged
+-- to the survivor) instead of auto-registering as a brand-new unknown.
+CREATE TABLE IF NOT EXISTS device_aliases (
+    mac        TEXT PRIMARY KEY,
+    device_id  INTEGER NOT NULL,
+    created_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS leases (
@@ -766,6 +795,20 @@ class Database:
                 await self._conn.commit()
             except Exception:  # noqa: BLE001  (duplicate column on existing DBs)
                 pass
+        # Device identity: learned hostname / mDNS name, last-seen stamp and
+        # the archived flag (quota/identity.py). Additive; defaults keep every
+        # existing row exactly as it behaved. device_aliases is a new table
+        # created by the executescript above.
+        for col, decl in (("hostname", "TEXT NOT NULL DEFAULT ''"),
+                          ("mdns_name", "TEXT NOT NULL DEFAULT ''"),
+                          ("last_seen", "REAL NOT NULL DEFAULT 0"),
+                          ("archived", "INTEGER NOT NULL DEFAULT 0")):
+            try:
+                await self._conn.execute(
+                    f"ALTER TABLE devices ADD COLUMN {col} {decl}")
+                await self._conn.commit()
+            except Exception:  # noqa: BLE001  (duplicate column on existing DBs)
+                pass
         await self._migrate_domain_rules_scope_key()
         await self._migrate_static_leases_multi()
         await self._backfill_users()
@@ -1088,7 +1131,8 @@ class Database:
                    "user_id", "bypass", "vpn_bypass",
                    "limit_down_mbps", "limit_up_mbps",
                    "dns_server", "access_interface",
-                   "access_override", "daily_share_gb"}
+                   "access_override", "daily_share_gb",
+                   "hostname", "mdns_name", "last_seen", "archived"}
         sets, args = [], []
         for key, value in fields.items():
             if key in allowed:
@@ -1138,6 +1182,195 @@ class Database:
 
     async def set_device_state(self, device_id: int, state: str) -> None:
         await self.update_device(device_id, block_state=state)
+
+    # -- device identity (quota/identity.py) --------------------------------
+
+    async def touch_device_seen(self, mac: str, hostname: str = "",
+                                mdns_name: str = "",
+                                now: float | None = None) -> None:
+        """Record that ``mac`` is present now, learning its identity hints.
+
+        Only non-empty hints overwrite: a lease without a hostname must not
+        erase the name learned from an earlier lease. Presence also
+        un-archives: an archived row is by definition long-offline, so a
+        device holding a lease again belongs back in the people list.
+        Alias MACs (merged away) touch their survivor."""
+        mac = (mac or "").lower()
+        if not mac:
+            return
+        stamp = time.time() if now is None else now
+        # Called for every lease on every tick: skip the write when nothing
+        # would change (seen within the last minute, same hints, not
+        # archived) so the maintenance loop does not churn SQLite.
+        current = await self._fetch_one(
+            "SELECT hostname, mdns_name, last_seen, archived FROM devices "
+            "WHERE mac=?", (mac,))
+        if current is None:
+            current = await self._fetch_one(
+                "SELECT d.hostname, d.mdns_name, d.last_seen, d.archived "
+                "FROM device_aliases a JOIN devices d ON d.id = a.device_id "
+                "WHERE a.mac=?", (mac,))
+        if current is not None and not current["archived"] \
+                and stamp - float(current["last_seen"] or 0) < 60 \
+                and (not hostname or hostname == "*"
+                     or current["hostname"] == hostname.strip()[:128]) \
+                and (not mdns_name
+                     or current["mdns_name"] == mdns_name.strip()[:128]):
+            return
+        sets = ["last_seen=?", "archived=0"]
+        args: list[Any] = [stamp]
+        if hostname and hostname != "*":
+            sets.append("hostname=?")
+            args.append(hostname.strip()[:128])
+        if mdns_name:
+            sets.append("mdns_name=?")
+            args.append(mdns_name.strip()[:128])
+        args.append(mac)
+        cur = await self.conn.execute(
+            f"UPDATE devices SET {', '.join(sets)} WHERE mac=?", args)
+        if cur.rowcount == 0:
+            row = await self._fetch_one(
+                "SELECT device_id FROM device_aliases WHERE mac=?", (mac,))
+            if row is not None:
+                args[-1] = row["device_id"]
+                await self.conn.execute(
+                    f"UPDATE devices SET {', '.join(sets)} WHERE id=?", args)
+        await self.conn.commit()
+
+    async def list_device_aliases(self) -> dict[str, int]:
+        """Merged-away MAC -> surviving device id."""
+        rows = await self.conn.execute_fetchall(
+            "SELECT mac, device_id FROM device_aliases")
+        return {r["mac"]: r["device_id"] for r in rows}
+
+    async def resolve_alias(self, mac: str) -> Device | None:
+        """The surviving device a merged-away MAC belongs to, if any."""
+        row = await self._fetch_one(
+            "SELECT d.* FROM device_aliases a JOIN devices d "
+            "ON d.id = a.device_id WHERE a.mac=?", ((mac or "").lower(),))
+        return _row_to_device(row) if row else None
+
+    async def merge_devices(self, survivor_id: int,
+                            duplicate_id: int) -> dict[str, Any]:
+        """Fold ``duplicate_id`` into ``survivor_id`` (admin-confirmed only).
+
+        Usage history MOVES (summed per day) — never deleted, never handed
+        back to the bundle: the bytes left the ISP package when they were
+        used, whichever MAC the device wore at the time. The duplicate's
+        MAC becomes an alias of the survivor, so the physical device
+        returning under that address resolves to the survivor instead of
+        registering as a new unknown. If the duplicate's person is left
+        with no devices (and is not the protected Gateway account), the
+        empty person shell is removed too."""
+        if survivor_id == duplicate_id:
+            raise ValueError("a device cannot be merged into itself")
+        survivor = await self.get_device(device_id=survivor_id)
+        duplicate = await self.get_device(device_id=duplicate_id)
+        if survivor is None or duplicate is None:
+            raise ValueError("device not found")
+        if GATEWAY_MAC in (survivor.mac, duplicate.mac):
+            raise ValueError("the gateway device cannot be merged")
+        conn = self.conn
+        try:
+            for table in ("usage_daily", "lan_usage_daily", "free_usage"):
+                await conn.execute(
+                    f"INSERT INTO {table} (device_id, date, up_bytes, down_bytes) "
+                    f"SELECT ?, date, up_bytes, down_bytes FROM {table} "
+                    "WHERE device_id=? "
+                    "ON CONFLICT(device_id, date) DO UPDATE SET "
+                    "up_bytes=up_bytes+excluded.up_bytes, "
+                    "down_bytes=down_bytes+excluded.down_bytes",
+                    (survivor_id, duplicate_id))
+                await conn.execute(
+                    f"DELETE FROM {table} WHERE device_id=?", (duplicate_id,))
+            await conn.execute(
+                "INSERT INTO dns_history (device_id, bucket_minute, domain, count) "
+                "SELECT ?, bucket_minute, domain, count FROM dns_history "
+                "WHERE device_id=? "
+                "ON CONFLICT(device_id, bucket_minute, domain) DO UPDATE SET "
+                "count=count+excluded.count",
+                (survivor_id, duplicate_id))
+            await conn.execute(
+                "DELETE FROM dns_history WHERE device_id=?", (duplicate_id,))
+            await conn.execute(
+                "UPDATE events SET device_id=? WHERE device_id=?",
+                (survivor_id, duplicate_id))
+            await conn.execute(
+                "UPDATE guest_vouchers SET used_device_id=? "
+                "WHERE used_device_id=?", (survivor_id, duplicate_id))
+            await conn.execute(
+                "UPDATE OR IGNORE vpn_routing SET target_id=? "
+                "WHERE target_type='device' AND target_id=?",
+                (survivor_id, duplicate_id))
+            await conn.execute(
+                "DELETE FROM vpn_routing WHERE target_type='device' "
+                "AND target_id=?", (duplicate_id,))
+            await conn.execute(
+                "UPDATE OR IGNORE domain_rules SET scope_id=? "
+                "WHERE scope=? AND scope_id=?",
+                (survivor_id, DNS_SCOPE_DEVICE, duplicate_id))
+            await conn.execute(
+                "DELETE FROM domain_rules WHERE scope=? AND scope_id=?",
+                (DNS_SCOPE_DEVICE, duplicate_id))
+            # The duplicate's usage moved, so it must not ALSO count via
+            # removed_devices; and its MAC now aliases to the survivor.
+            await conn.execute(
+                "DELETE FROM removed_devices WHERE device_id=?",
+                (duplicate_id,))
+            await conn.execute(
+                "UPDATE device_aliases SET device_id=? WHERE device_id=?",
+                (survivor_id, duplicate_id))
+            await conn.execute(
+                "INSERT OR REPLACE INTO device_aliases "
+                "(mac, device_id, created_at) VALUES (?, ?, ?)",
+                (duplicate.mac.lower(), survivor_id, time.time()))
+            await conn.execute(
+                "UPDATE devices SET name=CASE WHEN name='' THEN ? ELSE name END, "
+                "hostname=CASE WHEN hostname='' THEN ? ELSE hostname END, "
+                "mdns_name=CASE WHEN mdns_name='' THEN ? ELSE mdns_name END, "
+                "last_seen=MAX(last_seen, ?), archived=? WHERE id=?",
+                (duplicate.name, duplicate.hostname, duplicate.mdns_name,
+                 duplicate.last_seen,
+                 int(survivor.archived and duplicate.archived), survivor_id))
+            await conn.execute(
+                "DELETE FROM devices WHERE id=?", (duplicate_id,))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        removed_user_id = None
+        dup_user_id = duplicate.user_id
+        if dup_user_id and dup_user_id != survivor.user_id:
+            remaining = await self.list_devices(user_id=dup_user_id)
+            owner = await self.get_user(dup_user_id)
+            if not remaining and owner is not None and not owner.protected:
+                await self.delete_user(dup_user_id)
+                removed_user_id = dup_user_id
+        return {"survivor_id": survivor_id, "merged_mac": duplicate.mac,
+                "removed_user_id": removed_user_id}
+
+    async def archive_stale_devices(self, offline_days: float,
+                                    now: float | None = None) -> int:
+        """Archive devices not seen for ``offline_days`` (0/negative = off).
+
+        Display state only — accounting and enforcement are untouched, and
+        a returning device un-archives on its next lease. The gateway
+        device and devices currently holding a lease are never archived;
+        rows with no last_seen yet (pre-identity) fall back to created_at
+        so a fresh upgrade does not archive the whole house at once unless
+        the rows really are that old."""
+        if offline_days <= 0:
+            return 0
+        stamp = time.time() if now is None else now
+        cutoff = stamp - offline_days * 86400.0
+        cur = await self.conn.execute(
+            "UPDATE devices SET archived=1 WHERE archived=0 AND mac<>? "
+            "AND (CASE WHEN last_seen > 0 THEN last_seen "
+            "ELSE created_at END) < ? "
+            "AND mac NOT IN (SELECT mac FROM leases)",
+            (GATEWAY_MAC, cutoff))
+        await self.conn.commit()
+        return cur.rowcount or 0
 
     async def clear_topups(self) -> None:
         """Reset all top-ups when a new quota period opens."""
@@ -2595,6 +2828,10 @@ def _row_to_device(row: Any) -> Device:
         access_interface=row["access_interface"] or "",
         access_override=row["access_override"] or "",
         daily_share_gb=float(_col(row, "daily_share_gb") or 0.0),
+        hostname=_col(row, "hostname") or "",
+        mdns_name=_col(row, "mdns_name") or "",
+        last_seen=float(_col(row, "last_seen") or 0.0),
+        archived=bool(_col(row, "archived")),
     )
 
 
