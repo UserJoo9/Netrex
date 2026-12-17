@@ -8,6 +8,11 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Fixed
+- **The LAN addresses are saved correctly again on boxes where NetworkManager reported the IPv6 gateway address without its prefix.** Netrex handed that bare address back to NetworkManager, which rejects it, so saving the LAN addresses failed on every check and the same error filled the log every minute or two. Addresses are now always written with their prefix, an already-correct setup is left untouched, and if saving ever fails again it is logged once and retried with a growing wait instead of spamming the log.
+- **If an update fails to install, the Updates page now says so.** Before, an automatic install that failed was only written to the system log: the box stayed on the old version and the page showed nothing, so there was no way to see why. Now **System → Updates** shows the last install attempt — when it ran, which version, whether it worked, and why it failed. Turning "Install automatically" on now tries a waiting update right away instead of waiting for the next daily check, and a failed attempt is tried again later by itself (at most once a day, so it never hammers the installer).
+- **The "Re-detect and repair LAN bindings" button now explains itself.** When DHCP was listening on a different network card than the LAN card, the message only repeated a technical detail and vanished like a pop-up. It now stays on the Internet card and says which card DHCP is on, which card it should be on, what repair already tried, and what to check before pressing repair again. When repair succeeds, the card also says what actually changed — or that everything was already correct and nothing needed changing.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.

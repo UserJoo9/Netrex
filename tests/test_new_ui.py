@@ -510,6 +510,28 @@ def test_wan_apply_failure_stays_visible():
     assert "nothingToApply" in src
 
 
+def test_repair_outcome_and_update_attempt_stay_on_their_cards():
+    """The LAN repair result and the last update attempt are persistent card
+    content, not only a toast / a log line."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    wan = (root / "web/js/pages/internetWan.js").read_text(encoding="utf-8")
+    assert "export function bindingReasonText" in wan
+    assert "export function repairResultText" in wan
+    assert "s.repairResult = s.binding" in wan
+    assert "repairBox" in wan
+    tabs = (root / "web/js/pages/systemTabs.js").read_text(encoding="utf-8")
+    assert "u.last_attempt" in tabs
+    assert 't("upd.attempt")' in tabs
+    assert 't("upd.attempt.reason")' in tabs
+    for lang in ("en", "ar"):
+        i18n = (root / f"web/js/i18n/{lang}.js").read_text(encoding="utf-8")
+        for key in ("upd.attempt", "upd.attempt.failed",
+                    "wan.lan.reason.dhcp-mismatch",
+                    "wan.lan.repair.done.none", "wan.lan.repair.changed"):
+            assert f'"{key}"' in i18n, (lang, key)
+
+
 def test_wan_test_sends_the_wan_card():
     """The PPPoE test must dial on the WAN card typed in the form, not on a
     guessed LAN card (two-NIC layout: wrong card = 'no PPPoE server')."""
