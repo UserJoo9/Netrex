@@ -1090,6 +1090,33 @@ Time-based internet cuts per person / device (issue #32).
 - Limits: a cut STARTS only while the service runs (the tick adds the device);
   the end is enforced by the kernel. DNS lookups to the box keep working
   (input hook), so allowed sites resolve.
+- **Clock skew + timezone display** (`quota/clock_check.py`,
+  `web/js/core/clockTime.js`, `web/js/components/clockBanner.js`): schedules
+  execute in gateway time, so a skewed box clock silently shifts every
+  window. `ClockMonitor` (built in `run.py`, passed to `create_app` like the
+  updater; the app lifespan runs it) checks at startup and hourly (5-minute
+  retries until the first verdict): NTP first (UDP 123, stdlib only,
+  originate-timestamp + stratum/mode validation, four-timestamp offset),
+  then the HTTPS `Date` header of `api.github.com` — only when
+  `cfg.updates.enabled`, so the update opt-out covers it too. The admin
+  browser's epoch (`POST /api/clock/client-time`, sent on sign-in and
+  hourly) is the WAN-down fallback and is accepted only while no fresh
+  NTP/HTTP verdict exists, so a wrong browser clock cannot blame a healthy
+  gateway. No reference = "unknown", never a warning; a measured verdict is
+  kept when a later check cannot reach a reference. `timedatectl show`
+  (read-only, fail-soft) supplies the system timezone + NTP sync state.
+  Detection/display ONLY: the clock, timezone and stored windows are never
+  changed or reinterpreted. `/api/dashboard` and `/api/schedules` carry
+  `clock: {warning, known, skew_seconds, source, box_ts, reference_ts,
+  timezone, system_timezone, ntp_enabled, ntp_synchronized,
+  utc_offset_min, ...}` (warn at |skew| > 120 s; logged once per state
+  change); `/api/schedules` also names `timezone`. The banner above every
+  page shows box vs true time, skew, timezone, NTP state and the exact
+  `timedatectl set-ntp` / `set-timezone` fix, dismissible per browser
+  session. The schedule page renders "now"/until/next in gateway wall time
+  and converts each window to browser wall time as a secondary line when
+  `browserOffset - gatewayOffset - skew` (skew only while warning) is
+  non-zero — e.g. 23:00-07:00 on a box 7 h behind reads 06:00-14:00.
 
 ## UPnP / NAT-PMP (`quota/upnp.py`)
 
@@ -2657,7 +2684,8 @@ sets a session cookie. The dashboard client uses the same endpoints.
 | POST | `/api/system/off` | turn the whole gateway off (System → Power): `{"poweroff": bool}` → `quota/power.py` schedules `scripts/gateway_off.sh` via `systemd-run --on-active=3` (so it outlives this service), which stops + disables `quota-wan-ppp`, `dnsmasq`, `quota-gateway`, deletes the `quota_gateway`/`quota_firewall`/`quota_nat` tables and the tc qdiscs, and optionally powers the machine off. Back on: `sudo systemctl enable --now dnsmasq quota-gateway`. 500 when `systemd-run`/the script is missing |
 | POST | `/api/system/restart` | `{"machine": bool}` → `quota/power.py::schedule_restart`: `systemd-run --on-active=3 systemctl restart netrex` (or `systemctl reboot`) |
 | POST | `/api/system/factory-reset` | `{"keep_users": bool, "confirm": "RESET"}` (422 without the exact word) → `systemd-run` runs `quota/factory_reset.py` (stdlib only, run as a script): stop service → backup to `<db dir>/backups/quota-<time>.db` → delete rows from every table (keep `users`, `devices`, `static_leases`, bundle + usage tables with `keep_users`) and every setting except the network ones (`topology*`, `pppoe_*`, `wan_if`; plus login/TLS keys with `keep_users`) → remove `/etc/quota-gateway/smb-credentials` → start service |
-| GET | `/api/schedules` | `{schedules: [{id, name, enabled, users, devices, windows, skip_dates, paused_until, device_count, state: {active, until_ts, paused, skipped_today, next_start_ts, next_end_ts}}], sites, now_ts, utc_offset_min}` |
+| GET | `/api/schedules` | `{schedules: [{id, name, enabled, users, devices, windows, skip_dates, paused_until, device_count, state: {active, until_ts, paused, skipped_today, next_start_ts, next_end_ts}}], sites, now, now_ts, utc_offset_min, timezone, clock}` (windows exactly as stored; `clock` = gateway clock-skew verdict, see Internet schedules) |
+| POST | `/api/clock/client-time` | `{client_ts}` browser epoch seconds (authenticated); accepted as the skew reference only while no fresh NTP/HTTP verdict exists; returns `{accepted, clock}` |
 | POST / PUT / DELETE | `/api/schedules`, `/api/schedules/{id}` | `{name, enabled, users, devices, windows: [{days, start, end}], skip_dates}` validated by `quota/schedules.py` (422 bad input, 404 unknown id); returns the list above and programs the kernel at once |
 | POST | `/api/schedules/{id}/pause` | `{minutes: 0..1440}` bonus time (0 ends it) |
 | PUT | `/api/schedule-sites` | `{sites: [domains]}` always-allowed sites (normalized like domain rules, max 200) |
@@ -2792,6 +2820,8 @@ QuotaManager/
 │   │                         #   who is off right now (pure, no I/O)
 │   ├── schedule_nft.py       # ScheduleFirewall: inet quota_schedule table, devices
 │   │                         #   with kernel timeouts, allowed-site sets (nftset)
+│   ├── clock_check.py        # gateway clock-skew detection: NTP -> HTTP Date ->
+│   │                         #   browser epoch, timedatectl read, banner verdict
 │   ├── vpn_manager.py        # VpnManager: sing-box process supervisor, Clash API (9090),
 │   │                         #   traffic metrics, policy routing, persistent auto-healing
 │   ├── vpn_parser.py         # parse_vpn_link (VLESS/VMess/Trojan/Shadowsocks/WireGuard),
@@ -2881,6 +2911,7 @@ QuotaManager/
     │                         #   stop-on-off, arch + checksum refusal
     ├── test_dns_rules.py     # hosts/ABP parsing, wildcard scopes, rendering
     ├── test_schedules.py     # schedule time math, kernel batches, nftset fragment, service
+    ├── test_clock_check.py   # NTP/HTTP/browser skew references, threshold, API banner state
     ├── test_latency_probe.py # ARP-RTT classifier math + sweep wiring (fakes)
     ├── test_wifi_probe.py    # airodump CSV parse + probe snapshot + thread smoke
     ├── test_update_guard.py  # update_guard.sh as real shell: snapshot, health check, rollback

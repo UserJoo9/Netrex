@@ -66,6 +66,7 @@ from quota.schedule_nft import ScheduleFirewall
 from quota.tailscale import TailscaleManager
 from quota.upnp import (SETTING_KEY as UPNP_SETTING_KEY, UpnpContext,
                         UpnpManager, normalize_settings as upnp_settings)
+from quota.clock_check import ClockMonitor
 from quota.service import QuotaService
 from quota.uplinks import UplinkMonitor
 from quota.topology import (check_internet, check_internet_dns, detect_ppp,
@@ -375,6 +376,13 @@ class Gateway:
                     repo=cfg.updates.repo,
                     interval_sec=cfg.updates.interval_hours * 3600)
             if cfg.updates.enabled else None)
+        #: Gateway clock-skew monitor (quota/clock_check.py): startup +
+        #: hourly NTP check, HTTP Date fallback only when update checks are
+        #: enabled (same opt-out), browser epoch as the offline fallback.
+        #: Detection/display only - it never sets the clock or a timezone.
+        self.clock_monitor = ClockMonitor(
+            timezone_name=cfg.timezone,
+            allow_http_date=cfg.updates.enabled)
         #: last DNS-history TTL prune's clock, for the hourly gate
         self._last_dns_prune = time.monotonic()
         #: DNS-history writer health (9a — makes a silently dead writer
@@ -3889,6 +3897,7 @@ def main() -> None:
                          report_config=report_cfg,
                          dns_apply=gateway._apply_dns_now,
                          schedule_apply=gateway._apply_schedules_now,
+                         clock_monitor=gateway.clock_monitor,
                          schedule_sites_apply=gateway._apply_schedule_sites_now,
                          vpn_apply=gateway._apply_vpn_now,
                          vpn_status_getter=gateway._vpn_status,

@@ -8,6 +8,10 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Added
+- **Netrex now warns you when the gateway's own clock is wrong.** Schedules and quota resets run on gateway time, so a clock that is hours off (for example after a power cut, or automatic time never switched on) silently moved a 23:00–07:00 bedtime to the wrong part of the day, with no hint anywhere. Netrex checks its clock against a time server when it starts and then every hour (and, when no time server can be reached, against the clock of the browser you sign in from). If it is off by more than two minutes, a warning at the top of every page shows what the gateway thinks the time is, what the true time is, how far off it is, its timezone, whether automatic time is on, and the exact commands to fix it. You can hide the warning for the current session; it comes back while the clock stays wrong. Netrex never changes the clock, the timezone or your schedules by itself.
+- **The Internet schedule page now says which timezone it uses.** It shows the gateway's current time and timezone at the top, marks "now" on the weekly bars by gateway time (not your browser's), and under each schedule shows its hours in gateway time — plus the same hours in your browser's time when the two differ, whether because you are in another timezone or because the gateway clock itself is off. Your saved schedules are not changed or reinterpreted; this only makes what will actually happen visible before it happens.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.
