@@ -1,7 +1,7 @@
 import { h } from "../core/dom.js";
 import { t, num, iso } from "../core/i18n.js";
 import { api } from "../core/api.js";
-import { chip } from "../components/ui.js";
+import { chip, sw } from "../components/ui.js";
 import { toast } from "../components/toast.js";
 import wanCard from "./internetWan.js";
 
@@ -92,15 +92,34 @@ export default function internet(ctx) {
   const shareOn = !!(d.vpn_share && d.vpn_share.enabled);
   const probe = run(async () => { await api.post("/api/network/ipv6/probe"); }, t("i.v6.probed"));
   const ts = x.ts;
+  // ipv6_mode: dual_stack (ISP IPv6 works) | local_only (ULA on, IPv4-only
+  // line — the designed state, shown neutrally) | wan_unreachable (a global
+  // address exists but external IPv6 is dead — a real fault, shown as warn)
+  // | off (admin turned the local broadcast off) | checking.
+  const v6Mode = v6 ? (v6.ipv6_mode || (v6.wan_ipv6_active ? "dual_stack" : "checking")) : "";
+  const v6Chip = !v6 ? null
+    : v6Mode === "dual_stack" ? chip("ok", t("i.v6.active"))
+    : v6Mode === "local_only" ? chip("", t("i.v6.localonly"))
+    : v6Mode === "wan_unreachable" ? chip("warn", t("i.v6.broken"))
+    : v6Mode === "off" ? chip("", t("i.v6.off"))
+    : chip("", t("i.v6.inactive"));
+  const toggleV6 = run(async () => {
+    x.v6 = await api.post("/api/network/ipv6/toggle", { enabled: !v6.lan_ipv6_enabled });
+  }, v6 && v6.lan_ipv6_enabled ? t("i.v6.toggled.off") : t("i.v6.toggled.on"));
 
   return h("div", { class: "page" }, h("div", { class: "grid" },
     wanCard(ctx),
     h("section", { class: "card c6" },
-      h("header", { class: "card-h" }, h("h3", {}, t("i.v6")), v6 ? h("div", { style: { display: "flex", gap: "8px", "flex-wrap": "wrap" } }, chip(v6.wan_ipv6_active ? "ok" : "", v6.wan_ipv6_active ? t("i.v6.active") : t("i.v6.inactive")), shareOn ? chip("warn", t("i.v6.notunneled")) : null) : null),
-      v6 ? [kv([[t("i.v6.prefix"), v6.lan_prefix || "–", true], [t("i.v6.gw"), v6.lan_gateway || "–", true], [t("i.v6.mode"), v6.lan_mode || "–"], [t("i.v6.addr"), v6.wan_ipv6_address ? iso(v6.wan_ipv6_address) : "–", true],
+      h("header", { class: "card-h" }, h("h3", {}, t("i.v6")), v6 ? h("div", { style: { display: "flex", gap: "8px", "flex-wrap": "wrap" } }, v6Chip, shareOn && v6Mode !== "off" ? chip("warn", t("i.v6.notunneled")) : null) : null),
+      v6 ? [h("div", { class: "row-sw", style: { margin: "10px 0" } },
+          h("div", {}, h("b", {}, t("i.v6.local.on")), h("span", {}, t("i.v6.local.d"))),
+          sw(!!v6.lan_ipv6_enabled, t("i.v6.local.on"), toggleV6)),
+        v6Mode === "local_only" ? h("p", { class: "sub" }, t("i.v6.localonly.d")) : null,
+        v6Mode === "off" ? h("p", { class: "sub" }, t("i.v6.off.d")) : null,
+        v6Mode === "off" ? null : kv([[t("i.v6.prefix"), v6.lan_prefix || "–", true], [t("i.v6.gw"), v6.lan_gateway || "–", true], [t("i.v6.mode"), v6.lan_mode || "–"], [t("i.v6.addr"), v6.wan_ipv6_address ? iso(v6.wan_ipv6_address) : "–", true],
         [t("i.v6.direct"), num(v6.direct_devices || 0, 0)], [t("i.v6.last"), v6.last_probe_time ? new Date(v6.last_probe_time * 1000).toLocaleString("en-GB") : t("i.v6.never")]]),
-        v6.last_probe_details ? h("p", { class: "sub", style: { "margin-top": "10px" } }, probeDetail(v6.last_probe_details)) : null,
-        h("div", { class: "fa", style: { "margin-top": "14px" } }, h("button", { type: "button", class: "btn ghost sm", onclick: probe }, t("i.v6.probe")))]
+        v6Mode !== "off" && v6Mode !== "local_only" && v6.last_probe_details ? h("p", { class: "sub", style: { "margin-top": "10px" } }, probeDetail(v6.last_probe_details)) : null,
+        v6Mode === "off" ? null : h("div", { class: "fa", style: { "margin-top": "14px" } }, h("button", { type: "button", class: "btn ghost sm", onclick: probe }, t("i.v6.probe")))]
         : h("div", { class: "skeleton", style: { height: "140px" } })),
     tailscaleCard(ts, run, ctx)));
 }

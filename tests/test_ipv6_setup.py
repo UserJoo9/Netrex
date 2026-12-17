@@ -215,3 +215,35 @@ def test_rollback_when_dnsmasq_is_down(tmp_path):
     frag.write_text("enable-ra\n")                      # running -> untouched
     assert rollback_if_dnsmasq_down(run=ScriptRun({}), dnsmasq_path=frag) is False
     assert frag.exists()
+
+
+def test_persist_ipv6_enable_preserves_the_rest_of_config(tmp_path):
+    """The dashboard toggle writes dhcp.ipv6_enable surgically: comments and
+    every other setting survive byte-for-byte, and the key is inserted when
+    absent."""
+    import run as gateway_module
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "# household config — do not lose me\n"
+        "bundle:\n  total_gb: 100\n"
+        "dhcp:\n  gateway_ip: 192.168.2.1\n"
+        "  ipv6_enable: true  # local ULA broadcast\n"
+        "engine:\n  topology: lan\n", encoding="utf-8")
+    gw = gateway_module.Gateway.__new__(gateway_module.Gateway)
+    gw.config_path = cfg
+    gw._persist_ipv6_enable(False)
+    text = cfg.read_text(encoding="utf-8")
+    assert "ipv6_enable: false  # local ULA broadcast" in text
+    assert "# household config — do not lose me" in text
+    assert "total_gb: 100" in text and "topology: lan" in text
+    from core import config as cfg_mod
+    assert cfg_mod.load_config(cfg).dhcp.ipv6_enable is False
+    gw._persist_ipv6_enable(True)
+    assert cfg_mod.load_config(cfg).dhcp.ipv6_enable is True
+
+    # Key absent (older config): inserted under dhcp:, still loads.
+    cfg.write_text("dhcp:\n  gateway_ip: 192.168.2.1\nengine:\n  topology: lan\n",
+                   encoding="utf-8")
+    gw._persist_ipv6_enable(False)
+    assert cfg_mod.load_config(cfg).dhcp.ipv6_enable is False
+    assert "gateway_ip: 192.168.2.1" in cfg.read_text(encoding="utf-8")

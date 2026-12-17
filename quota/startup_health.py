@@ -206,6 +206,38 @@ def drop_panel_port80_redirect(run: RunCommand | None = None) -> int:
     return removed
 
 
+def remove_ipv6_nat_rules(run: RunCommand | None = None) -> int:
+    """Remove the IPv6 rules this app added to ``inet quota_nat``: the NAT66
+    masquerade (postrouting) and the forced-DNS redirects (prerouting).
+
+    Called when the admin turns the local IPv6 broadcast off, so turning it
+    off leaves nothing stranded behind. Only ``ip6 saddr`` rules are touched
+    — the IPv4 masquerade and DNS redirects that the gateway depends on are
+    never matched. Idempotent, never raises; returns how many rules were
+    deleted."""
+    run = run or _default_run
+    removed = 0
+    for chain, markers in (("postrouting", ("ip6 saddr", "masquerade")),
+                           ("prerouting", ("ip6 saddr", "dport 53", "redirect"))):
+        code, out = run(["nft", "-a", "list", "chain", NFT_TABLE, chain])
+        if code != 0:
+            continue  # no such chain on this install — nothing to clean
+        for line in out.splitlines():
+            m = re.search(r"#\s*handle\s+(\d+)\s*$", line)
+            if not m or not all(marker in line for marker in markers):
+                continue
+            dcode, dout = run(["nft", "delete", "rule", *NFT_TABLE.split(),
+                               chain, "handle", m.group(1)])
+            if dcode == 0:
+                removed += 1
+            else:
+                log.warning("remove_ipv6_nat_rules: delete failed: %s",
+                            dout.strip())
+    if removed:
+        log.info("IPv6 NAT/redirect rules removed (local IPv6 turned off)")
+    return removed
+
+
 # ------------------------------------------------------------------
 # nftables.conf symlink
 # ------------------------------------------------------------------
