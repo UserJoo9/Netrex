@@ -678,3 +678,179 @@ def test_failed_installer_with_no_output_still_says_something():
     up = Updater("x", run_command=lambda argv, timeout=15: (100, ""))
     ok, out = up._install_deb("/tmp/q.deb")
     assert ok is False and "100" in out
+
+
+# -- last install attempt: persisted, surfaced, retry-guarded ------------------
+
+def _attempt_updater(tmp_path, db, install_result=(True, ""), calls=None):
+    """Updater with a known pending v0.3.1 and a fake verified installer."""
+    import datetime as _dt
+    import json as _json
+
+    state = {"latest_version": "0.3.1",
+             "checked_at": _dt.datetime.now().astimezone().isoformat()}
+    db.settings.setdefault("updates_state", _json.dumps(state))
+    up = Updater(db, current_version="0.2.0", install_kind="deb",
+                 fetch_json=lambda _url, timeout=20: RELEASE,
+                 fetch_text=lambda _url, timeout=20: CHANGELOG,
+                 snapshot=lambda: True, guard_root=tmp_path / "guard")
+
+    def fake_install(release, latest, kind):
+        if calls is not None:
+            calls.append(latest)
+        return install_result
+
+    up._install_verified = fake_install
+    return up
+
+
+def _seed_attempt(db, *, hours_ago, result="failure", version="0.3.1"):
+    import datetime as _dt
+    import json as _json
+
+    state = _json.loads(db.settings["updates_state"])
+    at = _dt.datetime.now().astimezone() - _dt.timedelta(hours=hours_ago)
+    state["last_attempt"] = {
+        "at": at.isoformat(timespec="seconds"), "version": version,
+        "result": result, "reason": "install failed: earlier",
+        "trigger": "auto"}
+    db.settings["updates_state"] = _json.dumps(state)
+
+
+def test_failed_install_attempt_is_persisted_and_surfaced(tmp_path):
+    db = FakeDb()
+    up = _attempt_updater(
+        tmp_path, db,
+        install_result=(False, "apt failed fetching "
+                               "https://example.invalid/pkg.deb?sig=secret "
+                               "token=hunter2"))
+    res = run(up.install_latest())
+    assert res["ok"] is False
+    # neither the returned reason nor the persisted one carries a link/secret
+    assert "https://" not in res["reason"] and "hunter2" not in res["reason"]
+    assert "https://" not in db.settings["updates_state"]
+    assert "hunter2" not in db.settings["updates_state"]
+    st = run(up.state())
+    attempt = st["last_attempt"]
+    assert attempt["version"] == "0.3.1"
+    assert attempt["result"] == "failure"
+    assert attempt["trigger"] == "manual"
+    assert "apt failed" in attempt["reason"]
+    assert attempt["at"]
+    # a fresh Updater (restart) still surfaces it
+    assert run(Updater(db, current_version="0.2.0").state())["last_attempt"] \
+        == attempt
+    assert any("could not be installed" in e for e in db.events)
+
+
+def test_successful_install_attempt_is_persisted(tmp_path):
+    db = FakeDb()
+    up = _attempt_updater(tmp_path, db)
+    assert run(up.install_latest(trigger="auto")) == {
+        "ok": True, "version": "0.3.1"}
+    st = run(up.state())
+    assert st["last_attempt"]["result"] == "success"
+    assert st["last_attempt"]["version"] == "0.3.1"
+    assert st["last_attempt"]["trigger"] == "auto"
+    assert st["last_install"] and st["available"] is False
+
+
+def test_install_exception_attempt_is_persisted(tmp_path):
+    db = FakeDb()
+    up = _attempt_updater(tmp_path, db)
+
+    def explode(_url, timeout=20):
+        raise OSError("offline https://example.invalid/?sig=secret")
+
+    up._fetch_json = explode
+    res = run(up.install_latest(trigger="auto"))
+    assert res["ok"] is False and "offline" in res["reason"]
+    attempt = run(up.state())["last_attempt"]
+    assert attempt["result"] == "failure" and attempt["trigger"] == "auto"
+    assert "https://" not in attempt["reason"]
+
+
+def test_auto_retry_guard_blocks_storm_but_manual_still_tries(tmp_path):
+    db = FakeDb()
+    calls = []
+    up = _attempt_updater(tmp_path, db, calls=calls)
+    _seed_attempt(db, hours_ago=1)          # failed an hour ago
+    res = run(up.install_latest(trigger="auto"))
+    assert res == {"ok": False, "reason": "auto-install-recently-attempted"}
+    assert calls == []                       # installer never ran
+    # the refused retry does not overwrite the recorded attempt
+    assert run(up.state())["last_attempt"]["reason"] == \
+        "install failed: earlier"
+    # an explicit manual install is not guarded
+    assert run(up.install_latest())["ok"] is True
+    assert calls == ["0.3.1"]
+
+
+def test_toggle_auto_install_on_reevaluates_pending_update(tmp_path):
+    db = FakeDb()
+    calls = []
+    up = _attempt_updater(tmp_path, db, calls=calls)
+    _seed_attempt(db, hours_ago=1)          # recent failure: guard would block
+    assert run(up.state())["auto_install"] is False
+
+    async def toggle_on():
+        await up.set_auto_install(True)
+        await asyncio.sleep(0.2)
+
+    run(toggle_on())
+    assert calls == ["0.3.1"]                # tried at once, not in 24 h
+    st = run(up.state())
+    assert st["auto_install"] is True
+    assert st["last_attempt"]["result"] == "success"
+    assert st["last_attempt"]["trigger"] == "auto"
+
+
+def test_tick_retries_failed_attempt_after_guard_window(tmp_path):
+    db = FakeDb()
+    calls = []
+    up = _attempt_updater(tmp_path, db, calls=calls)
+    db.settings["updates_auto_install"] = "1"
+    _seed_attempt(db, hours_ago=25)         # failed long ago, check is fresh
+
+    async def tick():
+        await up.maybe_check()
+        await asyncio.sleep(0.2)
+
+    run(tick())
+    assert calls == ["0.3.1"]
+
+
+def test_tick_does_not_retry_recent_failed_attempt(tmp_path):
+    db = FakeDb()
+    calls = []
+    up = _attempt_updater(tmp_path, db, calls=calls)
+    db.settings["updates_auto_install"] = "1"
+    _seed_attempt(db, hours_ago=1)
+
+    async def tick():
+        await up.maybe_check()
+        await asyncio.sleep(0.2)
+
+    run(tick())
+    assert calls == []
+
+
+def test_malformed_last_attempt_normalizes_on_read(tmp_path):
+    import json as _json
+
+    db = FakeDb()
+    db.settings["updates_state"] = _json.dumps({
+        "latest_version": "0.3.1",
+        "last_attempt": {"at": "not-a-date", "version": "0.3.1",
+                         "result": "failure", "reason": "x"}})
+    assert run(Updater(db, current_version="0.2.0").state())["last_attempt"] \
+        is None
+    db.settings["updates_state"] = _json.dumps({
+        "latest_version": "0.3.1",
+        "last_attempt": {"at": "2026-12-17T10:00:00+02:00",
+                         "version": "0.3.1", "result": "failure",
+                         "reason": "see https://example.invalid/?sig=x",
+                         "trigger": "bogus"}})
+    attempt = run(Updater(db, current_version="0.2.0").state())["last_attempt"]
+    assert attempt["trigger"] == ""
+    assert "https://" not in attempt["reason"]

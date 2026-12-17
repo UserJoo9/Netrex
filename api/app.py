@@ -4574,13 +4574,13 @@ def create_app(
     async def set_updates(body: UpdateSettings) -> dict[str, Any]:
         """Toggle the 24 h check and/or auto-install. A partial save leaves the
         other setting untouched. Turning the check ON clears a stale last-error
-        so the card starts clean."""
+        so the card starts clean; turning auto-install ON re-evaluates a known
+        pending update at once."""
         u = _updater_or_404()
         if body.enabled is not None:
             await u.set_enabled(body.enabled)
         if body.auto_install is not None:
-            await database.set_setting("updates_auto_install",
-                                       "1" if body.auto_install else "")
+            await u.set_auto_install(body.auto_install)
         return await u.state()
 
     @app.post("/api/updates/check", dependencies=[Depends(_require_auth)])

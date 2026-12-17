@@ -311,6 +311,7 @@ class Gateway:
         self._lan_binding_status: dict[str, object] = {
             "state": "unknown", "configured": "", "active": "",
             "dhcp_v4": "", "dhcp_v6": "", "shaper": "", "reason": "",
+            "reason_code": "", "problems": [], "last_repair": None,
         }
         self._last_lan_reconcile = 0.0
         #: quota.disk_share.DiskShareManager, wired in main() (Share > Network drives)
@@ -875,7 +876,8 @@ class Gateway:
         """
         from quota.startup_health import (  # lazy: subprocess + /proc
             ensure_nat_table, ensure_network_infrastructure)
-        from quota.dnsmasq_binding import FragmentUpdate, probe_dhcp_binding
+        from quota.dnsmasq_binding import (FragmentUpdate, describe_binding_problem,
+                                       probe_dhcp_binding)
         from quota.lan_interface import LanRequest, resolve_lan, LanResolutionError
         from quota.startup_health import _SYS_NET
 
@@ -997,6 +999,8 @@ class Gateway:
                 pppoe_card=(getattr(self.cfg.engine, "topology", "lan") == "wan"
                             and (request.wan_interface or selection.name)
                             == selection.name),
+                ipv6_prefix=getattr(self.cfg.dhcp, "ipv6_prefix", "") or "",
+                force_persist=True,
             )
             if self.config_path is not None:
                 try:
@@ -1026,10 +1030,17 @@ class Gateway:
                 run=_default_run_command, expect_ipv6=ipv6_enabled,
                 expected_interface=selection.name)
             shaper_iface = getattr(self.shaper, "iface", "") or ""
-            if not binding.healthy:
-                problems.append(binding.evidence or "the DHCP server is not listening on the LAN card")
+            reason_code, binding_message = describe_binding_problem(
+                binding, selection.name, ipv6_enabled)
+            if binding_message and binding_message not in "; ".join(problems):
+                problems.append(binding_message)
             if shaper_iface and shaper_iface != selection.name:
-                problems.append(f"speed limiting is on {shaper_iface} but LAN is {selection.name}")
+                problems.append(
+                    f"Speed limiting is on {shaper_iface}, but the LAN card "
+                    f"is {selection.name}. Repair tried to move it; check "
+                    f"that {selection.name} is the card wired to your "
+                    f"devices, then press repair again.")
+                reason_code = reason_code or "shaper-mismatch"
             healthy = (healthy and binding.healthy
                        and (not shaper_iface or shaper_iface == selection.name))
             self._lan_binding_status.update({
@@ -1040,11 +1051,19 @@ class Gateway:
                 "shaper": shaper_iface,
                 "reason": "" if healthy else "; ".join(dict.fromkeys(problems)) or
                 "one or more LAN bindings failed verification",
+                "reason_code": "" if healthy else reason_code,
+                "problems": [] if healthy else list(dict.fromkeys(problems)),
             })
         else:
             self._lan_binding_status.update({
                 "state": "degraded", "configured": request.last_applied,
-                "reason": "active LAN interface could not be determined",
+                "reason": "Netrex could not determine which network card is "
+                          "the LAN card, so DHCP and speed limiting were "
+                          "not moved. Check that the LAN cable is plugged "
+                          "into this box and the link light is on, then "
+                          "press repair again.",
+                "reason_code": "lan-undetermined",
+                "problems": ["active LAN interface could not be determined"],
             })
 
         # -- IPv6 host config (dnsmasq RA + sysctl) -------------------------
@@ -1110,7 +1129,8 @@ class Gateway:
     async def _reconcile_lan_bindings(self, reason: str = "tick") -> dict[str, object]:
         """Converge addresses, dnsmasq, config and tc on the same active link."""
         from quota.lan_interface import LanRequest, LanResolutionError, resolve_lan
-        from quota.dnsmasq_binding import FragmentUpdate, probe_dhcp_binding
+        from quota.dnsmasq_binding import (FragmentUpdate, describe_binding_problem,
+                                       probe_dhcp_binding)
         from quota.startup_health import ensure_network_infrastructure
 
         now = time.monotonic()
@@ -1133,8 +1153,23 @@ class Gateway:
         except LanResolutionError as exc:
             self._lan_binding_status.update({
                 "state": "degraded", "active": "", "dhcp_v4": "",
-                "dhcp_v6": "", "reason": str(exc),
+                "dhcp_v6": "",
+                "reason": "Netrex could not determine which network card "
+                          "is the LAN card, so nothing was moved. Check "
+                          "that the LAN cable is plugged into this box "
+                          "and the link light is on, then press repair "
+                          f"again. ({exc})",
+                "reason_code": "lan-undetermined",
+                "reason_detail": str(exc),
+                "problems": [str(exc)],
             })
+            if reason == "manual":
+                self._lan_binding_status["last_repair"] = {
+                    "ok": False,
+                    "at": _dt.datetime.now().astimezone().isoformat(
+                        timespec="seconds"),
+                    "attempted": ["detect-lan"], "changed": [],
+                }
             if reason == "manual":
                 return dict(self._lan_binding_status)
             log.warning("LAN interface reconciliation deferred: %s", exc)
@@ -1143,6 +1178,21 @@ class Gateway:
         async with self._lan_lock:
             configured = getattr(self.cfg.shaping, "interface", "") or ""
             dhcp_configured = getattr(self.cfg.dhcp, "interface", "") or ""
+            # A manual repair reports what it changed: capture the live
+            # binding before touching anything (tick reconciles skip the
+            # extra probe).
+            before: dict[str, str] = {}
+            if reason == "manual":
+                before_binding = await asyncio.to_thread(
+                    probe_dhcp_binding, run=_default_run_command,
+                    expect_ipv6=bool(self.cfg.dhcp.ipv6_enable),
+                    expected_interface=selection.name)
+                before = {
+                    "configured": configured,
+                    "dhcp_v4": before_binding.ipv4_interface,
+                    "dhcp_v6": before_binding.ipv6_interface,
+                    "shaper": getattr(self.shaper, "iface", "") or "",
+                }
             changed = configured != selection.name
             if changed:
                 log.warning("LAN interface changed: configured=%s active=%s — "
@@ -1185,6 +1235,9 @@ class Gateway:
                 problems=problems,
                 pppoe_card=(getattr(self.cfg.engine, "topology", "lan") == "wan"
                             and (wan_interface or selection.name) == selection.name),
+                ipv6_prefix=getattr(self.cfg.dhcp, "ipv6_prefix", "") or "",
+                # a manual repair retries at once, past the failure backoff
+                force_persist=(reason == "manual"),
             )
             if (changed or dhcp_configured != selection.name) \
                     and self.config_path is not None:
@@ -1239,13 +1292,20 @@ class Gateway:
             if shaper_iface and shaper_iface != selection.name:
                 log.warning("LAN bindings differ: DHCP=%s shaper=%s",
                             selection.name, shaper_iface)
-            if not binding.healthy:
-                problems.append(binding.evidence or "the DHCP server is not listening on the LAN card")
+            reason_code, binding_message = describe_binding_problem(
+                binding, selection.name, bool(self.cfg.dhcp.ipv6_enable))
+            if binding_message and binding_message not in "; ".join(problems):
+                problems.append(binding_message)
             if shaper_iface and shaper_iface != selection.name:
-                problems.append(f"speed limiting is on {shaper_iface} but LAN is {selection.name}")
+                problems.append(
+                    f"Speed limiting is on {shaper_iface}, but the LAN card "
+                    f"is {selection.name}. Repair tried to move it; check "
+                    f"that {selection.name} is the card wired to your "
+                    f"devices, then press repair again.")
+                reason_code = reason_code or "shaper-mismatch"
             healthy = healthy and binding.healthy and (
                 not shaper_iface or shaper_iface == selection.name)
-            status = {
+            status: dict[str, object] = {
                 "state": "healthy" if healthy else "degraded",
                 "configured": configured, "active": selection.name,
                 "dhcp_v4": binding.ipv4_interface,
@@ -1253,7 +1313,31 @@ class Gateway:
                 "shaper": shaper_iface,
                 "reason": "" if healthy else "; ".join(dict.fromkeys(problems)) or
                 "one or more LAN bindings failed verification",
+                "reason_code": "" if healthy else reason_code,
+                "problems": [] if healthy else list(dict.fromkeys(problems)),
             }
+            if reason == "manual":
+                after = {"configured": selection.name,
+                         "dhcp_v4": binding.ipv4_interface,
+                         "dhcp_v6": binding.ipv6_interface,
+                         "shaper": shaper_iface}
+                status["last_repair"] = {
+                    "ok": healthy,
+                    "at": _dt.datetime.now().astimezone().isoformat(
+                        timespec="seconds"),
+                    "attempted": ["detect-lan", "verify-dhcp"]
+                    + (["verify-shaper"] if self.shaper is not None else []),
+                    "changed": [
+                        {"field": field, "from": before.get(field, ""),
+                         "to": after[field]}
+                        for field in ("configured", "dhcp_v4", "dhcp_v6",
+                                      "shaper")
+                        if before.get(field, "") != after[field]],
+                }
+            elif self._lan_binding_status.get("last_repair"):
+                # Keep the last manual repair's outcome on the card across
+                # tick reconciles, instead of it vanishing like a toast.
+                status["last_repair"] = self._lan_binding_status["last_repair"]
             self._lan_selection = selection
             self._lan_binding_status = status
             return dict(status)
