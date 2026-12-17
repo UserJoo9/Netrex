@@ -8,6 +8,9 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Added
+- **Backups you can download and restore (System → Backup).** Netrex now saves a dated copy of your settings and data by itself — daily by default, keeping the last 7, and old copies are deleted so the disk never fills up. You can change how often and how many, back up right now, or download a copy to keep somewhere safe. To put one back, pick it from the list or upload the file and type RESTORE to confirm: the file is checked first, a copy of the current state is saved automatically, then the gateway restarts with the restored settings (you sign in again with the password from the backup). A backup file contains secrets — your dashboard password and the PPPoE login — so keep downloads somewhere safe, like a password file.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.

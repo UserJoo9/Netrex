@@ -482,6 +482,17 @@ class Gateway:
         self._wan_down_since: float | None = None
         self._wan_fell_back = False
         self._maintenance_task: asyncio.Task | None = None
+        #: scheduled config + data backups (quota/backup.py): own loop, off
+        #: the maintenance tick, archive build in a thread.
+        from quota.backup import BackupManager
+        self.backup_manager = BackupManager(
+            self.database,
+            config_path=str(config_path) if config_path else "",
+            lease_file=getattr(cfg.dhcp, "lease_file", "") or "",
+            tls_certfile=getattr(cfg.web, "tls_certfile", "") or "",
+            tls_keyfile=getattr(cfg.web, "tls_keyfile", "") or "",
+            defaults=getattr(cfg, "backup", None))
+        self._backup_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         #: server migration (quota/migration); None = feature off / tests.
         #: While its role is standby this box applies NOTHING on the LAN.
@@ -596,6 +607,11 @@ class Gateway:
         except Exception:  # noqa: BLE001 - maintenance retries the durable marker
             log.exception("guest voucher allowance recovery deferred at startup")
         log.info("database ready: %s", self.cfg.db_path)
+        # Backup scheduler: starts even in standby (a standby box's state is
+        # still worth copying); its first check waits for boot to settle.
+        if self._backup_task is None:
+            self._backup_task = asyncio.create_task(
+                self.backup_manager.run_forever())
 
         if self.cfg.engine.enabled and self.engine is None:
             self.engine = _make_engine(self.cfg, self.holder)
@@ -3714,6 +3730,12 @@ class Gateway:
                 await self._maintenance_task
             except asyncio.CancelledError:
                 pass
+        if self._backup_task is not None:
+            self._backup_task.cancel()
+            try:
+                await self._backup_task
+            except asyncio.CancelledError:
+                pass
         if self.engine is not None:
             self.engine.stop()
         try:
@@ -3919,7 +3941,8 @@ def main() -> None:
                          ipv6_probe=lambda: gateway.ipv6_probe,
                          ipv6_map_getter=gateway._device_ipv6_map,
                          ipv6_direct_getter=lambda: sorted(gateway._ipv6_direct_macs),
-                         migration=gateway.migration)
+                         migration=gateway.migration,
+                         backup_manager=gateway.backup_manager)
         # TLS (web.tls_certfile / web.tls_keyfile): uvicorn terminates HTTPS
         # itself — a self-signed cert is fine (one-time trust step in the
         # browser). When TLS is on, secure_cookies is forced True by the app.

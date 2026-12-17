@@ -248,7 +248,7 @@ Many internet lines block or drop connections coming from outside, so opening a 
 | **VPN** | Add servers, choose who goes through the VPN |
 | **Insights** | Daily usage, top devices, most visited domains; delete a device's browsing records for a period |
 | **Share** | Send files and folders between devices, even straight to a nearby device; share a hard disk with every device |
-| **System** | Language, light/dark, colour themes, password and 2FA, updates, logs; restart, factory reset, turn off |
+| **System** | Language, light/dark, colour themes, password and 2FA, updates, backup & restore, logs; restart, factory reset, turn off |
 
 Handy to know:
 
@@ -266,6 +266,7 @@ Handy to know:
 - **Internet schedule** (new page): turn the internet off at set times for chosen people or devices, e.g. *School nights* 23:00-07:00 Sunday to Thursday. Start from a ready plan or set your own times (a time can run past midnight), mark holidays as days off, give **bonus time** (+15/+30/+60 min) without editing, and list sites that stay **always allowed** (school platform, study sites). The device's card shows when its internet comes back; the home network keeps working. The gateway frees each device at its end time on its own, even if the service restarts. Always-allowed sites only open on devices that use the gateway for DNS (turn off Private DNS / secure DNS on that device).
 - **Network drives** (Share page): plug a hard disk into the gateway and press *Share*, or add a folder another PC or the router already shares (`//192.168.1.5/Movies`). Devices open it at `\\192.168.2.1\<name>` (Windows) or `smb://192.168.2.1/<name>`, no password. **Access** on each share picks who gets in (every device with internet, or only the devices you choose) and gives any device read-write, read-only or no access; cut-off devices never get in. Shares are reachable from the home network only. The first time, the page offers to install Samba. Shares come back on their own after a reboot or when the disk is plugged back in.
 - **Restart / factory reset / turn off** (System → Power): restart the gateway or the whole machine; factory reset puts the settings back to how a fresh install starts without reinstalling (tick *keep people and devices* to keep people, devices, the bundle, this month's usage and your password; the line mode and PPPoE login always stay, and the database is backed up to `/var/lib/quota-gateway/backups/` first); turn off stops the gateway and keeps it off after a reboot (turn the router's DHCP back on first; to start it again: `sudo systemctl enable --now dnsmasq quota-gateway`).
+- **Backup & restore** (System → Backup): Netrex saves a dated copy of your settings and data automatically (daily by default, last 7 kept, old copies deleted so the disk never fills); change the schedule, back up now, or download a copy. Restoring — from the list or an uploaded file, after typing RESTORE — checks the file first, saves a copy of the current state, then restarts the gateway with the restored settings; sign in again with the password from the backup. A backup file contains secrets (dashboard password, PPPoE login), so keep downloads somewhere safe.
 - Risky buttons (kick, blacklist, enable HTTPS, remove an allow/block entry, clear all) ask you to **tap twice** — the second tap confirms.
 
 ---
