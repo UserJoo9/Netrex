@@ -206,6 +206,7 @@ export default function overview(ctx) {
       h("button", { class: "btn ghost sm", onclick: act(() => actions.rejectGuest(u.id)) }, t("dr.reject"))], { href: "#/people", label: "feed.open.people" }));
   for (const r of d.rogue || []) feed.push(fi("warn", "alert", t("feed.rogue"), [iso(r.mac || ""), r.ip ? iso(r.ip) : "", r.vendor || ""].filter(Boolean).join(" · "), null, { href: "#/people", focus: "rogue:" + (r.mac || ""), label: "feed.open.people" }));
   if (d.security?.default_password) feed.push(fi("warn", "lock", t("feed.defpw"), t("feed.defpw.sub"), null, { href: "#/system", tab: "account" }));
+  if (d.security?.wan_http) feed.push(fi("danger", "shield", t("feed.wanhttp"), t("feed.wanhttp.sub"), null, { href: "#/security" }));
   if ((d.security?.attack_new || 0) > 5)
     feed.push(fi("danger", "shield", t("feed.attack"), `${num(d.security.attack_new, 0)} ${t("feed.attack.sub")}`, [
       h("button", { class: "btn primary sm", onclick: act(() => api.post("/api/security/ack-attack")) }, t("feed.ack"))], { href: "#/security" }));

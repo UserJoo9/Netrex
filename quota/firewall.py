@@ -1909,6 +1909,49 @@ class FirewallManager:
     def recent_log(self, limit: int = 100) -> list[dict[str, Any]]:
         return list(reversed(self._log_ring[-limit:]))
 
+    def seed_log(self, events: list[dict[str, Any]]) -> int:
+        """Refill the in-memory ring from persisted DB events (newest-first
+        rows, as ``Database.list_events`` returns). The ring alone made the
+        Firewall log tab read "no events" after every restart even though
+        the same events were in the DB. Only firewall-category rows seed
+        the ring (sign-ins etc. live in the unified audit view), existing
+        ring entries are kept, and seeding twice adds nothing. Returns how
+        many entries were added."""
+        from quota.audit import classify
+        have = {(e.get("message"), round(float(e.get("ts") or 0)))
+                for e in self._log_ring}
+        added = 0
+        for row in reversed(events or []):  # oldest first -> ring order
+            msg = str(row.get("message") or "")
+            if classify(msg) != "firewall":
+                continue
+            try:
+                ts = float(row.get("ts"))
+            except (TypeError, ValueError):
+                continue
+            if (msg, round(ts)) in have:
+                continue
+            self._log_ring.append({"ts": ts,
+                                   "level": str(row.get("level") or "info"),
+                                   "message": msg})
+            have.add((msg, round(ts)))
+            added += 1
+        self._log_ring.sort(key=lambda e: e["ts"])
+        if len(self._log_ring) > 200:
+            del self._log_ring[:len(self._log_ring) - 200]
+        return added
+
+    async def seed_log_from_db(self, limit: int = 200) -> int:
+        """Seed the ring from the DB once it is empty (post-restart). A
+        non-empty ring is already live, so this is a no-op then."""
+        if self._log_ring or self._db is None:
+            return 0
+        try:
+            return self.seed_log(await self._db.list_events(limit))
+        except Exception:  # noqa: BLE001 — a log view must never break boot/API
+            log.exception("firewall: seed_log_from_db failed")
+            return 0
+
     def status(self) -> dict[str, Any]:
         return {
             "enabled": bool(self._config.get("enabled", True)),
