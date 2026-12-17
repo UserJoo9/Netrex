@@ -86,6 +86,7 @@ except ImportError:
     _passkeys = None  # type: ignore[assignment]
 from quota.tailscale import TailscaleManager
 from quota.engine import GATEWAY_MAC, EngineSnapshot, SnapshotHolder
+from quota.display import build_counts, is_gateway_mac, shaping_display
 from quota.history_analytics import get_history_analytics, get_live_traffic_analytics
 from quota.local_share import (
     MAX_LIVE_DIRECT_BYTES,
@@ -674,7 +675,8 @@ def create_app(
                      active_ips: Optional[set[str]] = None,
                      lan_usage: dict[str, int] | None = None,
                      ip6: str = "",
-                     ipv6_direct: bool = False) -> dict[str, Any]:
+                     ipv6_direct: bool = False,
+                     hostname: str = "") -> dict[str, Any]:
         """Device card. allowance/used/percent are the USER's aggregates (all of
         a user's devices report the same), ``state`` is the resolved block state
         (service.resolve_device_state) so a user cut reaches every device.
@@ -691,6 +693,10 @@ def create_app(
             "id": dev.id,
             "mac": dev.mac,
             "name": dev.name,
+            # Hostname the device announced (static-lease record), for the
+            # display label of an unnamed device; "" when unknown. The
+            # stored name above is never rewritten for display.
+            "hostname": hostname or "",
             # The gateway sentinel MAC would otherwise resolve to a real OUI
             # ("XEROX CORPORATION"); the box has no vendor.
             "vendor": "" if dev.mac == GATEWAY_MAC else vendor_for(dev.mac),
@@ -833,10 +839,15 @@ def create_app(
         active_ips = active_ips_getter() if active_ips_getter else None
         static_leases = await database.list_static_leases()
         static_ip6_map: dict[str, str] = {}
+        static_hostname_map: dict[str, str] = {}
         for _s_mac, _s_rows in _db.static_leases_by_mac(static_leases).items():
             _ip6 = next((r["ip6"] for r in _s_rows if r.get("ip6")), "")
             if _ip6:
                 static_ip6_map[_s_mac] = _ip6
+            _host = next((r["hostname"] for r in _s_rows
+                          if r.get("hostname")), "")
+            if _host:
+                static_hostname_map[_s_mac] = _host
         dynamic_ip6_map = ipv6_map_getter() if ipv6_map_getter else {}
         direct_macs = set(ipv6_direct_getter()) if ipv6_direct_getter else set()
         allowances = bundle.allowances
@@ -953,7 +964,8 @@ def create_app(
                 active_ips,
                 ip6=dev_ip6,
                 ipv6_direct=dev_mac in direct_macs,
-                lan_usage=lan_by_device.get(d.id))
+                lan_usage=lan_by_device.get(d.id),
+                hostname=static_hostname_map.get(dev_mac, ""))
             dev_view["daily_share_gb"] = float(d.daily_share_gb or 0.0)
             # VPN share tag: through / exempt / down / outside ("" = share off
             # or the box itself, which shows no tag).
@@ -1072,6 +1084,22 @@ def create_app(
             # top-bar indicator can read it without digging into wan_status;
             # None = not probed yet (pre-first-tick).
             "internet": (live.wan_status or {}).get("internet"),
+            # ONE counts object with named definitions (quota/display.py):
+            # every page renders these instead of recounting the payload
+            # with its own silent definition. Display only — accounting
+            # totals above still include the gateway box's own traffic.
+            "counts": build_counts(
+                [user_views[u.id] for u in users], devices_view,
+                device_records=len(devices), person_records=len(users),
+                package_gb=effective_total),
+            # Person- and device-level speed limits with source level, plus
+            # advisory warnings (never block saving, never change a value).
+            "shaping_display": shaping_display(
+                [user_views[u.id] for u in users],
+                await service.get_shaping_config()),
+            # Legacy record totals, kept for API compatibility: these count
+            # stored rows INCLUDING the gateway entity (and, for devices,
+            # blacklisted records). New UI must use "counts" above.
             "total_devices": len(devices),
             "total_users": len(users),
             "blocked_count": sum(1 for dv in devices_view if dv["blocked"]),
@@ -1821,6 +1849,13 @@ def create_app(
         users_map = {u.id: u.name for u in users_list}
         leases = {l.mac: l.ip for l in await database.list_leases()}
         live = holder.get()
+        hostnames = {}
+        for _mac, _rows in _db.static_leases_by_mac(
+                await database.list_static_leases()).items():
+            _host = next((r["hostname"] for r in _rows
+                          if r.get("hostname")), "")
+            if _host:
+                hostnames[_mac] = _host
         res = await get_live_traffic_analytics(
             db=database,
             devices=devices,
@@ -1829,6 +1864,7 @@ def create_app(
             users=users_map,
             selected_device_id=did,
             ip6_by_mac=(ipv6_map_getter() if ipv6_map_getter else None),
+            hostnames=hostnames,
         )
         if did is None and isinstance(res, dict):
             # The last few minutes of speed, kept here so a page refresh (or a
@@ -4498,22 +4534,46 @@ def create_app(
         rules = await database.get_vpn_routing_rules()
         rule_map = {f"{r.target_type}:{r.target_id}": r.route_vpn for r in rules}
 
+        # The gateway box is not a person/device for routing display: its
+        # own traffic is never VPN-share routed, so it is excluded here
+        # (it stays in the dashboard/topology payload and in accounting).
+        # Names stay raw ("" when unassigned) — the UI localizes the
+        # "Unknown person/device · MAC" label instead of a raw "User #id".
+        hostnames = {}
+        for _mac, _rows in _db.static_leases_by_mac(
+                await database.list_static_leases()).items():
+            _host = next((r["hostname"] for r in _rows
+                          if r.get("hostname")), "")
+            if _host:
+                hostnames[_mac] = _host
+        macs_by_user: dict[int, list[str]] = {}
+        for d in devices:
+            if d.user_id is not None and not is_gateway_mac(d.mac):
+                macs_by_user.setdefault(d.user_id, []).append(d.mac)
+
         users_list = []
         for u in users:
+            if u.protected:
+                continue
             route_vpn = rule_map.get(f"user:{u.id}", not u.vpn_bypass)
             users_list.append({
                 "id": u.id,
-                "name": u.name or f"User #{u.id}",
+                "name": u.name or "",
+                "device_macs": macs_by_user.get(u.id, []),
                 "route_vpn": route_vpn,
                 "route_vpn_effective": route_vpn and connected and share_enabled,
             })
 
         devices_list = []
         for d in devices:
+            if is_gateway_mac(d.mac):
+                continue
             route_vpn = rule_map.get(f"device:{d.id}", not d.vpn_bypass)
             devices_list.append({
                 "id": d.id,
-                "name": d.name or d.mac,
+                "name": d.name or "",
+                "hostname": hostnames.get(d.mac.lower().strip(), ""),
+                "vendor": vendor_for(d.mac),
                 "mac": d.mac,
                 "user_id": d.user_id,
                 "route_vpn": route_vpn,
