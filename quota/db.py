@@ -560,6 +560,16 @@ class Database:
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._conn: aiosqlite.Connection | None = None
+        #: bumped by every write that can change the rendered dnsmasq
+        #: domain-rule/tag config (domain rules, presets, device/user
+        #: DNS-server overrides, device ownership, static leases, the
+        #: schedule-sites setting). run.py's tick compares it against the
+        #: version it last rendered and skips the fetch+render of what
+        #: can be tens of thousands of rules when nothing moved. In-
+        #: process only: a restart starts at 0 with nothing rendered, so
+        #: the first sync always runs; writes from another process are
+        #: caught by the tick's periodic full check.
+        self.dns_rules_version = 0
         #: set by QuotaService while free mode is on: new usage is also recorded
         #: in free_usage so it can be excluded from the quota maths.
         self.free_mode = False
@@ -1013,6 +1023,9 @@ class Database:
 
     # -- devices -----------------------------------------------------------
 
+    def _bump_dns_rules_version(self) -> None:
+        self.dns_rules_version += 1
+
     async def upsert_device(self, mac: str, name: str = "",
                             quota_mode: str = QUOTA_AUTO,
                             fixed_gb: float | None = None,
@@ -1049,6 +1062,7 @@ class Database:
                 (mac, name, quota_mode, fixed_gb, now, user_id,
                  limit_down_mbps, limit_up_mbps))
             await self.conn.commit()
+            self._bump_dns_rules_version()  # new device -> new dnsmasq tag
         row = await self._fetch_one("SELECT * FROM devices WHERE mac=?", (mac,))
         return _row_to_device(row)  # type: ignore[arg-type]
 
@@ -1100,6 +1114,8 @@ class Database:
         await self.conn.execute(
             f"UPDATE devices SET {', '.join(sets)} WHERE id=?", args)
         await self.conn.commit()
+        if {"user_id", "dns_server"} & fields.keys():
+            self._bump_dns_rules_version()
         return await self.get_device(device_id)
 
     async def delete_device(self, device_id: int,
@@ -1135,6 +1151,7 @@ class Database:
         # (their dnsmasq tag would never be applied to anything again).
         await self.delete_domain_rules_by_scope(DNS_SCOPE_DEVICE, device_id)
         await self.conn.commit()
+        self._bump_dns_rules_version()
 
     async def set_device_state(self, device_id: int, state: str) -> None:
         await self.update_device(device_id, block_state=state)
@@ -1194,6 +1211,7 @@ class Database:
              int(guest), int(protected), int(exempt_quota),
              limit_down_mbps, limit_up_mbps, int(vpn_bypass)))
         await self.conn.commit()
+        self._bump_dns_rules_version()
         row = await self._fetch_one("SELECT * FROM users WHERE id=?",
                                     (cur.lastrowid,))
         return _row_to_user(row)  # type: ignore[arg-type]
@@ -1230,6 +1248,8 @@ class Database:
         await self.conn.execute(
             f"UPDATE users SET {', '.join(sets)} WHERE id=?", args)
         await self.conn.commit()
+        if "dns_server" in fields:
+            self._bump_dns_rules_version()
         return await self.get_user(user_id)
 
     async def delete_user(self, user_id: int, cascade: bool = True,
@@ -1266,6 +1286,7 @@ class Database:
         await self.conn.execute("DELETE FROM users WHERE id=?", (user_id,))
         await self.conn.commit()
         await self.delete_domain_rules_by_scope(DNS_SCOPE_USER, user_id)
+        self._bump_dns_rules_version()
         return len(rows)
 
     async def add_topup_user(self, user_id: int, extra_gb: float) -> None:
@@ -1487,6 +1508,7 @@ class Database:
         if await self.get_ip_for_mac(mac_clean) is None:
             await self.set_lease(mac_clean, ip_clean)
         await self.conn.commit()
+        self._bump_dns_rules_version()
         row = await self._fetch_one(
             f"SELECT {self._STATIC_COLS} FROM static_leases WHERE ip=?", (ip_clean,))
         return dict(row) if row else {}
@@ -1503,6 +1525,8 @@ class Database:
             cur = await self.conn.execute(
                 "DELETE FROM static_leases WHERE mac=?", (mac_clean,))
         await self.conn.commit()
+        if cur.rowcount > 0:
+            self._bump_dns_rules_version()
         return cur.rowcount > 0
 
     # -- bundle config ------------------------------------------------------
@@ -2152,10 +2176,14 @@ class Database:
                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
             (key, value))
         await self.conn.commit()
+        if key == "schedule_sites":  # rendered into the dnsmasq config
+            self._bump_dns_rules_version()
 
     async def delete_setting(self, key: str) -> None:
         await self.conn.execute("DELETE FROM settings WHERE key=?", (key,))
         await self.conn.commit()
+        if key == "schedule_sites":
+            self._bump_dns_rules_version()
 
     # -- new-device webhook alerts (issue #132) ------------------------------
 
@@ -2244,6 +2272,7 @@ class Database:
             (scope, scope_id, action, domain, target_ip, int(enabled),
              source, now))
         await self.conn.commit()
+        self._bump_dns_rules_version()
         row = await self._fetch_one(
             "SELECT * FROM domain_rules WHERE scope=? AND scope_id IS ? "
             "AND domain=? AND action=?", (scope, scope_id, domain, action))
@@ -2276,6 +2305,7 @@ class Database:
                  enabled=excluded.enabled, source=excluded.source""",
             rows)
         await self.conn.commit()
+        self._bump_dns_rules_version()
         return len(rows)
 
     async def get_domain_rule(self, rule_id: int) -> DomainRule | None:
@@ -2316,11 +2346,13 @@ class Database:
         await self.conn.execute(
             f"UPDATE domain_rules SET {', '.join(sets)} WHERE id=?", args)
         await self.conn.commit()
+        self._bump_dns_rules_version()
         return await self.get_domain_rule(rule_id)
 
     async def delete_domain_rule(self, rule_id: int) -> None:
         await self.conn.execute("DELETE FROM domain_rules WHERE id=?", (rule_id,))
         await self.conn.commit()
+        self._bump_dns_rules_version()
 
     async def delete_domain_rules_by_source(self, source: str) -> int:
         """Delete every rule with an exact ``source`` match (used to remove
@@ -2332,6 +2364,8 @@ class Database:
         await self.conn.execute(
             "DELETE FROM domain_rules WHERE source=?", (source,))
         await self.conn.commit()
+        if rows:
+            self._bump_dns_rules_version()
         return len(rows)
 
     async def delete_domain_rules_by_scope(self, scope: str, scope_id: int | None) -> int:
@@ -2344,6 +2378,8 @@ class Database:
             "DELETE FROM domain_rules WHERE scope=? AND scope_id IS ?",
             (scope, scope_id))
         await self.conn.commit()
+        if rows:
+            self._bump_dns_rules_version()
         return len(rows)
 
     # -- DNS blocklist presets ------------------------------------------------
@@ -2372,11 +2408,13 @@ class Database:
                  updated_at=excluded.updated_at""",
             (preset_id, int(enabled), scope, scope_id, domain_count, time.time()))
         await self.conn.commit()
+        self._bump_dns_rules_version()
 
     async def delete_preset_state(self, preset_id: str) -> None:
         await self.conn.execute(
             "DELETE FROM dns_presets WHERE preset_id=?", (preset_id,))
         await self.conn.commit()
+        self._bump_dns_rules_version()
 
     # -- Guest vouchers / access codes (Captive Portal) -----------------------
 
