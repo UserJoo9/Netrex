@@ -572,3 +572,125 @@ def test_nm_unchanged_profile_is_not_reapplied():
     assert _persist_nm_addresses(nm, "ens33", ["192.168.2.1/24", "192.168.1.110/24"],
                                  ["fd00:da7a:2::1/64"], "", pppoe_card=True)
     assert not any(c[:3] == ["nmcli", "connection", "modify"] for c in calls)
+
+
+def _nm_fake(current_v4="", current_v6="", modify_result=(0, "")):
+    """Fake nmcli for _persist_nm_addresses: active profile u1 on ens33."""
+    calls = []
+
+    def nm(argv):
+        calls.append(argv)
+        if argv == ["nmcli", "-g", "RUNNING", "general"]:
+            return 0, "running\n"
+        if argv[:3] == ["nmcli", "-g", "GENERAL.CON-UUID"]:
+            return 0, "u1\n"
+        if argv[:3] == ["nmcli", "-g", "ipv4.addresses"]:
+            return 0, current_v4
+        if argv[:3] == ["nmcli", "-g", "ipv6.addresses"]:
+            return 0, current_v6
+        if argv[:3] == ["nmcli", "-g", "ipv4.method"]:
+            return 0, "manual\n"
+        if argv[:3] == ["nmcli", "-g", "ipv6.method"]:
+            return 0, "auto\n"
+        if argv[:3] == ["nmcli", "-g", "ipv4.gateway"]:
+            return 0, "\n"
+        if argv[:3] == ["nmcli", "connection", "modify"]:
+            return modify_result() if callable(modify_result) else modify_result
+        return 0, ""
+
+    nm.calls = calls
+    return nm
+
+
+def _modify_calls(nm):
+    return [c for c in nm.calls if c[:3] == ["nmcli", "connection", "modify"]]
+
+
+def test_nm_bare_ipv6_readback_is_written_back_with_prefix(monkeypatch):
+    """Live-box regression: NM reports the ULA gateway without /64, the old
+    code fed the bare address back into `connection modify`, NM rejected it
+    ("Invalid IPv6 address ...") and every reconcile retried and failed."""
+    from quota import startup_health
+    from quota.startup_health import _persist_nm_addresses
+    monkeypatch.setattr(startup_health, "_PERSIST_FAILURES", {})
+    nm = _nm_fake(current_v4="192.168.1.110\n",
+                  current_v6="fd00\\:da7a\\:2\\:\\:1\n")
+    assert _persist_nm_addresses(
+        nm, "ens33", ["192.168.2.1/24", "192.168.1.110/24"],
+        ["fd00:da7a:2::1/64"], "")
+    change = _modify_calls(nm)[0]
+    assert change[change.index("ipv6.addresses") + 1] == "fd00:da7a:2::1/64"
+    assert change[change.index("ipv4.addresses") + 1] == \
+        "192.168.1.110/24,192.168.2.1/24"
+
+
+def test_nm_bare_readback_matching_desired_is_unchanged(monkeypatch):
+    """NM reporting bare addresses that already match the desired CIDR set
+    is not a change: no modify/reapply churn every minute."""
+    from quota import startup_health
+    from quota.startup_health import _persist_nm_addresses
+    monkeypatch.setattr(startup_health, "_PERSIST_FAILURES", {})
+    nm = _nm_fake(current_v4="192.168.2.1, 192.168.1.110\n",
+                  current_v6="fd00\\:da7a\\:2\\:\\:1\n")
+    assert _persist_nm_addresses(
+        nm, "ens33", ["192.168.2.1/24", "192.168.1.110/24"],
+        ["fd00:da7a:2::1/64"], "")
+    assert _modify_calls(nm) == []
+    assert not any("reapply" in c for c in nm.calls)
+
+
+def test_nm_bare_desired_addresses_get_configured_prefix(monkeypatch):
+    """Bare desired addresses are normalized too, with the caller's prefix
+    length (derived from the ULA config), not a blind hardcode."""
+    from quota import startup_health
+    from quota.startup_health import _persist_nm_addresses
+    monkeypatch.setattr(startup_health, "_PERSIST_FAILURES", {})
+    nm = _nm_fake()
+    assert _persist_nm_addresses(
+        nm, "ens33", ["192.168.2.1"], ["fd00:da7a:2::1"], "",
+        ipv4_prefix_len=24, ipv6_prefix_len=56)
+    change = _modify_calls(nm)[0]
+    assert change[change.index("ipv4.addresses") + 1] == "192.168.2.1/24"
+    assert change[change.index("ipv6.addresses") + 1] == "fd00:da7a:2::1/56"
+
+
+def test_persist_failure_logs_once_backs_off_and_clears(monkeypatch, caplog):
+    """The same persist failure must not spam ERROR every reconcile: log
+    once per distinct message, retry with backoff (manual force bypasses),
+    and clear the state on success so a later failure logs again."""
+    import logging
+
+    from quota import startup_health
+    from quota.startup_health import _persist_nm_addresses
+    monkeypatch.setattr(startup_health, "_PERSIST_FAILURES", {})
+    clock = [1000.0]
+    monkeypatch.setattr(startup_health, "_now", lambda: clock[0])
+    outcome = {"result": (1, "Error: failed to modify ipv6.addresses")}
+    nm = _nm_fake(modify_result=lambda: outcome["result"])
+    args = (nm, "ens33", ["192.168.2.1/24"], ["fd00:da7a:2::1/64"], "")
+
+    with caplog.at_level(logging.DEBUG, logger="quota.startup_health"):
+        assert _persist_nm_addresses(*args) is False
+        assert len(_modify_calls(nm)) == 1
+        clock[0] += 30                       # inside the 60 s backoff
+        assert _persist_nm_addresses(*args) is False
+        assert len(_modify_calls(nm)) == 1   # not retried yet
+        clock[0] += 31                       # backoff elapsed: retry
+        assert _persist_nm_addresses(*args) is False
+        assert len(_modify_calls(nm)) == 2
+        # a manual repair forces an immediate retry past the longer backoff
+        assert _persist_nm_addresses(*args, force=True) is False
+        assert len(_modify_calls(nm)) == 3
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(errors) == 1, [r.getMessage() for r in errors]
+        assert "could not persist LAN addresses on ens33" in \
+            errors[0].getMessage()
+
+        outcome["result"] = (0, "")
+        assert _persist_nm_addresses(*args, force=True) is True
+        assert startup_health._PERSIST_FAILURES == {}
+
+        outcome["result"] = (1, "Error: something else broke")
+        assert _persist_nm_addresses(*args) is False
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(errors) == 2              # cleared state logs again
