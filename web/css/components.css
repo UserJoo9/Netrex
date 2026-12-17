@@ -341,6 +341,7 @@ textarea.input{height:auto;min-height:120px;padding:10px 12px;resize:vertical;fo
 .field:has(>select[hidden]){display:none}
 .opt .chip{display:inline-flex;width:max-content;vertical-align:middle}
 .logs{margin:0;max-height:520px;overflow:auto;padding:14px;border:1px solid var(--line);border-radius:var(--r-sm,12px);background:color-mix(in srgb,var(--bg) 60%,transparent);font:12px/1.55 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;color:var(--text-2)}
+.btn.ghost.on{background:var(--surface-3);color:var(--text)}
 
 .ins-row{padding:12px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
 .ins-row:first-child{border-top:0}

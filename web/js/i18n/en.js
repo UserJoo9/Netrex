@@ -788,6 +788,8 @@ export default {
   "logs.trunc": "truncated",
   "logs.search": "Search logs…",
   "logs.refresh": "Refresh",
+  "logs.auto": "Auto-refresh",
+  "logs.auto.d": "Reload the log every few seconds while this tab is open",
   "logs.loading": "Loading…",
   "logs.export": "Export",
   "logs.none": "No log lines.",

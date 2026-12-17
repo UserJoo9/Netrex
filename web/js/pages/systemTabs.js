@@ -180,17 +180,48 @@ export function updatesTab(ctx) {
 }
 
 /* ---------------- Logs ---------------- */
-const lg = { data: null, loading: false, level: "ALL", q: "", failAt: 0 };
+const lg = { data: null, loading: false, level: "ALL", q: "", failAt: 0, timer: null, view: null, auto: true };
 // match the level column ("2026-10-24 17:10:49,044 WARNING quota.x: ..."), not any "error" word inside the message
 const lvlOk = (l) => { if (lg.level === "ALL") return true; const m = /^\S+\s+\S+\s+([A-Z]+)\b/.exec(l); return m ? m[1] === lg.level : l.toUpperCase().includes(lg.level); };
 async function loadLogs(ctx) {
   if (lg.loading) return; lg.loading = true;
-  try { lg.data = await api.get("/api/logs?limit=600"); } catch (e) { lg.failAt = Date.now(); lg.err = e.message; } finally { lg.loading = false; ctx.touch(); }
+  // Lines are newest-first: new lines land on TOP. Remember where the
+  // reader is so a refresh keeps the same lines in view instead of
+  // shoving them down; a reader parked at the top follows the newest.
+  const old = lg.view && document.contains(lg.view) ? lg.view : null;
+  const top = old ? old.scrollTop : 0, height = old ? old.scrollHeight : 0;
+  const before = lg.data ? (lg.data.lines || []).join("\n") : null;
+  const prevErr = lg.err || "";
+  try { lg.data = await api.get("/api/logs?limit=600"); lg.err = ""; } catch (e) { lg.failAt = Date.now(); lg.err = e.message; } finally {
+    lg.loading = false;
+    const after = lg.data ? (lg.data.lines || []).join("\n") : null;
+    if (after !== before || (lg.err || "") !== prevErr) {
+      ctx.touch();
+      if (old && top > 24) requestAnimationFrame(() => {
+        if (lg.view && document.contains(lg.view)) lg.view.scrollTop = top + Math.max(0, lg.view.scrollHeight - height);
+      });
+    }
+  }
+}
+// Auto-refresh while the logs tab is on screen; pauses in a hidden
+// browser tab and stops when another page/tab replaces the log view
+// (the next visit to the tab starts it again from logsTab).
+function pollLogs(ctx) {
+  if (lg.timer) return;
+  lg.timer = setInterval(() => {
+    if (!String(location.hash).startsWith("#/system") || !(lg.view && document.contains(lg.view))) {
+      clearInterval(lg.timer); lg.timer = null; return;
+    }
+    if (document.hidden || !lg.auto) return;
+    loadLogs(ctx);
+  }, 5000);
 }
 export function logsTab(ctx) {
   if (!lg.data && Date.now() - lg.failAt > 10000) loadLogs(ctx);
+  pollLogs(ctx);
   const lines = (lg.data?.lines || []).filter((l) => lvlOk(l) && (!lg.q || l.toLowerCase().includes(lg.q.toLowerCase())));
   const view = h("pre", { class: "logs ltr" }, lines.length ? lines.join("\n") : t("logs.none"));
+  lg.view = view;
   const exportLogs = () => { const a = h("a", { href: URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/plain" })), download: `quota-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt` }); document.body.append(a); a.click(); a.remove(); };
   const search = h("input", { type: "search", class: "input", placeholder: t("logs.search"), value: lg.q, "aria-label": t("logs.search"), oninput: (e) => { lg.q = e.target.value; const l2 = (lg.data?.lines || []).filter((l) => lvlOk(l) && (!lg.q || l.toLowerCase().includes(lg.q.toLowerCase()))); view.textContent = l2.length ? l2.join("\n") : t("logs.none"); } });
   return h("section", { class: "card" },
@@ -198,6 +229,7 @@ export function logsTab(ctx) {
     h("div", { class: "toolbar", style: { "margin-bottom": "12px" } },
       h("div", { class: "seg", role: "group" }, ["ALL", "INFO", "WARNING", "ERROR"].map((l) => h("button", { type: "button", class: lg.level === l ? "on" : "", "aria-pressed": String(lg.level === l), onclick: () => { lg.level = l; ctx.touch(); } }, l))),
       h("label", { class: "search", style: { flex: "1", "min-width": "180px" } }, icon("search", 18), search),
+      h("button", { type: "button", class: "btn ghost sm" + (lg.auto ? " on" : ""), "aria-pressed": String(lg.auto), title: t("logs.auto.d"), onclick: () => { lg.auto = !lg.auto; if (lg.auto) loadLogs(ctx); ctx.touch(); } }, t("logs.auto")),
       h("button", { type: "button", class: "btn ghost sm", onclick: () => loadLogs(ctx) }, lg.loading ? t("logs.loading") : t("logs.refresh")),
       h("button", { type: "button", class: "btn primary sm", onclick: exportLogs }, t("logs.export"))),
     lg.err && !lg.data ? h("div", { class: "empty" }, lg.err) : view);

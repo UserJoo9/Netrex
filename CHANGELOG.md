@@ -8,6 +8,11 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Fixed
+- **The dashboard stays responsive while Netrex does its regular housekeeping.** The checks that run every few seconds — seeing which devices are connected and keeping the domain-blocking rules up to date — no longer hold everything else up: the connected-device check runs in the background and finishes as soon as devices answer instead of always waiting the full time, and the blocking rules are only rebuilt when something actually changed (a rule, a preset, a device's DNS setting) instead of being rebuilt from scratch on every check. With a large blocklist this could previously take over a second each time. Nothing about which sites are blocked or which devices show as connected changes.
+- **The system log no longer fills with the same line over and over.** When the exact same message repeats, it is written once and then summarized ("repeated N more times") instead of being printed on every check. Different messages are never hidden, and the first occurrence always appears straight away.
+- **The System logs page now keeps itself up to date.** While the logs tab is open it refreshes every few seconds (there is an "Auto-refresh" button to turn that off), pauses while the browser tab is hidden, and keeps your place if you have scrolled down to read older lines. Search and the level filter keep working as before.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.
