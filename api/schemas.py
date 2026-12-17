@@ -492,10 +492,27 @@ class DnsPresetEnable(BaseModel):
     scope_id: Optional[int] = None
 
 
+class DnsRuleGroup(BaseModel):
+    """One bulk-import group, identified the way the grouped list shows it:
+    (source, scope, scope_id, action). Only import sources are accepted by
+    the group endpoints — manual and preset rows are never bulk-touched
+    through them."""
+
+    source: str = Field(..., min_length=1, max_length=128)
+    scope: str = Field("global", pattern="^(global|user|device)$")
+    scope_id: Optional[int] = None
+    action: str = Field("block", pattern="^(block|allow|redirect)$")
+
+
+class DnsRuleGroupUpdate(DnsRuleGroup):
+    enabled: bool
+
+
 class DnsImportRequest(BaseModel):
     """Paste raw hosts-format or AdBlock-Plus-format blocklist text and turn
-    it into domain_rules rows (source='import'). ``format`` picks the
-    parser; "auto" tries hosts-format first, then AdBlock-Plus."""
+    it into domain_rules rows (source='import:<id>', one id per import).
+    ``format`` picks the parser; "auto" tries hosts-format first, then
+    AdBlock-Plus."""
 
     text: str = Field(..., min_length=1)
     format: str = Field("auto", pattern="^(auto|hosts|adblock)$")
