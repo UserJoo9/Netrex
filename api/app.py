@@ -63,6 +63,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          VpnRoutingUpdateRequest, VpnSettingsUpdate,
                          DiskShareAccess, DiskShareCreate, FactoryReset, GatewayOff, SystemRestart,
                          ScheduleBody, SchedulePause, ScheduleSites,
+                         ClockClientTime,
                          WanRenewConfig, WanTest, WanUpdate,
                          TailscaleDisconnect)
 from api import waf as _waf
@@ -80,6 +81,7 @@ from quota.guest_state import is_pending_guest
 from quota.service_name import service_name
 from quota.guest_vouchers import VoucherAttemptLimiter, generate_voucher_code
 from quota import totp as _totp
+from quota.clock_check import ClockMonitor
 try:  # Optional for existing installations that have not installed the new dependency.
     from quota import passkeys as _passkeys
 except ImportError:
@@ -395,6 +397,7 @@ def create_app(
     tailscale_manager: Optional[object] = None,
     disk_share_manager: Optional[object] = None,
     schedule_apply: Optional[Callable[[], object]] = None,
+    clock_monitor: Optional[ClockMonitor] = None,
     schedule_sites_apply: Optional[Callable[[], object]] = None,
     upnp_get: Optional[Callable[[], Any]] = None,
     upnp_save: Optional[Callable[[dict], Any]] = None,
@@ -422,6 +425,28 @@ def create_app(
                   else None)
 
     voucher_attempts = VoucherAttemptLimiter()
+
+    # Clock-skew monitor (quota/clock_check.py). Production wiring (run.py)
+    # passes the real one and the lifespan runs its startup + hourly checks;
+    # without one (tests / degraded boot) a browser-only monitor still lets
+    # an authenticated dashboard visit flag a skewed gateway clock, and no
+    # network reference is ever contacted from here.
+    clock = clock_monitor or ClockMonitor(
+        fetchers=[],
+        timezone_name=getattr(service, "timezone_name", "") or "")
+    app.state.clock_monitor = clock
+
+    def _clock_payload() -> dict[str, Any]:
+        now = service._now()
+        payload = clock.state(box_now=now.timestamp())
+        payload["utc_offset_min"] = int(
+            (now.utcoffset() or _dt.timedelta()).total_seconds() // 60)
+        if not payload.get("timezone"):
+            payload["timezone"] = (
+                getattr(service, "timezone_name", "")
+                or getattr(service.tz, "key", "")
+                or now.tzname() or "")
+        return payload
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request,
@@ -1080,6 +1105,11 @@ def create_app(
             # "Update available" notification (None = not wired — tests /
             # degraded boot; the JS treats it as "no updater").
             "update": (await updater.state()) if updater is not None else None,
+            # Gateway clock verdict (quota/clock_check.py): the banner above
+            # every page warns when the box clock disagrees with a trusted
+            # reference by more than the threshold. Schedules keep running
+            # on gateway time either way - this only makes skew visible.
+            "clock": _clock_payload(),
             # Security alerting (authentication hardening): counts for the
             # dashboard banner + the WAN/TLS posture. The admin SEES an active
             # attack (failed-login clusters + WAF blocks in the last hour), not
@@ -3377,12 +3407,19 @@ def create_app(
 
     async def _schedules_payload() -> dict[str, Any]:
         now = service._now()
+        clock_payload = _clock_payload()
         return {
             "schedules": await service.schedule_overview(now),
             "sites": await service.schedule_sites(),
             "now": now.isoformat(),
             "now_ts": now.timestamp(),
             "utc_offset_min": int((now.utcoffset() or _dt.timedelta()).total_seconds() // 60),
+            # Schedules execute in gateway time; name that timezone (and the
+            # clock verdict) so the page can show it and convert windows to
+            # the browser's timezone as a secondary line. Stored windows are
+            # returned exactly as configured - never reinterpreted.
+            "timezone": clock_payload["timezone"],
+            "clock": clock_payload,
         }
 
     @app.get("/api/schedules", dependencies=[Depends(_require_auth)])
@@ -3445,6 +3482,18 @@ def create_app(
             except Exception:  # noqa: BLE001
                 log.exception("schedules: applying allowed sites failed")
         return await _schedules_payload()
+
+    @app.post("/api/clock/client-time", dependencies=[Depends(_require_auth)])
+    async def clock_client_time(body: ClockClientTime) -> dict[str, Any]:
+        """Browser-clock reference for skew detection (epoch seconds).
+
+        Accepted only while no fresh NTP/HTTP verdict exists, so a wrong
+        browser clock can never overrule a trusted reference; the reply
+        carries the current verdict either way.
+        """
+        accepted = await asyncio.to_thread(
+            clock.record_browser_time, body.client_ts)
+        return {"accepted": accepted, "clock": _clock_payload()}
 
     @app.get("/api/logs", dependencies=[Depends(_require_auth)])
     async def logs(limit: int = 300) -> dict[str, Any]:
@@ -5142,6 +5191,10 @@ def create_app(
         disk_restore_task = asyncio.get_running_loop().create_task(_restore_disk_shares())
         disk_heal_task = asyncio.get_running_loop().create_task(_disk_heal_loop())
         waf_expiry_task = asyncio.create_task(_expire_waf_state())
+        # Startup + hourly gateway-clock check (only the run.py-wired
+        # monitor contacts NTP/HTTP; the browser-only fallback has no loop).
+        clock_task = (asyncio.get_running_loop().create_task(clock.run_forever())
+                      if clock_monitor is not None else None)
         try:
             yield
         finally:
@@ -5151,6 +5204,8 @@ def create_app(
             disk_restore_task.cancel()
             disk_heal_task.cancel()
             waf_expiry_task.cancel()
+            if clock_task is not None:
+                clock_task.cancel()
             await asyncio.gather(waf_expiry_task, return_exceptions=True)
             try:
                 await push_task

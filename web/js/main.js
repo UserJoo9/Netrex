@@ -1,5 +1,6 @@
 import { h, icon, mount } from "./core/dom.js";
 import { updateBanner } from "./components/updateNotice.js";
+import { clockBanner } from "./components/clockBanner.js";
 import { api, setUnauthorizedHandler } from "./core/api.js";
 import { startLive } from "./core/ws.js";
 import { t, setLang, getLang, num } from "./core/i18n.js";
@@ -153,7 +154,7 @@ function sidebar(s) {
       h("button", { type: "button", class: "icon-btn", "aria-label": t("common.logout"), title: t("common.logout"), onclick: logout }, icon("logout", 16))));
 }
 
-async function logout() { try { await api.post("/api/logout"); } catch { /* ignore */ } if (stopLive) stopLive(); stopLive = null; store.set({ authed: false, dashboard: null, live: false }); }
+async function logout() { stopBrowserTime(); try { await api.post("/api/logout"); } catch { /* ignore */ } if (stopLive) stopLive(); stopLive = null; store.set({ authed: false, dashboard: null, live: false }); }
 
 let lastRoute = null, lastDrawn = null, fullDraw = false;   // fullDraw: language/theme switch, nothing to carry over
 function renderShell() {
@@ -181,7 +182,7 @@ function renderShell() {
             h("button", { type: "button", class: lang === "en" ? "on" : "", "aria-pressed": String(lang === "en"), onclick: () => setLangTo("en") }, "EN")),
           h("button", { type: "button", class: "icon-btn", "aria-label": t(privacyHidden() ? "common.priv.show" : "common.priv.hide"), title: t(privacyHidden() ? "common.priv.show" : "common.priv.hide"), "aria-pressed": String(!privacyHidden()), onclick: () => { setPrivacyHidden(!privacyHidden()); rerender(); } }, icon(privacyHidden() ? "eyeoff" : "eye")),
           h("button", { type: "button", class: "icon-btn", "aria-label": t("common.theme"), title: t("common.theme"), onclick: () => { setPref("theme", dark ? "light" : "dark"); rerender(true); } }, icon(dark ? "sun" : "moon")))),
-      updateBanner(ctx), page));
+      updateBanner(ctx), clockBanner(ctx), page));
   // The sidebar is the same on almost every redraw (live snapshots arrive every few seconds): keep the node that
   // is already on screen, so its scrollbar and scroll position do not flicker / jump back to the top.
   const newSide = shell.querySelector(".side");
@@ -218,12 +219,26 @@ store.subscribe((s) => {
   if (s.authed) drawChanged(null, s);
 });
 
+// Send this browser's epoch (never wall time, so timezones do not enter
+// the comparison) as a clock-skew reference: once per sign-in, then hourly
+// while the dashboard stays open. The server only uses it while no fresh
+// NTP/HTTP verdict exists, so a wrong browser clock cannot blame a healthy
+// gateway; it exists for the WAN-down case, where it is the only reference.
+let clockTimer = null;
+function reportBrowserTime() {
+  api.post("/api/clock/client-time", { client_ts: Date.now() / 1000 })
+    .then(() => refresh()).catch(() => { /* skew check is best-effort */ });
+  if (!clockTimer) clockTimer = setInterval(reportBrowserTime, 3600 * 1000);
+}
+function stopBrowserTime() { if (clockTimer) { clearInterval(clockTimer); clockTimer = null; } }
+
 async function boot() {
   let me = { authenticated: false };
   try { me = await api.get("/api/me"); } catch { /* server unreachable */ }
   if (!me.authenticated) { loginNotice = me.replaced_by || null; store.set({ authed: false }); return; }
   loginNotice = null;
   store.set({ authed: true, route: routeId() });
+  reportBrowserTime();
   await refresh();
   maybeWelcome(refresh);
   startLiveShare();
@@ -233,6 +248,7 @@ async function boot() {
 }
 
 setUnauthorizedHandler(() => {
+  stopBrowserTime();
   if (stopLive) stopLive(); stopLive = null; closeDrawer();
   // Ask the server whether this session was replaced (and by whom) before the sign-in screen draws.
   api.get("/api/me").then((me) => { loginNotice = (me && me.replaced_by) || null; }).catch(() => {})
