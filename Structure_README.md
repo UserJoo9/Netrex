@@ -427,6 +427,53 @@ below.
 
 ---
 
+## Config + data backups (`quota/backup.py`)
+
+Dated archives of the whole box state in `<db dir>/backups/`
+(`netrex-backup-<yyyymmdd-hhmmss>-<reason>.tar.gz`, 0600 in a 0700 folder),
+separate from — and never touching — the update guard's single-generation
+rollback snapshot (`scripts/update_guard.sh` pending/last-good). Format
+`netrex-backup/1`: a sha256 manifest plus fixed entries only — `db`
+(consistent sqlite online-backup copy via `migration/bundle.snapshot_db`,
+stripping only `session_token` so a leaked archive cannot hijack a live
+session), `config` (`config.yaml` as-is), and `leases` / `tls_cert` /
+`tls_key` / `smb_credentials` when those files exist. Archives contain
+secrets (admin password hash, PPPoE login); every `/api/backup*` route is
+admin-authenticated and downloads/restores are written to the event log.
+
+**Scheduler**: `BackupManager.run_forever()` is its own asyncio loop started
+in `startup_core` (standby included), first check 120 s after boot, then
+every 60 s; the archive build runs in `asyncio.to_thread`, never on the
+15 s maintenance tick. Defaults ON / daily / keep 7 / 1 GB total cap
+(`backup:` in config.yaml seeds them; the dashboard values live in DB
+settings `backup_enabled` / `backup_interval_hours` / `backup_keep` and
+win once saved). Pruning enforces both the count and the total-size cap
+but always keeps the newest archive; a create is refused when free disk
+is below twice the DB size + 32 MB (snapshot and archive coexist briefly), and a failure is recorded
+(`backup_last_error`, shown in the UI) and retried at most hourly.
+
+**Restore**: the archive is fully validated before anything changes
+(manifest hashes, entry allow-list — no links, no duplicates, no
+manifest-supplied target paths — size caps, `PRAGMA integrity_check`, row
+counts, MAC/IP identifier validation, config parses; a bad identifier
+refuses the restore instead of warning). The admin types RESTORE (listed
+backup: JSON `{"confirm": "RESTORE"}`; upload: raw `.tar.gz` body streamed
+to disk under a 1 GB cap with an `X-Netrex-Confirm: RESTORE` header — the
+WAF skips body inspection for exactly this path and leaves the cap to the
+handler). The swap runs detached via `systemd-run` as
+`python -m quota.backup restore` (the factory-reset pattern): validate
+again, stop the service, snapshot the current state as a dated
+`pre-restore` archive, install each file via temp-file + `os.replace`
+(rolled back on any error), prune, start the service in a `finally`.
+Targets come only from this box's own config; `merge_config` keeps local
+paths/NIC names/web address/uplink IP, the current `wan_if` is preserved,
+`session_token` is cleared (sign in again with the backup's password),
+and TLS files land only at currently-configured paths (otherwise the
+restored config's TLS paths are blanked so HTTPS cannot point at another
+box's files). The migration identity files are never in an archive.
+
+---
+
 ## Moving to a new server (take-over, `quota/migration/`)
 
 Goal: install Netrex on a new machine on the SAME LAN without ever running two DHCP
@@ -2594,6 +2641,12 @@ updates:
   repo: UserJoo9/QuotaManager # GitHub owner/repo: releases + CHANGELOG.md
   interval_hours: 24          # release-check cadence (24 h gate persisted in
                               #   updates_state, so restarts never re-notify)
+
+backup:                       # scheduled config+data archives (System > Backup);
+  enabled: true               #   defaults only — dashboard toggle/cadence/keep
+  interval_hours: 24          #   are DB settings and win once saved
+  keep: 7                     # dated archives kept in <db dir>/backups/
+  max_total_mb: 1024          # total cap (newest always kept)
 ```
 
 > **Speed shaping is switched on in the dashboard, not in this YAML.**
@@ -2624,6 +2677,10 @@ sets a session cookie. The dashboard client uses the same endpoints.
 | GET | `/api/events?limit=30` | audit events |
 | GET | `/api/migration` | take-over state: this box (role, epoch, key fingerprint), discovered peers, current session (steps, code on the old box) |
 | POST | `/api/migration/scan` · `/connect` · `/code` · `/approve` · `/takeover` · `/cancel` | take-over flow: find servers; connect (`{"instance_id"}` or `{"addr","port"}`); type the code (`{"code"}`, new box); Approve (old box); Take over now (new box). Conflicts → 409. While the old box sends its final copy every other non-GET `/api/*` returns **423** |
+| GET | `/api/backup` | backup state (admin only — archives contain secrets): schedule settings, last/next run, last error, dated archive list + total size |
+| POST | `/api/backup/settings` · `/api/backup/run` | save schedule (`{enabled?, interval_hours? 1–720, keep? 1–30}`, prunes immediately) · create a manual archive now |
+| POST | `/api/backup/export` · GET `/api/backup/download/{name}` | download a fresh archive / a listed one (admin only; logged as an event) |
+| POST | `/api/backup/restore/{name}` · `/api/backup/restore` | restore a listed archive (`{"confirm": "RESTORE"}`) / an uploaded raw `.tar.gz` body (`X-Netrex-Confirm: RESTORE` header, streamed, 1 GB cap). Validated first, then scheduled detached: stop → pre-restore snapshot → atomic install → start |
 | GET | `/api/logs?limit=300` | tail of the rotating log (newest first) |
 | GET | `/api/history/{device_id}?window=24&limit=100` | a device's DNS browsing history — `top_domains`, `activity` (minute buckets), `recent` (latest queries), `total_queries`. Auth-gated; `window` hours clamped 1–336, `limit` capped. Bandwidth is NOT duplicated here — the History tab reads live/per-period bytes from the dashboard payload. Every `top_domains`/`recent` row also carries a `status` (`blocked`/`allowed`/`redirected`/`none`) from `dns_rules.resolve_domain_status`, powering the History tab's filter badges + quick-action buttons |
 | POST | `/api/devices/{id}/history/delete`, `/api/users/{id}/history/delete` | delete one device's (or every device of one person's) DNS browsing history for a period. Body `{period: 24h\|7d\|30d\|all\|custom, start?, end?, dry_run?}`; `custom` takes local `YYYY-MM-DDTHH:MM` bounds, both inclusive to the minute (400 when missing or reversed). `dry_run: true` only counts (`matched`) — the UI's confirmation step. Only `dns_history` is touched: `usage_daily` is the quota source, so used GB / allowances / bundle totals never change (`usage_changed: false`). Writes an Activity-log event. |
@@ -2797,6 +2854,8 @@ QuotaManager/
 │   ├── vpn_parser.py         # parse_vpn_link (VLESS/VMess/Trojan/Shadowsocks/WireGuard),
 │   │                         #   sing-box config generator, validation via sing-box check
 │   ├── upnp.py               # UPnP/NAT-PMP: miniupnpd supervisor, inet quota_upnp, router relay
+│   ├── backup.py             # dated config+data archives (System > Backup): scheduler off the
+│   │                         #   tick, retention count+size caps, export, validated detached restore
 │   ├── migration/            # server take-over: identity/role/epoch, LAN discovery, DHCP+ARP probes,
 │   │                         #   preflight, pairing code (TLS + X25519), bundle, network hand-off
 │   ├── tailscale.py          # built-in Tailscale remote access: status parse, install,
@@ -2865,6 +2924,7 @@ QuotaManager/
     ├── test_vpn.py           # VpnManager, link parsing, config generation, and REST API
     ├── test_upnp.py          # UPnP settings/renderers, supervisor with a fake host, relay, firewall hook, REST
     ├── test_migration.py     # take-over: code/MITM, discovery parsing, probes, bundle, hand-off order, 2-box E2E, 423 freeze
+    ├── test_backup.py        # dated archives, retention, tamper/traversal refusal, backup->mutate->restore, API auth/export/restore
     ├── test_tailscale.py     # Tailscale status/states/install/connect, API routes, firewall rule
     ├── test_new_ui.py        # dashboard at /, /ui/ redirect, no inline script/external URL, AR/EN key parity
     ├── test_flows.py         # live-traffic destination naming (DNS names, RDAP owners)
