@@ -2735,6 +2735,11 @@ def test_updates_round_trip(tmp_path, signed_release):
             assert r.status_code == 200, r.text
             assert r.json()["ok"] is False
             assert not installed
+            # the failed attempt is visible on the Updates tab, with a reason
+            attempt = c.get("/api/updates").json()["last_attempt"]
+            assert attempt["result"] == "failure"
+            assert attempt["version"] == "0.3.1"
+            assert attempt["reason"]
 
             signed_release["SHA256SUMS.sig"] = signature
             r = c.post("/api/updates/install")
@@ -2744,6 +2749,7 @@ def test_updates_round_trip(tmp_path, signed_release):
             st = c.get("/api/updates").json()
             assert st["available"] is False  # latest cleared after install
             assert st["last_install"]
+            assert st["last_attempt"]["result"] == "success"
     finally:
         _get_loop().run_until_complete(database.close())
 

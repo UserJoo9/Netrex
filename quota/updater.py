@@ -313,14 +313,69 @@ def _run_command(argv: list[str], timeout: float = 15.0) -> tuple[int, str]:
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
+def _sanitize_reason(text: Any, limit: int = 300) -> str:
+    """A short, displayable failure summary: whitespace collapsed, links and
+    credential-looking values removed. Installer / network errors can carry a
+    signed download URL or an embedded password; neither may reach the
+    dashboard, the persisted state, or the log."""
+    out = str(text or "")
+    out = re.sub(r"https?://\S+", "[link removed]", out)
+    out = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [removed]", out)
+    out = re.sub(
+        r"(?i)\b(token|password|passwd|secret|api[_-]?key|authorization)"
+        r"(\s*[:=]\s*)\S+", r"\1\2[removed]", out)
+    out = re.sub(r"\b[^\s/:@]+:[^\s/@]+@", "[credentials removed]@", out)
+    return " ".join(out.split())[:limit]
+
+
+def _normalize_attempt(raw: Any) -> dict[str, str] | None:
+    """The persisted last install attempt, normalized on read: anything
+    malformed (hand-edited / older state) reads as "no attempt", and the
+    reason is re-sanitized so a stored link can never surface."""
+    if not isinstance(raw, dict):
+        return None
+    at = str(raw.get("at", "") or "")[:40]
+    version = str(raw.get("version", "") or "")[:32]
+    result = str(raw.get("result", "") or "")
+    if result not in ("success", "failure") or not parse_version(version) \
+            or not re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", version):
+        return None
+    try:
+        _dt.datetime.fromisoformat(at)
+    except (ValueError, TypeError):
+        return None
+    trigger = str(raw.get("trigger", "") or "")
+    return {
+        "at": at,
+        "version": version,
+        "result": result,
+        "reason": _sanitize_reason(raw.get("reason", "")),
+        "trigger": trigger if trigger in ("auto", "manual") else "",
+    }
+
+
+def _attempt_age_sec(attempt: dict[str, str] | None) -> float | None:
+    if not attempt:
+        return None
+    try:
+        when = _dt.datetime.fromisoformat(attempt["at"])
+    except (ValueError, TypeError, KeyError):
+        return None
+    if when.tzinfo is None:
+        when = when.astimezone()
+    return time.time() - when.timestamp()
+
+
 # -- the manager -------------------------------------------------------------
 
 class Updater:
     """Version-check + optional auto-install, owned by the Gateway.
 
     State is persisted in the ``updates_state`` settings row (checked_at,
-    latest_version, changelog, last error) so a restart neither re-fires the
-    notification nor re-checks within the interval. ``current_version`` is the
+    latest_version, changelog, last error, and the last install attempt with
+    its result/reason) so a restart neither re-fires the notification nor
+    re-checks within the interval, and a failed install stays visible on the
+    Updates tab instead of living only in the log. ``current_version`` is the
     running app's version from ``quota/version.py``.
     """
 
@@ -356,6 +411,7 @@ class Updater:
         self._guard_root = Path(guard_root) if guard_root else GUARD_ROOT
         self._checking = False
         self._installing = False
+        self._install_scheduled = False
         self._install_lock = asyncio.Lock()
 
     # -- persisted helpers ---------------------------------------------------
@@ -363,9 +419,34 @@ class Updater:
     async def _get_state(self) -> dict[str, Any]:
         raw = await self.database.get_setting("updates_state", "{}")
         try:
-            return json.loads(raw) if raw else {}
+            state = json.loads(raw) if raw else {}
         except ValueError:
             return {}
+        if not isinstance(state, dict):
+            return {}
+        attempt = _normalize_attempt(state.get("last_attempt"))
+        if attempt is None:
+            state.pop("last_attempt", None)
+        else:
+            state["last_attempt"] = attempt
+        return state
+
+    async def _record_attempt(self, version: str, result: str, reason: str,
+                              trigger: str,
+                              updates: dict[str, Any] | None = None) -> None:
+        """Persist the last install attempt (best effort: a settings write
+        failure is logged, never allowed to mask the install's own result)."""
+        try:
+            s = await self._get_state()
+            s["last_attempt"] = {
+                "at": _now_iso(), "version": version, "result": result,
+                "reason": _sanitize_reason(reason), "trigger": trigger,
+            }
+            if updates:
+                s.update(updates)
+            await self.database.set_setting("updates_state", json.dumps(s))
+        except Exception:  # noqa: BLE001
+            log.exception("could not persist the last update attempt")
 
     async def _enabled(self) -> bool:
         return await self.database.get_setting("updates_enabled", "1") == "1"
@@ -378,7 +459,8 @@ class Updater:
         """Toggle the automatic check. Turning it ON clears a stale last-error
         so the card never resurrects an old failure — the next check reports
         fresh (a disabled box that failed once would otherwise show that error
-        forever)."""
+        forever) — and re-evaluates a known pending update when auto-install
+        is already on."""
         await self.database.set_setting("updates_enabled",
                                         "1" if enabled else "")
         if enabled:
@@ -386,6 +468,69 @@ class Updater:
             if s.get("error"):
                 s["error"] = ""
                 await self.database.set_setting("updates_state", json.dumps(s))
+            if await self._auto_install():
+                await self._schedule_pending(force=True)
+
+    async def set_auto_install(self, enabled: bool) -> None:
+        """Toggle auto-install. Turning it ON re-evaluates a known pending
+        update at once (an explicit admin action, so it bypasses the 24 h
+        retry guard) instead of waiting for the next daily check — a box
+        whose last attempt failed would otherwise sit on the old version
+        with nothing to show for it. The check toggle stays the master:
+        with checks off, nothing is fetched or installed."""
+        await self.database.set_setting("updates_auto_install",
+                                        "1" if enabled else "")
+        if enabled and await self._enabled():
+            await self._schedule_pending(force=True)
+
+    def _attempt_blocks_auto(self, s: dict[str, Any], latest: str) -> bool:
+        """True while an automatic retry of ``latest`` must wait: the same
+        version was already attempted within the interval (the retry-storm
+        guard), or it already installed successfully."""
+        attempt = _normalize_attempt(s.get("last_attempt"))
+        if attempt is None or attempt["version"] != latest:
+            return False
+        if attempt["result"] == "success":
+            return True
+        age = _attempt_age_sec(attempt)
+        return age is not None and age < self.interval_sec
+
+    async def _schedule_pending(self, *, force: bool) -> bool:
+        """Schedule an install of the known pending update, if any. Returns
+        whether one was scheduled. ``force`` (a manual toggle-on) bypasses
+        the retry guard; a rolled-back (blocked) version is never scheduled
+        automatically either way."""
+        s = await self._get_state()
+        latest = str(s.get("latest_version", "") or "")
+        if not latest or not _gt(latest, self.current_version):
+            return False
+        if s.get("blocked_version", "") == latest:
+            return False
+        if not force and self._attempt_blocks_auto(s, latest):
+            return False
+        return self._schedule_install(trigger="auto", force=force)
+
+    def _schedule_install(self, *, trigger: str, force: bool = False) -> bool:
+        """Fire-and-forget install, at most one scheduled/running at a time
+        (the attempt itself is persisted, so the result stays visible)."""
+        if self._installing or self._install_scheduled:
+            return False
+        try:
+            asyncio.get_running_loop().create_task(
+                self._run_scheduled_install(trigger=trigger, force=force))
+        except RuntimeError:  # no running loop (sync context)
+            return False
+        self._install_scheduled = True
+        return True
+
+    async def _run_scheduled_install(self, *, trigger: str,
+                                     force: bool) -> None:
+        try:
+            await self.install_latest(trigger=trigger, force=force)
+        except Exception:  # noqa: BLE001 — install_latest records its result
+            log.exception("scheduled update install failed")
+        finally:
+            self._install_scheduled = False
 
     async def _fetch_release(self) -> dict[str, Any]:
         """``/releases/latest`` from the first candidate repository that
@@ -398,7 +543,8 @@ class Updater:
                     self._fetch_json, _releases_api(repo))
             except Exception as exc:  # noqa: BLE001 — try the next name
                 last = exc
-                log.info("release lookup on %s failed: %s", repo, exc)
+                log.info("release lookup on %s failed: %s", repo,
+                         _sanitize_reason(exc, 500))
                 continue
             if repo != self.repo:
                 log.info("updates now come from %s", repo)
@@ -431,8 +577,12 @@ class Updater:
             "error": "" if not enabled else s.get("error", ""),
             "changelog": s.get("changelog", []) if available else [],
             "checking": self._checking,
-            "installing": self._installing,
+            "installing": self._installing or self._install_scheduled,
             "last_install": s.get("last_install", ""),
+            # the last install attempt (auto or manual): when, which version,
+            # success/failure, and the sanitized reason — so a box that
+            # silently never updates says why on the Updates tab
+            "last_attempt": _normalize_attempt(s.get("last_attempt")),
             # the guard's verdict on the last update (ok / rolled_back /
             # rollback_failed + reason code); `acked` = the admin dismissed it
             "last_result": self._result_view(s, res),
@@ -495,9 +645,13 @@ class Updater:
 
 
     async def maybe_check(self) -> None:
-        """Run a check when due (interval elapsed AND enabled). No-op otherwise
-        — called from the maintenance tick, so a failure here must never
-        disturb the loop (check_now catches everything)."""
+        """Run a check when due (interval elapsed AND enabled). Between checks,
+        re-evaluate a known pending update whose last auto-install attempt
+        failed long ago (or never ran — e.g. the box restarted between the
+        check and the install): the 24 h attempt guard still prevents a
+        retry storm. No-op otherwise — called from the maintenance tick, so
+        a failure here must never disturb the loop (check_now catches
+        everything)."""
         try:
             await self.absorb_result()
         except Exception:  # noqa: BLE001 — a bad result file must not stop checks
@@ -511,6 +665,8 @@ class Updater:
         except (ValueError, TypeError):
             last = 0.0
         if time.time() - last < self.interval_sec:
+            if await self._auto_install():
+                await self._schedule_pending(force=False)
             return
         await self.check_now()
 
@@ -559,42 +715,58 @@ class Updater:
                     "info")
                 if await self._auto_install() and \
                         s.get("blocked_version", "") != latest:
-                    try:
-                        asyncio.get_running_loop().create_task(
-                            self.install_latest())
-                    except RuntimeError:  # no running loop (sync context)
-                        pass
+                    # install_latest itself enforces the 24 h attempt guard,
+                    # so repeated manual checks cannot storm the installer
+                    self._schedule_install(trigger="auto")
             return await self.state()
         except Exception as exc:  # noqa: BLE001 — a network error must never 500
-            log.warning("update check failed: %s", exc)
+            log.warning("update check failed: %s",
+                        _sanitize_reason(exc, 500))
             s = await self._get_state()
             s.update({"checked_at": _now_iso(),
-                      "error": str(exc)[:300]})  # keep the last known latest
+                      "error": _sanitize_reason(exc)})  # keep last known latest
             await self.database.set_setting("updates_state", json.dumps(s))
             return await self.state()
         finally:
             self._checking = False
 
-    async def install_latest(self) -> dict[str, Any]:
+    async def install_latest(self, trigger: str = "manual",
+                             force: bool = False) -> dict[str, Any]:
         """Download, authenticate, and install the latest release package.
 
         Serialized (``_install_lock``) so a manual "Install now" and an
         auto-install never double-run. The install runs under a transient
         systemd unit that survives the service being stopped by the package's
         ``prerm``; the box restarts the new version via ``postinst``.
+
+        Every real attempt (auto or manual) is persisted as ``last_attempt``
+        with its result and a sanitized reason, so a failure is visible on
+        the Updates tab, not only in the log. An automatic attempt of a
+        version already attempted within the interval is refused without
+        overwriting that record (retry-storm guard); ``force`` is the
+        explicit toggle-on re-evaluation. No-op refusals (nothing available,
+        a previous update still being verified) are not attempts and do not
+        overwrite the record either.
         """
+        trigger = trigger if trigger in ("auto", "manual") else "manual"
         async with self._install_lock:
             if self._installing:
                 return {"ok": False, "reason": "already installing"}
             if update_pending(self._guard_root):
                 # the previous update is still being verified (or rolled back)
                 return {"ok": False, "reason": "update-in-progress"}
+            latest = ""
             self._installing = True
             try:
                 st = await self.state()
                 latest = st["latest_version"]
                 if not st["available"]:
                     return {"ok": False, "reason": "no update available"}
+                if trigger == "auto" and not force and \
+                        self._attempt_blocks_auto(
+                            await self._get_state(), latest):
+                    return {"ok": False,
+                            "reason": "auto-install-recently-attempted"}
                 release = await self._fetch_release()
                 # save the working version + network state first (the guard
                 # rolls back to it if the new version does not bring the
@@ -606,26 +778,50 @@ class Updater:
                 ok, out = await asyncio.to_thread(
                     self._install_verified, release, latest, self.install_kind)
                 if not ok:
-                    log.error("update install failed: %s", out[-2000:])
+                    log.error("update install failed: %s",
+                              _sanitize_reason((out or "")[-2000:], 2000))
                     # Say WHY on the dashboard: the last lines of the package
-                    # manager's own output (the full text is in the log).
+                    # manager's own output (sanitized; more is in the log).
                     tail = " | ".join(
                         ln.strip() for ln in (out or "").splitlines()
                         if ln.strip())[-300:]
-                    return {"ok": False,
-                            "reason": "install failed" + (f": {tail}" if tail else " (see logs)")}
-                s = await self._get_state()
-                s["last_install"] = _now_iso()
-                s["latest_version"] = ""  # the running version catches up
-                await self.database.set_setting("updates_state", json.dumps(s))
-                await self.database.add_event(
-                    f"Update v{latest} installed — gateway restarting", "info")
+                    reason = _sanitize_reason(
+                        "install failed" + (f": {tail}" if tail else " (see logs)"))
+                    await self._record_attempt(latest, "failure", reason,
+                                               trigger)
+                    await self._attempt_event(latest, reason)
+                    return {"ok": False, "reason": reason}
+                await self._record_attempt(
+                    latest, "success", "", trigger,
+                    updates={"last_install": _now_iso(),
+                             # the running version catches up
+                             "latest_version": ""})
+                try:
+                    await self.database.add_event(
+                        f"Update v{latest} installed — gateway restarting",
+                        "info")
+                except Exception:  # noqa: BLE001 — the install already succeeded
+                    log.exception("could not log the installed update")
                 return {"ok": True, "version": latest}
             except Exception as exc:  # noqa: BLE001
-                log.exception("update install failed")
-                return {"ok": False, "reason": str(exc)[:300]}
+                reason = _sanitize_reason(exc) or exc.__class__.__name__
+                log.error("update install failed: %s",
+                          _sanitize_reason(exc, 500))
+                if latest:
+                    await self._record_attempt(latest, "failure", reason,
+                                               trigger)
+                    await self._attempt_event(latest, reason)
+                return {"ok": False, "reason": reason}
             finally:
                 self._installing = False
+
+    async def _attempt_event(self, latest: str, reason: str) -> None:
+        try:
+            await self.database.add_event(
+                f"Update to v{latest} could not be installed: {reason}",
+                "warn")
+        except Exception:  # noqa: BLE001 — visibility must not mask the result
+            log.exception("could not log the failed update attempt")
 
     # -- install plumbing ----------------------------------------------------
 
@@ -811,7 +1007,8 @@ def _verify_signature(directory: Path, checksums: Path, signature: Path) -> None
     except FileNotFoundError as exc:
         raise UpdateVerificationError("Release signature verifier gpgv is unavailable") from exc
     if rc != 0:
-        log.warning("Release signature verification failed: %s", output[-1000:])
+        log.warning("Release signature verification failed: %s",
+                    _sanitize_reason(output[-1000:], 1000))
         raise UpdateVerificationError("Release checksum signature could not be verified")
 
 

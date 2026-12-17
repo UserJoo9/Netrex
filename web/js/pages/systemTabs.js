@@ -156,6 +156,13 @@ export function updatesTab(ctx) {
   const res = updateResult(u);
   const resBox = res ? h("div", { class: "banner " + res.kind, role: "status" }, h("b", {}, t("upd.res.title") + " "), res.text, res.extra ? h("div", {}, res.extra) : null,
     !res.acked && res.kind !== "info" ? h("div", { class: "fa", style: { "margin-top": "8px" } }, h("button", { type: "button", class: "btn sm", onclick: run("ack", () => api.post("/api/updates/ack")) }, t("upd.res.dismiss"))) : null) : null;
+  // The last install attempt stays on the card (when, which version, how it
+  // ended, and why) — an auto-install that keeps failing must say so here,
+  // not only in the system log.
+  const att = u.last_attempt;
+  const attText = att ? `${new Date(att.at).toLocaleString()} · v${att.version} · ${t(att.result === "success" ? "upd.attempt.ok" : "upd.attempt.failed")}${att.trigger ? " · " + t("upd.attempt." + att.trigger) : ""}` : t("upd.attempt.none");
+  const attBox = att && att.result === "failure" && att.reason
+    ? h("p", { class: "sub", role: "alert", style: { color: "var(--warn)", "margin-top": "10px" } }, h("b", {}, t("upd.attempt.reason") + " "), h("span", { dir: "auto" }, att.reason)) : null;
   const row = (title, sub, on, fn) => h("div", { class: "row-sw", style: { padding: "12px 0" } }, h("div", {}, h("b", {}, title), h("span", {}, sub)), sw(on, title, fn));
   return h("div", { class: "grid" },
     h("section", { class: "card c12" },
@@ -163,7 +170,9 @@ export function updatesTab(ctx) {
       h("div", { class: "kv" },
         h("div", {}, h("span", { class: "k" }, t("upd.current")), h("span", { class: "v mono" }, u.current_version ? "v" + u.current_version : "—")),
         h("div", {}, h("span", { class: "k" }, t("upd.latest")), h("span", { class: "v mono" }, off ? "—" : u.latest_version ? "v" + u.latest_version : u.checking ? t("upd.st.checking") : "—")),
-        h("div", {}, h("span", { class: "k" }, t("upd.checked")), h("span", { class: "v" }, off || !u.checked_at ? (off ? "—" : t("upd.never")) : new Date(u.checked_at).toLocaleString()))),
+        h("div", {}, h("span", { class: "k" }, t("upd.checked")), h("span", { class: "v" }, off || !u.checked_at ? (off ? "—" : t("upd.never")) : new Date(u.checked_at).toLocaleString())),
+        h("div", {}, h("span", { class: "k" }, t("upd.attempt")), h("span", { class: "v" }, attText))),
+      attBox,
       resBox,
       u.error && !off ? h("p", { class: "sub", style: { color: "var(--warn)", "margin-top": "10px" } }, /403|forbidden/i.test(u.error) ? t("upd.err.403") : /timeout|timed ?out|urlopen|resolution|unreachable|refused/i.test(u.error) ? t("upd.err.net") : u.error) : null,
       h("div", { class: "fa", style: { "margin-top": "14px" } },
