@@ -58,6 +58,7 @@ button:focus-visible,input:focus-visible,a:focus-visible,[tabindex]:focus-visibl
 .sw i{position:absolute;top:2px;inset-inline-start:2px;width:18px;height:18px;border-radius:50%;background:var(--text-2);transition:inset-inline-start .18s,background .18s}
 .sw.on{background:var(--accent);border-color:transparent}
 .sw.on i{inset-inline-start:20px;background:var(--accent-ink)}
+.sw:disabled{opacity:.45;cursor:not-allowed}
 :root[data-fx=rich] .sw.on{box-shadow:0 0 16px -2px var(--accent)}
 .seg{display:inline-flex;padding:3px;gap:2px;border-radius:12px;background:var(--surface);border:1px solid var(--line)}
 .seg button{height:32px;padding:0 13px;border-radius:9px;color:var(--text-2);font-weight:600;font-size:13px;display:inline-flex;align-items:center;gap:7px}
