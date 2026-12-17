@@ -8,6 +8,10 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Added
+- **Opening the dashboard to the internet now asks first.** Turning on "Allow dashboard access from the internet" shows a confirmation that explains anyone online can reach the sign-in page, and whether HTTPS, two-factor sign-in and passkeys are on. Without HTTPS it refuses unless you tick "I understand" — your password would otherwise travel unencrypted. If internet access is already on without HTTPS, nothing changes by itself: a warning stays on the Overview and Security pages until you enable HTTPS or turn internet access off.
+- **One audit activity list (System → Logs).** Successful and failed sign-ins, sign-in lockouts, firewall bans and rule applies, and security-setting changes (internet access, HTTPS, login protection) now appear together, newest first, with a filter. The Firewall log on the Security page also survives restarts instead of starting empty.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.
