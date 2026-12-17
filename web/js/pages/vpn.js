@@ -1,5 +1,6 @@
 import { h, icon } from "../core/dom.js";
 import { t, num, iso } from "../core/i18n.js";
+import { deviceLabel, personLabel } from "../core/display.js";
 import { vpn, vpnApi, loadAll, loadStatus, loadNodes, loadRouting, loadSettings, loadLogs, nodeParams } from "../core/vpn.js";
 import { fmtBytes, toggle } from "../components/ui.js";
 import { openDialog } from "../components/dialog.js";
@@ -148,7 +149,8 @@ function nodes(ctx, st) {
 
 function routing(ctx) {
   const type = tab === "users" ? "user" : "device";
-  const visible = () => { const qq = query.trim().toLowerCase(); return (vpn.routing[tab] || []).filter((x) => !qq || (x.name || "").toLowerCase().includes(qq) || (x.mac || "").toLowerCase().includes(qq)); };
+  const labelOf = (x) => tab === "users" ? personLabel(x) : deviceLabel(x);
+  const visible = () => { const qq = query.trim().toLowerCase(); return (vpn.routing[tab] || []).filter((x) => !qq || labelOf(x).toLowerCase().includes(qq) || (x.mac || "").toLowerCase().includes(qq) || (x.device_macs || []).join(" ").toLowerCase().includes(qq)); };
   const set = async (items2, v) => {
     items2.forEach((x) => { x.route_vpn = v; }); ctx.touch();
     try { await Promise.all(items2.map((x) => vpnApi.route(type, x.id, v))); } catch (e) { fail(e); }
@@ -161,9 +163,9 @@ function routing(ctx) {
   const list = h("div", { class: "scroll", onscroll: (e) => { routeTop = e.currentTarget.scrollTop; } });
   requestAnimationFrame(() => { list.scrollTop = routeTop; });
   const fill = () => { if (!vpn.routingOk) return; const items = visible(); list.replaceChildren(...(items.length ? items.map((x) => h("div", { class: "route-row" },
-      h("div", { class: "grow" }, h("div", { class: "name" }, x.name), x.mac ? h("div", { class: "sub mono" }, iso(x.mac)) : null),
+      h("div", { class: "grow" }, h("div", { class: "name" }, labelOf(x)), x.mac ? h("div", { class: "sub mono" }, iso(x.mac)) : null),
       h("span", { class: "pill " + (x.route_vpn_effective ? "ok" : "") }, x.route_vpn_effective ? t("vpn.via_vpn") : t("vpn.direct")),
-      toggle(x.route_vpn, x.name, () => set([x], !x.route_vpn)))) : [h("div", { class: "empty" }, t("ov.nousers"))])); };
+      toggle(x.route_vpn, labelOf(x), () => set([x], !x.route_vpn)))) : [h("div", { class: "empty" }, t("ov.nousers"))])); };
   fill();
   if (!vpn.routingOk) list.replaceChildren(loadState(ctx, vpn.routingErr, () => loadRouting().catch(() => {})));
   // Why the pills read Direct even for Via-VPN rows: the server reports

@@ -145,7 +145,7 @@ function sidebar(s) {
     h("nav", { class: "nav", "aria-label": "Main" }, groups.map((g) => h("div", { class: "nav-group" }, h("div", { class: "nav-glabel" }, t(g.k)),
       g.items.map((r) => h("a", { class: "nav-i" + (s.route === r.id ? " on" : ""), href: "#/" + r.id, title: t("nav." + r.id), "aria-current": s.route === r.id ? "page" : null, onclick: () => store.set({ navOpen: false }) },
         icon(r.icon), h("span", { class: "nav-t" }, t("nav." + r.id)),
-        r.count && s.dashboard ? h("span", { class: "nav-badge" }, num(s.dashboard.users.filter((u) => !u.protected).length, 0)) : null))))),
+        r.count && s.dashboard ? h("span", { class: "nav-badge" }, num(s.dashboard.counts?.persons ?? s.dashboard.users.filter((u) => !u.protected).length, 0)) : null))))),
     b ? h("div", { class: "side-meter" }, h("div", { class: "sm-top" }, h("span", {}, t("side.bundle")), h("b", {}, num(pct, 0) + "%")),
       bar(pct), h("div", { class: "sm-sub" }, `${num(Math.max(0, b.remaining_gb))} ${t("common.gb")} ${t("side.left")}`)) : null,
     h("div", { class: "side-foot" }, h("span", { class: "av", style: { background: "linear-gradient(135deg,var(--accent),var(--accent-2))", color: "var(--accent-ink)" } }, initial),
@@ -164,7 +164,7 @@ function renderShell() {
   if (lastRoute !== s.route) { page.classList.add("enter"); lastRoute = s.route; }
   const dark = effTheme() === "dark", lang = getLang();
   const du = s.dashboard;
-  const sub = route.id === "people" ? (du ? `${num(du.users.filter((u) => !u.protected).length, 0)} ${t("sub.people")}` : "") : t(({ overview: "sub.overview", system: "sub.system", vpn: "sub.vpn", quota: "sub.quota", network: "sub.network", internet: "sub.internet", security: "sub.security", insights: "sub.insights", share: "sub.share", migration: "sub.migration" })[route.id] || "");
+  const sub = route.id === "people" ? (du?.counts ? `${num(du.counts.persons, 0)} ${t("pp.users")} · ${num(du.counts.devices, 0)} ${t("pp.devs")}` : du ? `${num(du.users.filter((u) => !u.protected).length, 0)} ${t("sub.people")}` : "") : t(({ overview: "sub.overview", system: "sub.system", vpn: "sub.vpn", quota: "sub.quota", network: "sub.network", internet: "sub.internet", security: "sub.security", insights: "sub.insights", share: "sub.share", migration: "sub.migration" })[route.id] || "");
   const setLangTo = (l) => { setPref("lang", l); rerender(true); };
   const root = document.getElementById("root");
   const keep = root.firstChild && lastDrawn === s.route && !fullDraw ? captureUi(root) : null, oldSide = root.querySelector(".side");

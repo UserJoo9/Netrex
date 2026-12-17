@@ -8,6 +8,13 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Fixed
+- **The numbers now agree between pages.** Overview, People & devices and Insights each counted people and devices their own way, so the same moment could show different totals, and the gateway box itself was counted as an extra person and an always-connected device. There is now one shared count with clear labels (people, devices, and stored records where that is what is being shown). The gateway box appears in its own section on the People page — still editable, and its own usage still counts against the bundle — instead of being mixed into the people list. It also no longer appears in the VPN routing list or the live analytics list.
+- **Unnamed people and devices say so clearly.** Instead of a raw internal label or a bare address, they now show as "Unknown person" or "Unknown device" with the address (and the name the device announced, or its maker, when known) until you give them a name.
+- **Exempt people no longer show a confusing percentage.** Someone exempt from quota used to show both "unlimited" and a percentage of an allowance that does not apply to them. The card now just shows the exempt badge.
+- **The Quota page shows how the package is divided.** It now states how much is allocated to people out of the package size, how much is reserved for the gateway box itself, and whether anything is left unallocated or the allowances add up to more than the package.
+- **Speed limits list shows person limits too.** The Network page only listed device speed caps, so limits set on a person looked missing. Both are now listed, each labelled as a person limit or a device limit. The page also warns — without blocking you from saving anything — when shaping is off while limits are set, when a line total is zero, when a limit is at or above the whole line speed, or when person limits add up to more than the line.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.
