@@ -39,6 +39,7 @@ from typing import Any, Optional
 
 from core import timeutil
 from quota import daily_plan as _dp
+from quota import identity as _identity
 from quota import schedules as _sch
 from quota import db as _db
 from quota.guest_state import is_pending_guest
@@ -1021,6 +1022,19 @@ class QuotaService:
                 dst = daily.get(dev.user_id, {})
                 out[dev.mac]["daily_blocked"] = True
                 out[dev.mac]["daily_cap_gb"] = dst.get("cap_gb", 0.0)
+        # Merged-away alias MACs mirror their survivor: the physical device
+        # returning under a rotated address keeps the survivor's person,
+        # allowance and block state (usage drain charges the survivor too).
+        by_id = {d.id: d for d in devices}
+        for alias_mac, survivor_id in (await self.db.list_device_aliases()).items():
+            survivor = by_id.get(survivor_id)
+            if survivor is None or alias_mac in out:
+                continue
+            entry = dict(out.get(survivor.mac) or {})
+            if not entry:
+                continue
+            entry["ip"] = leases.get(alias_mac, "")
+            out[alias_mac] = entry
         # Second pass: deny-listed MACs with NO device row (the admin deleted
         # the device/user — the MAC was blacklisted and never auto-registers).
         # The device still holds a lease, so the kernel must keep dropping its
@@ -1059,6 +1073,42 @@ class QuotaService:
                     "block_state": _db.BLOCK_ADMIN,
                 }
         return out
+
+    # -- device identity (quota/identity.py) --------------------------------
+
+    async def identity_settings(self) -> dict[str, Any]:
+        raw = await self.db.get_setting(_identity.SETTING_KEY, "")
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {}
+        return _identity.normalize_settings(data)
+
+    async def set_identity_settings(self, raw: dict[str, Any]) -> dict[str, Any]:
+        clean = _identity.normalize_settings(raw)
+        await self.db.set_setting(
+            _identity.SETTING_KEY, json.dumps(clean, sort_keys=True))
+        return clean
+
+    async def merge_suggestions(self) -> list[dict[str, Any]]:
+        from quota.engine import GATEWAY_MAC
+        devices = await self.db.list_devices()
+        return _identity.merge_suggestions(devices, gateway_mac=GATEWAY_MAC)
+
+    async def merge_devices(self, survivor_id: int,
+                            duplicate_id: int) -> dict[str, Any]:
+        result = await self.db.merge_devices(survivor_id, duplicate_id)
+        await self.db.add_event(
+            f"Device merged: {result['merged_mac']} folded into device "
+            f"#{survivor_id} (usage history preserved)", "info", survivor_id)
+        await self.recompute_allowances()
+        return result
+
+    async def archive_stale_devices(self) -> int:
+        settings = await self.identity_settings()
+        return await self.db.archive_stale_devices(
+            settings["archive_offline_days"],
+            now=self._now().timestamp())
 
     # -- internet schedules (quota/schedules.py) ------------------------------
 

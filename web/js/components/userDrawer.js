@@ -15,7 +15,9 @@ function settingsBlock(kind, o, run, withQuota, idleReason) {
   const isUser = kind === "user";
   const num_ = (v) => h("input", { class: "input", type: "number", min: "0", step: "any", value: String(v || 0), inputmode: "decimal" });
   const down = num_(o.limit_down_mbps), up = num_(o.limit_up_mbps), dns = h("input", { class: "input ltr", value: o.dns_server || "", placeholder: "1.1.1.1", spellcheck: "false", "aria-label": t("dr.dns") });
-  const modes = o.quota_mode === "disabled" ? ["disabled", "auto", "fixed"] : ["auto", "fixed"];
+  // "disabled" (0 GB, unassigned) is always selectable: parking a person
+  // out of the auto split must not require the fixed-0 workaround.
+  const modes = ["auto", "fixed", "disabled"];
   const mode = h("select", { class: "select" }, modes.map((m) => h("option", { value: m, selected: o.quota_mode === m }, t("dr.quota." + m))));
   const gb = h("input", { class: "input", type: "number", min: "0", step: "any", value: String(o.fixed_gb ?? 0) });
   const patch = isUser ? actions.patchUser : actions.patchDevice, dnsFn = isUser ? actions.dnsUser : actions.dnsDevice;
@@ -140,7 +142,13 @@ export function openDeviceDrawer(userId, deviceId, getDashboard, refresh) {
       h("div", {}, h("span", { class: "k" }, t("dr.mac")), h("span", { class: "v mono" }, iso(d.mac))),
       d.ip ? h("div", {}, h("span", { class: "k" }, t("dr.ip")), h("span", { class: "v mono" }, iso(d.ip))) : null,
       d.ip6 ? h("div", {}, h("span", { class: "k" }, t("dr.ip6")), h("span", { class: "v mono" }, iso(d.ip6))) : null,
-      d.vendor ? h("div", {}, h("span", { class: "k" }, t("dr.vendor")), h("span", { class: "v" }, d.vendor)) : null)));
+      d.vendor ? h("div", {}, h("span", { class: "k" }, t("dr.vendor")), h("span", { class: "v" }, d.vendor)) : null,
+      d.hostname ? h("div", {}, h("span", { class: "k" }, t("dr.hostname")), h("span", { class: "v" }, d.hostname)) : null,
+      d.mdns_name ? h("div", {}, h("span", { class: "k" }, t("dr.mdns")), h("span", { class: "v" }, d.mdns_name)) : null,
+      d.last_seen ? h("div", {}, h("span", { class: "k" }, t("dr.lastseen")), h("span", { class: "v" }, new Date(d.last_seen * 1000).toLocaleString())) : null)));
+    if (!d.gateway) body.push(h("div", { class: "kv" }, h("div", { class: "row-sw" },
+      h("div", {}, h("b", {}, t("dr.archive")), h("span", {}, t("dr.archive.sub"))),
+      sw(!!d.archived, t("dr.archive"), run(() => actions.archiveDevice(d.id, !d.archived))))));
     if (!d.gateway) body.push(settingsBlock("device", d, run, false, (getDashboard()?.shaping || {}).idle_reason));
     const ds = d.gateway ? null : deviceShare(d, u, run); if (ds) body.push(ds);
     body.push(recordsSection("device", d.id, d.name || d.mac, refresh));
@@ -159,7 +167,7 @@ export function openUserDrawer(userId, getDashboard, refresh) {
     const devices = u.devices || [], st = userStatus(u);
     const body = [
       h("div", { class: "dr-sec" }, h("h4", {}, t("dr.thisperiod")),
-        h("div", { class: "big" }, num(u.used_gb), h("small", {}, u.allowance_gb > 0 ? `${t("common.gb")} ${t("ov.of")} ${num(u.allowance_gb)} ${t("common.gb")}` : `${t("common.gb")} · ${t("pp.unlimited")}`)),
+        h("div", { class: "big" }, num(u.used_gb), h("small", {}, u.exempt_quota ? `${t("common.gb")} · ${t("pp.unlimited")}` : u.quota_mode === "disabled" ? `${t("common.gb")} · ${t("pp.st.unassigned")}` : `${t("common.gb")} ${t("ov.of")} ${num(u.allowance_gb)} ${t("common.gb")}`)),
         bar(u.allowance_gb > 0 ? u.percent : 0), h("div", {}, chip(st.cls.replace("chip", "").trim(), st.text))),
       h("div", { class: "dr-sec" }, netSplit({ wan: u.used_gb, lan: u.lan_used_gb })),
     ];

@@ -50,6 +50,8 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          FirewallGeoUpdate, FirewallUnbanRequest,
                          UpnpConfigUpdate, UpnpRemove,
                          DnsModeUpdate, AlertConfigUpdate, AlertTestRequest,
+                         IdentitySettingsUpdate, DeviceMergeRequest,
+                         DeviceArchiveRequest,
                          GuestUpdate, GuestVlanUpdate, GuestVoucherCreate, GuestVoucherRedeem,
                          UplinkFailoverUpdate,
                          HistoryDelete,
@@ -691,6 +693,11 @@ def create_app(
             "id": dev.id,
             "mac": dev.mac,
             "name": dev.name,
+            # learned identity hints + offline state (quota/identity.py)
+            "hostname": dev.hostname or "",
+            "mdns_name": dev.mdns_name or "",
+            "last_seen": dev.last_seen or 0,
+            "archived": bool(dev.archived),
             # The gateway sentinel MAC would otherwise resolve to a real OUI
             # ("XEROX CORPORATION"); the box has no vendor.
             "vendor": "" if dev.mac == GATEWAY_MAC else vendor_for(dev.mac),
@@ -3770,6 +3777,51 @@ def create_app(
         if not ok:
             raise HTTPException(502, error or "delivery failed")
         return {"ok": True}
+
+    # -- Device identity -----------------------------------------------------
+    # Learned names (DHCP hostname / mDNS), merge suggestions for rows that
+    # look like one physical device, the admin-confirmed merge itself, and
+    # offline archiving. Merging is never automatic.
+
+    @app.get("/api/identity/settings", dependencies=[Depends(_require_auth)])
+    async def get_identity_settings() -> dict[str, Any]:
+        return await service.identity_settings()
+
+    @app.post("/api/identity/settings", dependencies=[Depends(_require_auth)])
+    async def set_identity_settings(
+            body: IdentitySettingsUpdate) -> dict[str, Any]:
+        try:
+            return await service.set_identity_settings(body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/identity/suggestions",
+             dependencies=[Depends(_require_auth)])
+    async def identity_suggestions() -> dict[str, Any]:
+        return {"suggestions": await service.merge_suggestions()}
+
+    @app.post("/api/devices/{device_id}/merge",
+              dependencies=[Depends(_require_auth)])
+    async def merge_device(device_id: int,
+                           body: DeviceMergeRequest) -> dict[str, Any]:
+        try:
+            result = await service.merge_devices(device_id, body.duplicate_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return {"ok": True, **result}
+
+    @app.post("/api/devices/{device_id}/archive",
+              dependencies=[Depends(_require_auth)])
+    async def archive_device(device_id: int,
+                             body: DeviceArchiveRequest) -> dict[str, Any]:
+        dev = await database.get_device(device_id=device_id)
+        if dev is None:
+            raise HTTPException(404, "Device not found")
+        if dev.mac == GATEWAY_MAC:
+            raise HTTPException(400, "the gateway device cannot be archived")
+        await database.update_device(
+            device_id, archived=1 if body.archived else 0)
+        return {"ok": True, "archived": body.archived}
 
     # -- Guest vouchers --------------------------------------------------------
 
