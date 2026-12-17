@@ -52,7 +52,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          DnsModeUpdate, AlertConfigUpdate, AlertTestRequest,
                          GuestUpdate, GuestVlanUpdate, GuestVoucherCreate, GuestVoucherRedeem,
                          UplinkFailoverUpdate,
-                         HistoryDelete,
+                         HistoryDelete, Ipv6ToggleRequest,
                          LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
                          NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, ProfileUpdate, RechargeCreate, SetupComplete,
@@ -390,6 +390,8 @@ def create_app(
     waf_config: WafConfig | None = None,
     local_share_manager: LocalShareManager | None = None,
     ipv6_probe: Optional[object] = None,
+    ipv6_state_getter: Optional[Callable[[], dict]] = None,
+    ipv6_apply: Optional[Callable[[bool], object]] = None,
     ipv6_map_getter: Optional[Callable[[], dict[str, str]]] = None,
     ipv6_direct_getter: Optional[Callable[[], list[str]]] = None,
     tailscale_manager: Optional[object] = None,
@@ -4228,26 +4230,52 @@ def create_app(
         # a plain probe object (tests) is still accepted.
         return ipv6_probe() if callable(ipv6_probe) and not hasattr(ipv6_probe, "get_status") else ipv6_probe
 
-    @app.get("/api/network/ipv6/status", dependencies=[Depends(_require_auth)])
-    async def get_ipv6_status() -> dict[str, Any]:
+    def _ipv6_status_payload() -> dict[str, Any]:
         _p6 = _ipv6_probe()
         if _p6 is not None and hasattr(_p6, "get_status"):
             st = dict(_p6.get_status())
-            direct = ipv6_direct_getter() if ipv6_direct_getter else []
-            st["direct_device_macs"] = direct
-            st["direct_devices"] = len(direct)
-            return st
-        return {
-            "lan_ipv6_enabled": True,
-            "lan_prefix": "fd00:da7a:2::/64",
-            "lan_gateway": "fd00:da7a:2::1",
-            "lan_mode": "SLAAC + DHCPv6 (RFC 4862)",
-            "wan_ipv6_active": False,
-            "wan_ipv6_address": "",
-            "last_probe_time": 0.0,
-            "last_probe_status": "not_initialized",
-            "last_probe_details": "IPv6 probe not initialized",
-        }
+        else:
+            # No probe: either the admin turned local IPv6 off (the probe
+            # only runs while it is on) or it has not started yet. Report
+            # the configured state truthfully instead of claiming enabled.
+            state = ipv6_state_getter() if ipv6_state_getter else {}
+            enabled = bool(state.get("enabled", True))
+            st = {
+                "lan_ipv6_enabled": enabled,
+                "ipv6_mode": "checking" if enabled else "off",
+                "lan_prefix": state.get("prefix") or "fd00:da7a:2::/64",
+                "lan_gateway": state.get("gateway") or "fd00:da7a:2::1",
+                "lan_mode": "SLAAC + DHCPv6 (RFC 4862)",
+                "wan_ipv6_active": False,
+                "wan_ipv6_address": "",
+                "last_probe_time": 0.0,
+                "last_probe_status": "not_initialized" if enabled else "disabled",
+                "last_probe_details": ("IPv6 probe not initialized" if enabled
+                                       else "Local IPv6 is turned off"),
+            }
+        direct = ipv6_direct_getter() if ipv6_direct_getter else []
+        st["direct_device_macs"] = direct
+        st["direct_devices"] = len(direct)
+        return st
+
+    @app.get("/api/network/ipv6/status", dependencies=[Depends(_require_auth)])
+    async def get_ipv6_status() -> dict[str, Any]:
+        return _ipv6_status_payload()
+
+    @app.post("/api/network/ipv6/toggle", dependencies=[Depends(_require_auth)])
+    async def toggle_ipv6(body: Ipv6ToggleRequest) -> dict[str, Any]:
+        """Turn the local IPv6 (ULA) broadcast on/off and apply it now.
+
+        The gateway persists ``dhcp.ipv6_enable`` and reconciles dnsmasq,
+        sysctl, NAT and the probe; IPv4 DHCP/DNS/gateway are untouched."""
+        if ipv6_apply is None:
+            raise HTTPException(503, "IPv6 toggle unavailable")
+        await ipv6_apply(body.enabled)
+        await database.add_event(
+            "Local IPv6 (ULA) broadcast turned "
+            + ("on" if body.enabled else "off") + " from the dashboard",
+            "info")
+        return _ipv6_status_payload()
 
     @app.post("/api/network/ipv6/probe", dependencies=[Depends(_require_auth)])
     async def trigger_ipv6_probe() -> dict[str, Any]:

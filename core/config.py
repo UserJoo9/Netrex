@@ -66,13 +66,16 @@ class DhcpConfig:
     #: The box's static uplink IP + prefix on the router's LAN (e.g. 192.168.1.110/24).
     uplink_ip: str = ""
     lan_cidr: int = 24
-    #: IPv6 Dual-Stack settings
+    #: IPv6 Dual-Stack settings. ``ipv6_enable`` is the master switch for the
+    #: local ULA broadcast (SLAAC + DHCPv6); the dashboard's Internet page
+    #: toggles it and writes the choice back here. Default ON, as before.
+    #: (The old ``ipv6_enable_ra`` key never did anything and was removed;
+    #: the loader ignores unknown keys, so old config files still load.)
     ipv6_enable: bool = True
     ipv6_prefix: str = "fd00:da7a:2::/64"
     ipv6_gateway: str = "fd00:da7a:2::1"
     ipv6_pool_start: str = "::100"
     ipv6_pool_end: str = "::ffff"
-    ipv6_enable_ra: bool = True
     #: How often the ISP-IPv6 reachability probe runs (seconds). Short on
     #: purpose: it is one TCP connect, and the verdict opens/closes the IPv6
     #: WAN gate — a day-long gap would leave clients stalled on a dead route.

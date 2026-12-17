@@ -3135,6 +3135,50 @@ def test_ipv6_probe_can_be_supplied_late_through_a_getter(tmp_path):
     _get_loop().run_until_complete(database.close())
 
 
+def test_ipv6_toggle_endpoint_and_truthful_off_status(tmp_path):
+    """The ULA toggle applies through the gateway callback, and with local
+    IPv6 off (no probe running) the status says so instead of the old
+    hardcoded lan_ipv6_enabled=True."""
+    state = {"enabled": False, "prefix": "fd00:da7a:2::/64",
+             "gateway": "fd00:da7a:2::1"}
+    applied = []
+
+    async def fake_apply(enabled):
+        applied.append(enabled)
+        state["enabled"] = enabled
+
+    database = _db.Database(tmp_path / "ipv6-toggle.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder,
+                     ipv6_probe=lambda: None,
+                     ipv6_state_getter=lambda: dict(state),
+                     ipv6_apply=fake_apply)
+    with TestClient(app) as c:
+        _login(c)
+        st = c.get("/api/network/ipv6/status").json()
+        assert st["lan_ipv6_enabled"] is False and st["ipv6_mode"] == "off"
+        assert st["last_probe_status"] == "disabled"
+        st = c.post("/api/network/ipv6/toggle", json={"enabled": True}).json()
+        assert applied == [True]
+        assert st["lan_ipv6_enabled"] is True and st["ipv6_mode"] == "checking"
+        st = c.post("/api/network/ipv6/toggle", json={"enabled": False}).json()
+        assert applied == [True, False] and st["ipv6_mode"] == "off"
+    _get_loop().run_until_complete(database.close())
+
+    # Without a gateway callback the toggle is unavailable, not a fake success.
+    database2 = _db.Database(tmp_path / "ipv6-toggle2.db")
+    _get_loop().run_until_complete(database2.connect())
+    app2 = create_app(database2, QuotaService(database2, timezone="Africa/Cairo"),
+                      SnapshotHolder())
+    with TestClient(app2) as c:
+        _login(c)
+        assert c.post("/api/network/ipv6/toggle",
+                      json={"enabled": False}).status_code == 503
+    _get_loop().run_until_complete(database2.close())
+
+
 
 def test_lan_usage_is_reported_but_never_counted_against_the_bundle(client):
     """LOCAL (LAN) traffic is monitoring only: it shows per device / per user and

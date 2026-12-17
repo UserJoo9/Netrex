@@ -8,6 +8,12 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Added
+- **You can now turn local IPv6 off (or back on) from the Internet page.** Devices normally get a private IPv6 address on your home network even when your line has no IPv6 internet. If you would rather run IPv4 only, flip the new switch on the IPv6 card — it applies right away, is remembered after restarts and updates, and your internet, address assignment and DNS keep working either way. Nothing changes until you flip it: the switch starts in the same position your box already uses.
+
+### Changed
+- **An IPv4-only line no longer looks like an IPv6 fault.** When your provider gives no IPv6 internet, the IPv6 card now says "IPv4-only by design" and explains that devices use IPv4 for the internet while keeping their local addresses — instead of "Not available" with a failure message. The log also stops repeating the same "no IPv6" line every few minutes. If IPv6 internet was working and then breaks, you still get the warning, exactly as before.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.

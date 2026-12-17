@@ -572,3 +572,33 @@ def test_nm_unchanged_profile_is_not_reapplied():
     assert _persist_nm_addresses(nm, "ens33", ["192.168.2.1/24", "192.168.1.110/24"],
                                  ["fd00:da7a:2::1/64"], "", pppoe_card=True)
     assert not any(c[:3] == ["nmcli", "connection", "modify"] for c in calls)
+
+
+def test_remove_ipv6_nat_rules_touches_only_ip6():
+    """Toggle-off cleanup deletes the NAT66 + IPv6 DNS redirects and never
+    the IPv4 masquerade/redirects the gateway depends on."""
+    from quota.startup_health import remove_ipv6_nat_rules
+    chains = {
+        "postrouting": (
+            "ip saddr 192.168.2.0/24 masquerade # handle 3\n"
+            "ip6 saddr fd00:da7a:2::/64 masquerade # handle 4\n"),
+        "prerouting": (
+            "ip saddr 192.168.2.0/24 udp dport 53 redirect to :53 # handle 5\n"
+            "ip6 saddr fd00:da7a:2::/64 udp dport 53 redirect to :53 # handle 6\n"
+            "ip6 saddr fd00:da7a:2::/64 tcp dport 53 redirect to :53 # handle 7\n"),
+    }
+    deleted = []
+
+    def fake_run(argv):
+        if argv[1:3] == ["-a", "list"]:
+            return 0, chains[argv[-1]]
+        if argv[1] == "delete":
+            deleted.append((argv[-3], argv[-1]))
+            return 0, ""
+        return 1, "unexpected"
+
+    assert remove_ipv6_nat_rules(run=fake_run) == 3
+    assert deleted == [("postrouting", "4"), ("prerouting", "6"),
+                       ("prerouting", "7")]
+    # Missing chains (non-setup install) are a quiet no-op.
+    assert remove_ipv6_nat_rules(run=lambda argv: (1, "no chain")) == 0
