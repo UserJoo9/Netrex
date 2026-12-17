@@ -2336,7 +2336,7 @@ class Database:
         if action is not None:
             where.append("action=?")
             args.append(action)
-        else:
+        if source is None:
             if not include_presets:
                 where.append("source NOT LIKE 'preset:%'")
             if not include_imports:
