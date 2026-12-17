@@ -79,8 +79,11 @@ class UpnpSettings:
     max_lifetime: int = 86400
     #: extra ports that can never be mapped (on top of ALWAYS_BLOCKED)
     blocked_ports: list[int] = field(default_factory=list)
-    #: LAN mode: mirror mappings to the ISP router with UPnP
-    relay: bool = True
+    #: LAN mode: mirror mappings to the ISP router with UPnP. Off by
+    #: default: asking the ISP router to open ports is a second,
+    #: separate opt-in on top of enabling UPnP itself. A stored
+    #: setting (explicitly chosen) is always kept as-is.
+    relay: bool = False
     #: LAN mode: public IP of the router, only when it can't be read by UPnP
     ext_ip: str = ""
 
@@ -130,7 +133,7 @@ def normalize_settings(raw: Any) -> UpnpSettings:
         port_min=port_min, port_max=port_max,
         max_lifetime=_clamp(data.get("max_lifetime"), MIN_LIFETIME, 604800, 86400),
         blocked_ports=sorted(blocked)[:64],
-        relay=bool(data.get("relay", True)),
+        relay=bool(data.get("relay", False)),
         ext_ip=str(ext) if ext is not None and ext.version == 4 and ext.is_global else "",
     )
 

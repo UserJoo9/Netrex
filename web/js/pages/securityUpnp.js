@@ -58,8 +58,13 @@ export default function upnpTab(ctx) {
     h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("up.title")), h("span", { class: "sub" }, t("up.sub"))), chip(STATE_CHIP[st.state] || "", t("up.state." + st.state))),
       row(t("up.enable"), t("up.enable.d"), d.enabled, () => { d.enabled = !d.enabled; save(); }),
-      h("p", { class: "sub", style: { padding: "4px 0 8px" } }, msg, st.state === "running" && st.ext_ip ? ` ${st.ext_ip}` : "",
-        st.reason && ["error", "waiting"].includes(st.state) ? ` — ${st.reason}` : ""),
+      // Behind CGNAT port mapping can never work from the internet; the
+      // runtime already detects it, so say it as a warning here in the
+      // settings, not as a quiet status line the admin can miss.
+      st.state === "cgnat"
+        ? h("div", { class: "warnbox", role: "status" }, msg)
+        : h("p", { class: "sub", style: { padding: "4px 0 8px" } }, msg, st.state === "running" && st.ext_ip ? ` ${st.ext_ip}` : "",
+            st.reason && ["error", "waiting"].includes(st.state) ? ` — ${st.reason}` : ""),
       st.state === "not_installed" || st.state === "installing" || (d.enabled && !st.client_installed && lan)
         ? h("div", { class: "fa" }, h("button", { type: "button", class: "btn primary sm", disabled: up.busy || st.state === "installing", onclick: act("/api/upnp/install", null, "up.install.started") }, t("up.install")),
           h("span", { class: "sub mono ltr" }, st.install_cmd || "")) : null,

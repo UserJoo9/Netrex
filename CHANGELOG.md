@@ -8,6 +8,15 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Changed
+- **Used guest vouchers no longer show their full code.** In Network → Guest vouchers, a voucher that is still unused shows its code as before so you can hand it out; once it is used, expired or revoked, the list hides the code (only the last part stays visible so you can tell rows apart). If you really need the full code again, the new "Reveal code" button shows it — and that reveal is written in the event log.
+- **Geo-blocking now says why it cannot be turned on.** Netrex does not include a country map, and without one geo-blocking can never block anything. The switch in Security → Firewall is now disabled with that explanation instead of looking like it works. If it was left on with no map, it says nothing is being blocked and you can turn it off. Nothing about the firewall itself changed.
+- **UPnP no longer asks your ISP router to open ports unless you say so.** "Forward to the ISP router" (Security → UPnP) is now off by default for new setups; it is a separate choice on top of turning UPnP itself on (which is still off by default). If you already chose a setting, yours is kept exactly as it was. And when your provider gives you a shared (CGNAT) address — where ports cannot be opened from the internet at all — the UPnP page now shows that as a clear warning.
+- **Sharing a disk now warns you first.** The share dialogs say plainly that there is no password: anyone on your home network who is allowed internet access can open the share, and with writing allowed they can add, change or delete files. Sharing is still off until you create a share, and you can still limit a share to chosen devices afterwards.
+- **A new install starts with the simple, fast look.** No animated background and softer effects by default, so the dashboard feels quick from the first visit. System → Appearance has one-click "Simple & fast" and "Rich" presets. If your browser already uses the dashboard, your current look stays exactly as it is.
+- **The server-migration "Key" is now called what it is: a public key fingerprint.** It was never a secret — it is safe to show — and the page now says so.
+
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.

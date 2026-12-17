@@ -26,7 +26,8 @@ function shareDialog(ctx, d) {
   openDialog({ title: t("dk.share.title"), sub: `${diskName(d)} · ${fmtBytes(d.size)} · ${d.fstype}`, submitLabel: t("dk.share.go"),
     content: [
       h("div", { class: "field" }, h("label", {}, t("dk.name")), name, h("span", { class: "sub" }, t("dk.name.h"))),
-      h("label", { class: "row-sw", for: "dk-rw", style: { padding: "10px 0", cursor: "pointer" } }, h("div", {}, h("b", {}, t("dk.rw")), h("span", {}, t("dk.rw.d"))), rw)],
+      h("label", { class: "row-sw", for: "dk-rw", style: { padding: "10px 0", cursor: "pointer" } }, h("div", {}, h("b", {}, t("dk.rw")), h("span", {}, t("dk.rw.d"))), rw),
+      h("div", { class: "warnbox", role: "note" }, t("dk.risk"))],
     onSubmit: async () => {
       const r = await api.post("/api/disks/share", { uuid: d.uuid, name: name.value.trim(), writable: rw.checked });
       dk.data = r; dk.at = Date.now(); ctx.touch();
@@ -49,7 +50,8 @@ function networkDialog(ctx) {
       h("div", { class: "field" }, h("label", {}, t("dk.name")), name, h("span", { class: "sub" }, t("dk.name.h"))),
       h("div", { class: "field" }, h("label", {}, t("dk.net.user")), user, h("span", { class: "sub" }, t("dk.net.user.h"))),
       h("div", { class: "field" }, h("label", {}, t("dk.net.pass")), pass),
-      h("label", { class: "row-sw", for: "dk-nrw", style: { padding: "10px 0", cursor: "pointer" } }, h("div", {}, h("b", {}, t("dk.rw")), h("span", {}, t("dk.rw.d"))), rw)],
+      h("label", { class: "row-sw", for: "dk-nrw", style: { padding: "10px 0", cursor: "pointer" } }, h("div", {}, h("b", {}, t("dk.rw")), h("span", {}, t("dk.rw.d"))), rw),
+      h("div", { class: "warnbox", role: "note" }, t("dk.risk"))],
     onSubmit: async () => {
       const r = await api.post("/api/disks/share", { source: "network", remote: remote.value.trim(), name: name.value.trim(), user: user.value.trim(), password: pass.value, writable: rw.checked });
       dk.data = r; dk.at = Date.now(); ctx.touch();

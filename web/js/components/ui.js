@@ -9,7 +9,7 @@ export const avStyle = (id) => { const k = hue(id) + 170; return { background: `
 export const avatar = (name, id) => h("span", { class: "av", style: avStyle(id ?? name) }, (name || "?").trim().charAt(0).toUpperCase());
 
 // access switch (.sw): on = internet allowed
-export const sw = (on, label, onclick) => h("button", { type: "button", role: "switch", class: "sw" + (on ? " on" : ""), "aria-checked": String(!!on), "aria-label": label, onclick }, h("i"));
+export const sw = (on, label, onclick, disabled = false) => h("button", { type: "button", role: "switch", class: "sw" + (on ? " on" : ""), "aria-checked": String(!!on), "aria-label": label, disabled: !!disabled, onclick }, h("i"));
 export const toggle = (checked, label, onToggle) => sw(checked, label, onToggle);
 
 export function devIcon(d) {
