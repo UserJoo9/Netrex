@@ -8,6 +8,11 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Fixed
+- **Importing a blocklist no longer floods the domain-rules page.** An imported list used to appear as thousands of individual rows (hundreds of pages) mixed in with your own rules. Each import is now shown as one group with its domain count, and you can switch the whole list on or off, look inside it, or delete it in one go. Lists imported before this update are grouped the same way. Nothing you already imported is removed or switched off — it keeps working exactly as before until you change it.
+- **The domain-rules list can be searched.** Type part of a domain to find its rule, including inside imported lists, instead of paging through everything. The list is also loaded a page at a time now, so the page stays fast however many rules you have.
+- **IP addresses are no longer accepted as domain rules.** A domain rule matches names, so an address pasted into a blocklist (or typed as a rule) never blocked traffic to that address — it just sat there looking like it did. Imports now refuse those lines and tell you how many were refused and which ones; adding one by hand explains the same. Rules already saved are left untouched.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.

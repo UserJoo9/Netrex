@@ -37,6 +37,7 @@ here changes that; it is called out so it is not sold as airtight.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import subprocess
@@ -242,9 +243,16 @@ PORN_DOMAINS: set[str] = {
 # Parsing: hosts-format and AdBlock-Plus-format -> a flat domain set
 # ---------------------------------------------------------------------------
 
+# The token charset deliberately also captures IP literals (``1.2.3.4``,
+# ``2001:db8::1``, ``[2001:db8::1]``) that blocklists sometimes carry where
+# a domain belongs. Capturing them lets normalize_pattern reject them BY
+# NAME in the import report; dropping them silently here would hide why a
+# line did not take effect. They never survive normalization.
 _HOSTS_LINE_RE = re.compile(
-    r"^\s*(?:0\.0\.0\.0|127\.0\.0\.1|::1)\s+([A-Za-z0-9.\-_]+)")
-_ABP_DOMAIN_RE = re.compile(r"^\|\|([A-Za-z0-9.\-_]+)\^")
+    r"^\s*(?:0\.0\.0\.0|127\.0\.0\.1|::1)\s+([A-Za-z0-9.\-_:[\]]+)")
+_ABP_DOMAIN_RE = re.compile(
+    r"^\|\|(\[[0-9A-Fa-f:]+\]|[0-9A-Fa-f:]*:[0-9A-Fa-f:]+:[0-9A-Fa-f:]*"
+    r"|[A-Za-z0-9.\-_]+(?::\d+)?)\^")
 _HOSTS_SKIP = {
     "localhost", "localhost.localdomain", "local", "broadcasthost",
     "ip6-localhost", "ip6-loopback", "ip6-localnet", "ip6-mcastprefix",
@@ -294,6 +302,12 @@ def parse_adblock_plus(text: str) -> set[str]:
         if not m:
             continue
         domain = m.group(1).lower().strip(".")
+        # ``||example.com:8080^`` — the port has no DNS-layer meaning; the
+        # domain part is the rule (an IP literal keeps its colons and is
+        # rejected later, by name).
+        port = re.fullmatch(r"([a-z0-9.\-_]+):\d+", domain)
+        if port and not is_ip_literal(port.group(1)):
+            domain = port.group(1)
         if domain:
             out.add(domain)
     return out
@@ -313,6 +327,33 @@ def compile_source_text(text: str, fmt: str = "auto") -> set[str]:
 
 _DOMAIN_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?"
                         r"(\.[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?)+$")
+# Every label numeric (or hex): an address written out, never a domain —
+# a real domain's last label is never all-numeric. Catches the dotted-quad
+# forms ipaddress refuses (999.1.1.1, 010.0.0.1, 1.2.3) as well as valid ones.
+_NUMERIC_LABELS_RE = re.compile(r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*")
+
+
+def is_ip_literal(value: str) -> bool:
+    """True if ``value`` is an IP address (or address-shaped), not a domain.
+
+    ``1.2.3.4`` satisfies the plain-domain shape above — numeric labels and
+    dots — so without this check it was stored as a "domain" rule that
+    dnsmasq renders as ``address=/1.2.3.4/0.0.0.0``: it matches a DNS
+    *name* nobody queries and blocks no traffic to that address at all.
+    """
+    p = value.strip().lower().rstrip(".")
+    if p.startswith("*."):
+        p = p[2:]
+    if p.startswith("[") and p.endswith("]"):
+        p = p[1:-1]
+    if not p:
+        return False
+    try:
+        ipaddress.ip_address(p)
+        return True
+    except ValueError:
+        pass
+    return bool(_NUMERIC_LABELS_RE.fullmatch(p)) and "." in p
 
 
 def normalize_pattern(pattern: str) -> str:
@@ -323,11 +364,18 @@ def normalize_pattern(pattern: str) -> str:
     ``*.`` is therefore just stripped (dnsmasq cannot narrow a match to
     "subdomains only, not the apex" — there is no syntax for that). Any
     OTHER ``*`` (mid-label, e.g. ``*.ads.*.example.com``) is rejected rather
-    than silently accepted and never actually blocking anything.
+    than silently accepted and never actually blocking anything. An IP
+    literal is rejected too: a domain rule matches names, so an address
+    stored here would never block traffic to that address.
     """
     p = pattern.strip().lower().rstrip(".")
     if p.startswith("*."):
         p = p[2:]
+    if is_ip_literal(p):
+        raise ValueError(
+            f"{pattern.strip()!r} is an IP address, not a domain — domain "
+            "rules match names, so this would never block traffic to that "
+            "address; enter the domain name instead")
     if not p or "*" in p or not _DOMAIN_RE.match(p):
         raise ValueError(
             f"unsupported domain pattern {pattern!r} — dnsmasq can only "
@@ -335,6 +383,29 @@ def normalize_pattern(pattern: str) -> str:
             "subdomain); mid-label wildcards are not enforceable at the "
             "DNS layer")
     return p
+
+
+def partition_domains(raw_domains: Iterable[str]
+                      ) -> tuple[list[str], list[dict[str, str]]]:
+    """Split a parsed blocklist into (accepted domains, rejected entries).
+
+    Rejected entries keep their original text and a reason — ``"ip"`` for
+    an IP literal where a domain belongs, ``"invalid"`` for anything else
+    dnsmasq cannot enforce — so an import can report exactly what was
+    refused and why instead of a bare skipped count. Both lists are sorted
+    for a stable report.
+    """
+    accepted: list[str] = []
+    rejected: list[dict[str, str]] = []
+    for raw in raw_domains:
+        try:
+            accepted.append(normalize_pattern(raw))
+        except ValueError:
+            rejected.append({
+                "value": raw,
+                "reason": "ip" if is_ip_literal(raw) else "invalid",
+            })
+    return sorted(set(accepted)), sorted(rejected, key=lambda r: r["value"])
 
 
 def fetch_url(url: str, timeout: float = 45.0) -> str:
