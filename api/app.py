@@ -96,7 +96,7 @@ from quota.local_share import (
     detect_device_name,
     sanitize_filename,
 )
-from quota.service import GB, QuotaService
+from quota.service import GB, QuotaService, normalize_unit
 from quota.vendor import vendor_for
 from quota.version import __version__
 from quota.vpn_manager import STATE_CONNECTED, VpnManager
@@ -686,7 +686,7 @@ def create_app(
         live_c = live.counters_for(dev.mac)
         dusage = dusage or {"up": 0, "down": 0}
         lan_usage = lan_usage or {"up": 0, "down": 0}
-        dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / GB
+        dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / service.gb_bytes
         return {
             "id": dev.id,
             "mac": dev.mac,
@@ -740,13 +740,13 @@ def create_app(
             # this device's OWN consumption this period (not the user aggregate)
             "device_used_gb": round(dused_gb, 3),
             "device_percent": round(dused_gb / allowance * 100, 1) if allowance > 0 else 0.0,
-            "device_up_gb": round(dusage.get("up", 0) / GB, 3),
-            "device_down_gb": round(dusage.get("down", 0) / GB, 3),
+            "device_up_gb": round(dusage.get("up", 0) / service.gb_bytes, 3),
+            "device_down_gb": round(dusage.get("down", 0) / service.gb_bytes, 3),
             # LOCAL (LAN) traffic this period - monitoring only, never counted
             # against the bundle (device_* above is the metered internet)
-            "lan_up_gb": round(lan_usage.get("up", 0) / GB, 3),
-            "lan_down_gb": round(lan_usage.get("down", 0) / GB, 3),
-            "lan_used_gb": round((lan_usage.get("up", 0) + lan_usage.get("down", 0)) / GB, 3),
+            "lan_up_gb": round(lan_usage.get("up", 0) / service.gb_bytes, 3),
+            "lan_down_gb": round(lan_usage.get("down", 0) / service.gb_bytes, 3),
+            "lan_used_gb": round((lan_usage.get("up", 0) + lan_usage.get("down", 0)) / service.gb_bytes, 3),
         }
 
     def _pending_guest_user_ids(users: list[_db.User],
@@ -864,7 +864,7 @@ def create_app(
         user_views: dict[int, dict[str, Any]] = {}
         for u in users:
             usage = usage_by_user.get(u.id, {"up": 0, "down": 0})
-            used_gb = (usage["up"] + usage["down"]) / GB
+            used_gb = (usage["up"] + usage["down"]) / service.gb_bytes
             allowance = allowances.get(u.id, 0.0)
             # quota_blocked_for special-cases protected users: an allowance of
             # 0 cuts the box IMMEDIATELY (the engine's `allowance > 0` guard
@@ -901,7 +901,7 @@ def create_app(
                 "used_gb": round(used_gb, 3),
                 "percent": round(used_gb / allowance * 100, 1) if allowance > 0 else 0.0,
                 # LOCAL (LAN) traffic of all this user's devices (monitoring only)
-                "lan_used_gb": round(sum(lan_by_user.get(u.id, {"up": 0, "down": 0}).values()) / GB, 3),
+                "lan_used_gb": round(sum(lan_by_user.get(u.id, {"up": 0, "down": 0}).values()) / service.gb_bytes, 3),
                 "blocked": (admin_blocked or u.id in pending_guest_user_ids
                             or quota_blocked),
                 "block_state": state,
@@ -993,7 +993,7 @@ def create_app(
         gw_desired = bool(gw_view["blocked"]) if gw_view else False
 
         total_used_bytes = await database.get_period_usage_total()
-        total_used = total_used_bytes / GB
+        total_used = total_used_bytes / service.gb_bytes
         days_left = timeutil.days_remaining(_now(), bundle.effective_reset_day)
         # No renewal date (manual period): estimate one from the last manual
         # reset so the dashboard forecast is never empty.
@@ -1008,6 +1008,7 @@ def create_app(
             "admin_name": await database.get_setting("admin_display_name", ""),
             "bundle_source": await database.get_setting("bundle_source", "config"),
             "bundle": {
+                "unit": service.unit,
                 "base_total_gb": bundle.total_gb,
                 "total_gb": effective_total,
                 "used_gb": round(total_used, 3),
@@ -1136,14 +1137,14 @@ def create_app(
             if d.mac in deny_set:
                 continue
             dusage = usage_by_device.get(d.id, {"up": 0, "down": 0})
-            dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / GB
+            dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / service.gb_bytes
             device_rows.append({
                 "id": d.id,
                 "name": d.name,
                 "mac": d.mac,
                 "device_used_gb": round(dused_gb, 3),
-                "device_up_gb": round(dusage.get("up", 0) / GB, 3),
-                "device_down_gb": round(dusage.get("down", 0) / GB, 3),
+                "device_up_gb": round(dusage.get("up", 0) / service.gb_bytes, 3),
+                "device_down_gb": round(dusage.get("down", 0) / service.gb_bytes, 3),
                 "device_percent": round(
                     dused_gb / allowance * 100, 1) if allowance > 0 else 0.0,
             })
@@ -1294,12 +1295,12 @@ def create_app(
         pending_guest_user_ids = _pending_guest_user_ids(users, devices)
 
         total_used_bytes = await database.get_period_usage_total()
-        total_used = total_used_bytes / GB
+        total_used = total_used_bytes / service.gb_bytes
 
         user_rows = []
         for u in users:
             usage = usage_by_user.get(u.id, {"up": 0, "down": 0})
-            used_gb = (usage["up"] + usage["down"]) / GB
+            used_gb = (usage["up"] + usage["down"]) / service.gb_bytes
             allowance = allowances.get(u.id, 0.0)
             quota_blocked = service.user_quota_blocked(u, allowance, used_gb)
             admin_blocked = u.block_state == _db.BLOCK_ADMIN
@@ -1335,7 +1336,7 @@ def create_app(
                 continue
             urow = by_uid.get(d.user_id)
             dusage = usage_by_device.get(d.id, {"up": 0, "down": 0})
-            dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / GB
+            dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / service.gb_bytes
             allowance = urow["allowance_gb"] if urow else 0.0
             dev_row = {
                 "id": d.id,
@@ -1343,8 +1344,8 @@ def create_app(
                 "mac": d.mac,
                 "ip": leases.get(d.mac, ""),
                 "device_used_gb": round(dused_gb, 3),
-                "device_up_gb": round(dusage.get("up", 0) / GB, 3),
-                "device_down_gb": round(dusage.get("down", 0) / GB, 3),
+                "device_up_gb": round(dusage.get("up", 0) / service.gb_bytes, 3),
+                "device_down_gb": round(dusage.get("down", 0) / service.gb_bytes, 3),
                 "device_percent": round(
                     dused_gb / allowance * 100, 1) if allowance > 0 else 0.0,
             }
@@ -1939,7 +1940,8 @@ def create_app(
         since = (_now() - _dt.timedelta(days=days - 1)).date().isoformat()
         rows = await database.get_usage_daily_totals(since)
         lan_rows = await database.get_lan_usage_daily_totals(since)
-        return {"days": days, "since": since, "rows": rows, "lan_rows": lan_rows}
+        return {"days": days, "since": since, "rows": rows, "lan_rows": lan_rows,
+                "unit": service.unit}
 
     @app.get("/api/wan", dependencies=[Depends(_require_auth)])
     async def get_wan() -> dict[str, Any]:
@@ -3462,6 +3464,7 @@ def create_app(
         gen_extra = sum(p.remaining_gb for p in packs if p.target_type == "all" and p.expires_at > now_ts)
         effective_total = round(b.total_gb + gen_extra, 3)
         return {
+            "unit": service.unit,
             "total_gb": effective_total,
             "base_total_gb": b.total_gb,
             "reset_day": b.reset_day,
@@ -3506,6 +3509,19 @@ def create_app(
                 "Bundle ownership returned to config.yaml (applies on next "
                 "restart)", "warn")
             return {"bundle_source": "config", "note": "re-applies on restart"}
+        if body.unit is not None:
+            if body.unit not in ("gib", "gb"):
+                raise HTTPException(400, "unit must be 'gib' or 'gb'")
+            await database.set_setting("quota_unit", body.unit)
+            service.set_unit(body.unit)
+            await service.recompute_allowances()
+            await database.add_event(
+                f"Quota unit set to {body.unit.upper()}", "warn")
+            if body.total_gb is None and body.add_gb is None:
+                b = await database.get_bundle()
+                return {"unit": service.unit, "total_gb": b.total_gb,
+                        "reset_day": b.reset_day,
+                        "period_type": b.period_type}
         if body.add_gb is not None:
             # ISP re-charge: add to the current bundle, never roll the period.
             # (add_gb keeps the dashboard as bundle owner, like a plain edit.)

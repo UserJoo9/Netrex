@@ -8,6 +8,9 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Added
+- **Quota unit choice (GB or GiB).** Netrex counted usage in GiB (1024-based) while most internet providers count their bundle in GB (1000-based), so the provider's number always looked about 7% higher and a bundle typed here really allowed more traffic than the provider's. The Quota page now has a unit choice: keep GiB (the default — nothing changes) or switch to GB so the numbers match your provider exactly. Switching re-reads every quota number in the new unit.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.

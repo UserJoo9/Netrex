@@ -210,6 +210,7 @@ export default {
   "q.total": "Bundle size (GB)",
   "q.reset": "Renewal day (0 = manual)",
   "q.period": "Period type",
+  "q.unit": "Quota unit", "q.unit.gib": "GiB (1024-based, default)", "q.unit.gb": "GB (1000-based, ISP-style)", "q.unit.d": "Match your ISP: most count 1 GB = 1000 MB. Switching re-reads every quota number in the new unit.",
   "q.period.renew_day": "On renewal day",
   "q.period.end_of_month": "End of month",
   "q.save": "Save settings",

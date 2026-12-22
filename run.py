@@ -302,7 +302,8 @@ class Gateway:
         #: so every network error can say what to do on THIS kind of machine.
         self._platform: dict[str, object] | None = None
         self.database = _db.Database(cfg.db_path)
-        self.service = QuotaService(self.database, timezone=cfg.timezone)
+        self.service = QuotaService(self.database, timezone=cfg.timezone,
+                                    unit=cfg.bundle.unit)
         self.holder = SnapshotHolder()
         self.engine: NftablesEngine | None = None
         self.shaper: object | None = None  # quota.shaping.TcShaper (tc/ifb)
@@ -775,6 +776,11 @@ class Gateway:
         "dashboard" and config.yaml stops being applied — otherwise a restart
         would wipe a recharge or a UI edit.
         """
+        # Quota unit: the dashboard toggle (DB setting) wins over the
+        # config.yaml seed, independent of bundle ownership (issue #155).
+        saved_unit = await self.database.get_setting("quota_unit", "")
+        if saved_unit:
+            self.service.set_unit(saved_unit)
         if await self.database.get_setting("bundle_source", "config") == "dashboard":
             return
         b = await self.database.get_bundle()

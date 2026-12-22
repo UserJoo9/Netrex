@@ -23,6 +23,8 @@ export default function quota(ctx) {
   const reset = h("input", { class: "input", type: "number", min: "0", max: "31", step: "1", value: String(draft.reset_day), oninput: (e) => { draft.reset_day = parseInt(e.target.value || "0", 10); } });
   const ptype = h("select", { class: "select", onchange: (e) => { draft.period_type = e.target.value; } },
     ["renew_day", "end_of_month"].map((v) => h("option", { value: v, selected: draft.period_type === v }, t("q.period." + v))));
+  const unitSel = h("select", { class: "select", onchange: (e) => { run(() => api.post("/api/bundle", { unit: e.target.value }))(); } },
+    ["gib", "gb"].map((v) => h("option", { value: v, selected: (b.unit || "gib") === v }, t("q.unit." + v))));
   const save = run(async () => {
     if (!(draft.total_gb > 0)) throw new Error(t("q.total"));
     await api.post("/api/bundle", { total_gb: draft.total_gb, reset_day: draft.reset_day, period_type: draft.period_type }); draft = null;
@@ -75,7 +77,7 @@ export default function quota(ctx) {
       h("header", { class: "card-h" }, h("h3", {}, t("q.bundle")), chip("", b.days_left >= 0 ? `${t("ov.resets")} ${num(b.days_left, 0)} ${t("common.days")}` : t("ov.period.manual"))),
       h("div", { class: "c-num", style: { "margin-bottom": "8px" } }, h("b", {}, `${num(b.used_gb)} ${t("common.gb")} ${t("ov.of")} ${num(b.total_gb)}`), h("span", {}, `${num(pct, 0)}%`)), bar(pct),
       h("div", { class: "form-row", style: { "margin-top": "20px" } }, field(t("q.total"), total), field(t("q.reset"), reset)),
-      h("div", { style: { "margin-top": "12px" } }, field(t("q.period"), ptype)),
+      h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("q.period"), ptype), field(t("q.unit"), unitSel, t("q.unit.d"))),
       h("div", { class: "fa", style: { "margin-top": "18px" } }, h("button", { type: "button", class: "btn primary", onclick: save }, t("q.save")))),
     h("section", { class: "card c5" },
       h("header", { class: "card-h" }, h("h3", {}, t("q.topup"))), h("p", { class: "sub", style: { "margin-bottom": "12px" } }, t("q.topup.d")),

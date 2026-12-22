@@ -154,6 +154,11 @@ class EngineConfig:
 @dataclass
 class BundleConfig:
     total_gb: float = 140.0
+    #: Quota unit: "gib" (1024**3 bytes, historical default) or "gb"
+    #: (1000**3, how most ISPs count their bundle — issue #155). The
+    #: dashboard toggle stores DB setting "quota_unit", which wins over
+    #: this seed on restart. Stored quota numbers are in this unit.
+    unit: str = "gib"
     reset_day: int = 1  # 1-31, day-of-month the ISP bundle resets
     #: "renew_day" (reset on reset_day) or "end_of_month" (calendar month).
     period_type: str = "renew_day"
