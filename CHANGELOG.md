@@ -8,6 +8,9 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+### Added
+- **You can now choose the DHCP address pool from the dashboard** (Network tab): the range of addresses handed automatically to devices that join, for example 192.168.2.100 to 192.168.2.200. Saving applies immediately and is checked first — the range must sit inside your LAN, and you are warned if it covers the gateway or a static reservation. Devices keep their current address until their lease renews. Nothing changes until you edit it: your existing range stays exactly as it was.
+
 ## [0.6.7] — 2026-12-14
 
 > **For everyone:** this update is safe to install from **System → Updates**. Before it installs, Netrex saves a copy of the working version and rolls back by itself if the internet does not come back. Main changes: clearer Internet-page errors (they now say what to do on your machine, real computer or virtual machine), a PPPoE test that can no longer break your saved login, a new-device alert, External DNS mode for AdGuard Home / Pi-hole, and a more reliable backup line and guest network. If internet is ever lost after an update, run `sudo netrex-rescue lan` on the box.

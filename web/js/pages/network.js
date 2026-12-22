@@ -6,14 +6,14 @@ import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
 
 let macArmed = "";
-const net = { cfg: null, guest: null, up: null, vlan: null, dns: null, alerts: null, leases: [], vouchers: [], macs: { allow: [], deny: [] }, loading: false, at: 0, failAt: 0 };
+const net = { cfg: null, guest: null, up: null, vlan: null, dns: null, alerts: null, pool: null, leases: [], vouchers: [], macs: { allow: [], deny: [] }, loading: false, at: 0, failAt: 0 };
 const macDraft = { allow: "", deny: "" };
-let draft = null, gdraft = null, udraft = null, vdraft = null, ddraft = null, adraft = null, voucherDraft = { quota_gb: 1, expires_at: "", comment: "" }, armedDel = null, voucherArmed = "", voucherBusy = false, busy = false;
+let draft = null, gdraft = null, udraft = null, vdraft = null, ddraft = null, adraft = null, pdraft = null, voucherDraft = { quota_gb: 1, expires_at: "", comment: "" }, armedDel = null, voucherArmed = "", voucherBusy = false, busy = false;
 
 async function load(ctx, force) {
   if (net.loading || (!force && net.cfg && Date.now() - net.at < 30000)) return;
   net.loading = true;
-  try { const [cfg, leases, macs, guest, vouchers, up, vlan, dns, alerts] = await Promise.all([api.get("/api/network"), api.get("/api/network/static-leases"), api.get("/api/mac-lists"), api.get("/api/guest"), api.get("/api/guest/vouchers"), api.get("/api/network/uplinks").catch(() => null), api.get("/api/network/guest-vlan").catch(() => null), api.get("/api/network/dns-mode").catch(() => null), api.get("/api/network/alerts").catch(() => null)]); net.cfg = cfg; net.guest = guest; net.up = up; net.vlan = vlan; net.dns = dns; net.alerts = alerts; gdraft = null; udraft = null; vdraft = null; ddraft = null; adraft = null; net.leases = leases; net.vouchers = vouchers.vouchers || []; net.macs = { allow: macs.allow || [], deny: macs.deny || [] }; net.at = Date.now(); }
+  try { const [cfg, leases, macs, guest, vouchers, up, vlan, dns, alerts, pool] = await Promise.all([api.get("/api/network"), api.get("/api/network/static-leases"), api.get("/api/mac-lists"), api.get("/api/guest"), api.get("/api/guest/vouchers"), api.get("/api/network/uplinks").catch(() => null), api.get("/api/network/guest-vlan").catch(() => null), api.get("/api/network/dns-mode").catch(() => null), api.get("/api/network/alerts").catch(() => null), api.get("/api/network/dhcp-pool").catch(() => null)]); net.cfg = cfg; net.guest = guest; net.up = up; net.vlan = vlan; net.dns = dns; net.alerts = alerts; net.pool = pool; gdraft = null; pdraft = null; udraft = null; vdraft = null; ddraft = null; adraft = null; net.leases = leases; net.vouchers = vouchers.vouchers || []; net.macs = { allow: macs.allow || [], deny: macs.deny || [] }; net.at = Date.now(); }
   catch { net.failAt = Date.now(); } finally { net.loading = false; ctx.touch(); }
 }
 
@@ -52,6 +52,11 @@ export default function network(ctx) {
   const dfield = (label, key, hint) => h("div", { class: "field" }, h("label", {}, label),
     h("input", { class: "input ltr", type: "text", spellcheck: "false", value: String(ddraft[key] ?? ""), oninput: (e) => { ddraft[key] = e.target.value.trim(); } }), hint ? h("span", { class: "sub" }, hint) : null);
   const dsave = run(async () => { const r = await api.post("/api/network/dns-mode", { ...ddraft, ipv6_servers: String(ddraft.ipv6_servers).split(/[\s,]+/).filter(Boolean) }); if (r.error) throw new Error(r.error); if (r.warnings && r.warnings.length) toast(r.warnings.join(" "), "bad"); }, t("n.saved"));
+  const pl = net.pool;
+  if (pl && !pdraft) pdraft = { pool_start: pl.pool_start || "", pool_end: pl.pool_end || "" };
+  const pfield = (label, key, hint) => h("div", { class: "field" }, h("label", {}, label),
+    h("input", { class: "input ltr", type: "text", spellcheck: "false", value: String(pdraft[key] ?? ""), oninput: (e) => { pdraft[key] = e.target.value.trim(); } }), hint ? h("span", { class: "sub" }, hint) : null);
+  const psave = run(async () => { const r = await api.post("/api/network/dhcp-pool", { ...pdraft }); if (r.error) throw new Error(r.error); if (r.warnings && r.warnings.length) toast(r.warnings.join(" "), "bad"); }, t("n.saved"));
   const a = net.alerts;
   if (a && !adraft) adraft = { enabled: !!a.enabled, webhook_url: a.webhook_url || "", events: a.events || ["device.new"] };
   const asave = run(async () => { await api.post("/api/network/alerts", { ...adraft }); });
@@ -224,6 +229,12 @@ export default function network(ctx) {
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, vfield(t("n.vlan.start"), "pool_start", "text", t("n.vlan.pool.h")), vfield(t("n.vlan.end"), "pool_end", "text")),
       v.enabled ? h("div", { class: "kv", style: { margin: "12px 0 0" } }, h("div", {}, h("span", { class: "k" }, t("n.vlan.subnet")), h("span", { class: "v mono" }, v.subnet)), h("div", {}, h("span", { class: "k" }, t("n.vlan.devs")), h("span", { class: "v" }, num(v.devices || 0, 0)))) : null,
       h("div", { class: "fa", style: { "margin-top": "14px" } }, h("button", { type: "button", class: "btn primary", onclick: vsave }, t("n.save")))) : null,
+    pl ? h("section", { class: "card c12" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("n.pool")), h("span", { class: "sub" }, t("n.pool.d")))),
+      pl.error ? h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, pl.error) : null,
+      (pl.warnings || []).map((w) => h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, w)),
+      h("div", { class: "form-row", style: { "margin-top": "12px" } }, pfield(t("n.pool.start"), "pool_start", t("n.pool.h")), pfield(t("n.pool.end"), "pool_end")),
+      h("div", { class: "fa", style: { "margin-top": "14px" } }, h("button", { type: "button", class: "btn primary", onclick: psave }, t("n.save")))) : null,
     dn ? h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("n.dns")), h("span", { class: "sub" }, t("n.dns.d"))), chip(dn.mode === "external" ? "warn" : "ok", dn.mode === "external" ? t("n.dns.external") : t("n.dns.builtin"))),
       dn.error ? h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, dn.error) : null,

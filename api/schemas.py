@@ -240,6 +240,13 @@ class DnsModeUpdate(BaseModel):
     ipv6_advertise: bool = True
 
 
+class DhcpPoolUpdate(BaseModel):
+    """Dynamic DHCP pool range (validated by ``quota.dhcp_pool.normalize``)."""
+
+    pool_start: str = ""
+    pool_end: str = ""
+
+
 class GuestUpdate(BaseModel):
     #: Turn guest mode on/off (new devices become guests while on).
     enabled: Optional[bool] = None

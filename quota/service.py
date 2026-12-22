@@ -1698,6 +1698,37 @@ class QuotaService:
                 "warn" if cfg["mode"] == "external" else "info")
         return cfg
 
+    async def get_dhcp_pool_config(self, defaults: dict[str, Any]) -> dict[str, Any]:
+        """Saved DHCP pool, or the config.yaml values when never set/bad."""
+        from quota import dhcp_pool as dp
+        raw = await self.db.get_setting(dp.SETTING_KEY, "")
+        static_ips = [l["ip"] for l in await self.db.list_static_leases() if l.get("ip")]
+        try:
+            body = json.loads(raw) if raw else defaults
+            return dp.normalize(body, gateway_ip=defaults["gateway_ip"],
+                                subnet_mask=defaults["subnet"],
+                                static_ips=static_ips)
+        except (ValueError, TypeError):
+            return dp.normalize(defaults, gateway_ip=defaults["gateway_ip"],
+                                subnet_mask=defaults["subnet"],
+                                static_ips=static_ips)
+
+    async def set_dhcp_pool_config(self, body: dict[str, Any],
+                                   defaults: dict[str, Any]) -> dict[str, Any]:
+        """Validate + persist the DHCP pool (``ValueError`` on bad input)."""
+        from quota import dhcp_pool as dp
+        static_ips = [l["ip"] for l in await self.db.list_static_leases() if l.get("ip")]
+        cfg = dp.normalize(body, gateway_ip=defaults["gateway_ip"],
+                           subnet_mask=defaults["subnet"], static_ips=static_ips)
+        was = await self.get_dhcp_pool_config(defaults)
+        await self.db.set_setting(dp.SETTING_KEY, json.dumps(
+            {"pool_start": cfg["pool_start"], "pool_end": cfg["pool_end"]}))
+        if (cfg["pool_start"], cfg["pool_end"]) != (was["pool_start"], was["pool_end"]):
+            await self.db.add_event(
+                "DHCP pool changed to %s - %s" % (cfg["pool_start"], cfg["pool_end"]),
+                "info")
+        return cfg
+
     # -- New-device webhook alert (issue #132) --------------------------------
     #
     # The one place the service touches the network, and only through the

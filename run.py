@@ -2485,6 +2485,10 @@ class Gateway:
             await self._timed("_sync_dns_mode", self._sync_dns_mode())
         except Exception:  # noqa: BLE001 — an optional feature never stalls a tick
             log.exception("DNS mode sync failed")
+        try:
+            await self._timed("_sync_dhcp_pool", self._sync_dhcp_pool())
+        except Exception:  # noqa: BLE001 — an optional feature never stalls a tick
+            log.exception("DHCP pool sync failed")
         await self._timed("_sync_dns_rules", self._sync_dns_rules())
 
         # 6b. Reconcile the DHCP-refusal fragment for the STOP-NEW + Decline-random
@@ -3128,6 +3132,28 @@ class Gateway:
                     cfg, gateway_ip=dhcp.gateway_ip or "",
                     pool_start=getattr(dhcp, "pool_start", "") or "",
                     pool_end=getattr(dhcp, "pool_end", "") or "")}
+
+    def _dhcp_defaults(self) -> dict[str, str]:
+        dhcp = self.cfg.dhcp
+        return {"gateway_ip": dhcp.gateway_ip or "", "subnet": dhcp.subnet or "",
+                "pool_start": dhcp.pool_start or "", "pool_end": dhcp.pool_end or ""}
+
+    async def _sync_dhcp_pool(self) -> dict[str, object]:
+        """Reconcile the saved DHCP pool with host files (also API apply)."""
+        from quota import dhcp_pool as dp
+        cfg = await self.service.get_dhcp_pool_config(self._dhcp_defaults())
+        if not hasattr(self, "_dhcp_pool_applier"):
+            self._dhcp_pool_applier = dp.DhcpPool(
+                run=_default_run_command, config_yaml_path=self.config_path)
+        dhcp = self.cfg.dhcp
+        ok = await asyncio.to_thread(
+            self._dhcp_pool_applier.apply, cfg,
+            subnet_mask=dhcp.subnet or "255.255.255.0",
+            lease_hours=int(getattr(dhcp, "lease_hours", 24) or 24))
+        if ok:
+            dhcp.pool_start, dhcp.pool_end = cfg["pool_start"], cfg["pool_end"]
+        return {"ok": ok, "error": self._dhcp_pool_applier.last_error,
+                "warnings": cfg.get("warnings") or []}
 
     async def _apply_dns_mode_now(self) -> dict[str, object]:
         """API hook: DNS mode saved — apply now, then the guest scope and the
@@ -3898,6 +3924,8 @@ def main() -> None:
                          lan_interface_getter=gateway._lan_interface,
                          guest_vlan_sync=gateway._sync_guest_vlan,
                          dns_mode_sync=gateway._apply_dns_mode_now,
+                         dhcp_pool_sync=gateway._sync_dhcp_pool,
+                         dhcp_defaults=gateway._dhcp_defaults(),
                          lan_networks_getter=gateway._lan_networks,
                          lan_binding_repair=lambda: gateway._reconcile_lan_bindings("manual"),
                          shaping_state_getter=gateway._shaping_state,
