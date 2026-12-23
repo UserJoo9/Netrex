@@ -55,6 +55,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          DnsModeUpdate, AlertConfigUpdate, AlertTestRequest,
                          IdentitySettingsUpdate, DeviceMergeRequest,
                          DeviceArchiveRequest,
+                         DnsModeUpdate, DhcpPoolUpdate, AlertConfigUpdate, AlertTestRequest,
                          GuestUpdate, GuestVlanUpdate, GuestVoucherCreate, GuestVoucherRedeem,
                          GuestVoucherReveal,
                          UplinkFailoverUpdate,
@@ -410,6 +411,8 @@ def create_app(
     lan_interface_getter: Optional[Callable[[], str]] = None,
     guest_vlan_sync: Optional[Callable[[], object]] = None,
     dns_mode_sync: Optional[Callable[[], object]] = None,
+    dhcp_pool_sync: Optional[Callable[[], object]] = None,
+    dhcp_defaults: Optional[dict] = None,
     lan_networks_getter: Optional[Callable[[], list[str]]] = None,
     shaping_state_getter: Optional[Callable[[], dict]] = None,
     active_ips_getter: Optional[Callable[[], Optional[set[str]]]] = None,
@@ -4157,6 +4160,35 @@ def create_app(
             err = "" if res.get("ok") else str(res.get("error") or "apply failed")
             warns = list(res.get("warnings") or [])
         return await _dns_mode_payload(err, warns)
+
+    # -- Dynamic DHCP pool range (issue #156) ---------------------------------
+
+    def _dhcp_defaults() -> dict:
+        return dhcp_defaults or {"gateway_ip": "192.168.1.2",
+                                 "subnet": "255.255.255.0",
+                                 "pool_start": "192.168.1.100",
+                                 "pool_end": "192.168.1.200"}
+
+    async def _dhcp_pool_payload(error: str = "") -> dict[str, Any]:
+        cfg = await service.get_dhcp_pool_config(_dhcp_defaults())
+        return {**cfg, "gateway_ip": _dhcp_defaults()["gateway_ip"],
+                "subnet": _dhcp_defaults()["subnet"], "error": error}
+
+    @app.get("/api/network/dhcp-pool", dependencies=[Depends(_require_auth)])
+    async def get_dhcp_pool() -> dict[str, Any]:
+        return await _dhcp_pool_payload()
+
+    @app.post("/api/network/dhcp-pool", dependencies=[Depends(_require_auth)])
+    async def set_dhcp_pool(body: DhcpPoolUpdate) -> dict[str, Any]:
+        try:
+            await service.set_dhcp_pool_config(body.model_dump(), _dhcp_defaults())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        err = ""
+        if dhcp_pool_sync is not None:
+            res = await dhcp_pool_sync()
+            err = "" if res.get("ok") else str(res.get("error") or "apply failed")
+        return await _dhcp_pool_payload(err)
 
     # -- New-device webhook alert (issue #132) ----------------------------------
     # The URL is returned to the authenticated admin (it is their setting to

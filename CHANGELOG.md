@@ -56,6 +56,8 @@ match it. Release notes are composed from a version's section below.)_
 ### Fixed
 - **A person with a fixed allowance of 0 GB no longer shows as "Unlimited"** in the People list, the person card and the Overview. "Unlimited" now only means truly exempt; a waiting/unassigned person says so.
 - **"Disabled (0 GB — unassigned)" can be chosen again** in a person's allowance settings. Before, once a person left that state there was no way back except a fixed allowance of 0, which also kept them in some totals. Disabled people take no share of the package.
+### Added
+- **You can now choose the DHCP address pool from the dashboard** (Network tab): the range of addresses handed automatically to devices that join, for example 192.168.2.100 to 192.168.2.200. Saving applies immediately and is checked first — the range must sit inside your LAN, and you are warned if it covers the gateway or a static reservation. Devices keep their current address until their lease renews. Nothing changes until you edit it: your existing range stays exactly as it was.
 
 ## [0.6.7] — 2026-12-14
 
