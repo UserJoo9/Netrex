@@ -648,18 +648,37 @@ class Gateway:
             self.schedule_fw = ScheduleFirewall(
                 getattr(self.engine, "_local_networks", []),
                 getattr(self.engine, "_local_networks6", []))
+        # Optional subsystems. A broken one (no tc/nft binary, a bad interface
+        # name, an unreadable state file) must degrade that feature and say so
+        # in the log — it must not stop the box from booting, because the
+        # dashboard is how the admin sees the problem and fixes it.
         if self.shaper is None:
-            self.shaper = _make_shaper(self.cfg)
+            try:
+                self.shaper = _make_shaper(self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("shaper init notice: %s", e)
         if self.dns_manager is None:
-            self.dns_manager = _make_dns_manager(self.cfg)
+            try:
+                self.dns_manager = _make_dns_manager(self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("dns manager init notice: %s", e)
         if self.vpn_manager is None:
-            self.vpn_manager = _make_vpn_manager(self.cfg)
+            try:
+                self.vpn_manager = _make_vpn_manager(self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("vpn manager init notice: %s", e)
         if self.tun2socks_manager is None:
-            self.tun2socks_manager = _make_tun2socks_manager(self.cfg)
+            try:
+                self.tun2socks_manager = _make_tun2socks_manager(self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("tun2socks manager init notice: %s", e)
         if self.firewall is None and getattr(self.cfg, "firewall", None) is not None \
                 and self.cfg.firewall.enabled:
-            self.firewall = FirewallManager(self.cfg, self.database,
-                                            web_port=self.cfg.web.port)
+            try:
+                self.firewall = FirewallManager(self.cfg, self.database,
+                                                web_port=self.cfg.web.port)
+            except Exception as e:  # noqa: BLE001
+                log.warning("firewall init notice: %s", e)
         if self.arp_scanner is None:
             self.arp_scanner = ArpScanner(self.cfg)
         self._install_signal_handlers()

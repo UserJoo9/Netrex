@@ -3750,3 +3750,26 @@ def test_dnslog_health_drops_stale_tailer_error_after_recovery(tmp_path):
     finally:
         loop.run_until_complete(gw.shutdown())
         loop.close()
+
+
+def test_broken_optional_subsystem_does_not_stop_startup(tmp_path, monkeypatch):
+    """A box whose shaper cannot be built (no tc binary, an unsearchable PATH
+    directory, a bad interface name) must still boot: the dashboard is how the
+    admin sees the problem. Before this, the exception escaped startup_core and
+    the whole gateway stayed down."""
+    import run as run_mod
+
+    cfg = _cfg(tmp_path)
+
+    def boom(_cfg):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(run_mod, "_make_shaper", boom)
+    gw = Gateway(cfg)
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(gw.startup())
+        assert gw.shaper is None, "a broken shaper must degrade, not abort boot"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
