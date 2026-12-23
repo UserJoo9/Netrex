@@ -534,6 +534,22 @@ class Gateway:
         else:
             self._latency_interval = 30.0
         self._last_latency_sweep = time.monotonic()
+        #: the in-flight ARP sweep, run as a background task so a slow
+        #: sweep (sleeping/offline devices wait out every receive timeout)
+        #: never stretches the maintenance tick that spawned it; the tick
+        #: only checks whether one is already running.
+        self._latency_task: asyncio.Task | None = None
+        #: rate-limit state for slow-tick / slow-step warnings: key ->
+        #: [window start, suppressed count]. The first warning in a window
+        #: logs immediately; repeats inside the window are counted and
+        #: summarized by the next warning after it (see _warn_slow).
+        self._slow_warn_state: dict[str, list[float]] = {}
+        #: DNS-rule sync gate: (db dns_rules_version, external-dns flag) of
+        #: the last completed sync + when it ran. The tick re-renders the
+        #: (potentially tens of thousands of) rules only when the version
+        #: moved, or on the slow periodic full check.
+        self._dns_synced_key: tuple[object, bool] | None = None
+        self._dns_last_full_sync = 0.0
         #: IPs that answered the last ARP sweep — the "connected NOW" source
         #: for the LED (a lease alone lags reality by up to LEASE_HOURS).
         self._latency_responders: set[str] = set()
@@ -1798,6 +1814,32 @@ class Gateway:
         snap = await asyncio.to_thread(probe.snapshot)
         self._wifi_probe_state = snap
 
+    def _spawn_latency_sweep(self) -> None:
+        """Start the ARP sweep in the background (one at a time).
+
+        The sweep itself keeps its own cadence gate
+        (``_maybe_latency_tick`` returns at once when not due), so calling
+        this every tick is cheap. A sweep still running from an earlier
+        tick is left alone — never two sweeps at once."""
+        task = self._latency_task
+        if task is not None and not task.done():
+            return
+        try:
+            self._latency_task = asyncio.create_task(
+                self._maybe_latency_tick())
+        except RuntimeError:  # no running loop (tests driving pieces by hand)
+            self._latency_task = None
+            return
+
+        def _done(done: asyncio.Task) -> None:
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                log.error("latency tick failed", exc_info=exc)
+
+        self._latency_task.add_done_callback(_done)
+
     async def _maybe_latency_tick(self) -> None:
         """Probe every leased client by ARP round-trip time.
 
@@ -2180,8 +2222,12 @@ class Gateway:
                     # Timing telemetry: the tick must never hold the event
                     # loop (WS pushes + API requests starve). >1 s means a
                     # subprocess is back on-loop or the DB is thrashing —
-                    # surface it as a warning, not a silent stall.
-                    log.warning("maintenance tick took %.2fs (>1.0s)", elapsed)
+                    # surface it as a warning, not a silent stall. Rate-
+                    # limited: a persistently slow tick warns once a
+                    # minute (with a repeat count), not every 15 s.
+                    self._warn_slow(
+                        "tick", "maintenance tick took %.2fs (>1.0s)",
+                        elapsed)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -2190,6 +2236,31 @@ class Gateway:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
+
+    #: slow-tick/step warnings repeat at most this often per key
+    SLOW_WARN_WINDOW_S = 60.0
+
+    def _warn_slow(self, key: str, msg: str, *args: object) -> None:
+        """Log a slow-tick/step warning, rate-limited per ``key``.
+
+        The first warning in a window logs immediately (a new stall is
+        never hidden); repeats inside the window are only counted, and
+        the first warning after the window carries the repeat count, so
+        a tick that is slow every 15 s produces one line a minute
+        instead of four — with the count saying how persistent it is."""
+        now = time.monotonic()
+        state = self._slow_warn_state.get(key)
+        if state is not None and now - state[0] < self.SLOW_WARN_WINDOW_S:
+            state[1] += 1
+            return
+        suppressed = int(state[1]) if state is not None else 0
+        self._slow_warn_state[key] = [now, 0]
+        if suppressed:
+            log.warning(msg + " (repeated %d more time(s) in the last "
+                        "%.0fs)", *args, suppressed,
+                        self.SLOW_WARN_WINDOW_S)
+        else:
+            log.warning(msg, *args)
 
     async def _timed(self, name: str, coro: Any) -> Any:
         """Await one tick step and name it in the log when it is slow, so a
@@ -2200,7 +2271,9 @@ class Gateway:
         finally:
             dt = time.perf_counter() - t0
             if dt > 1.0:
-                log.warning("maintenance step %s took %.1fs", name, dt)
+                self._warn_slow(
+                    f"step:{name}", "maintenance step %s took %.1fs",
+                    name, dt)
 
     async def _write_usage(self, records: list[tuple[int, str, int, int]]) -> None:
         """Store counted bytes. The kernel counters were already drained, so a
@@ -2265,12 +2338,13 @@ class Gateway:
         except Exception:  # noqa: BLE001 - never let a wifi probe stall a tick
             log.exception("wifi probe tick failed")
 
-        # 1b4. ARP-RTT probe (any hardware). Slow cadence,
-        #      off the event loop (raw sockets + sleeps in a worker thread).
-        try:
-            await self._timed("_maybe_latency_tick", self._maybe_latency_tick())
-        except Exception:  # noqa: BLE001 - never let a latency probe stall a tick
-            log.exception("latency tick failed")
+        # 1b4. ARP-RTT probe (any hardware). Slow cadence, off the event
+        #      loop (raw sockets + sleeps in a worker thread) AND off the
+        #      tick: the sweep runs as a background task and only its
+        #      result (the responder map) is read by later ticks, so a
+        #      sweep that waits out receive timeouts for sleeping devices
+        #      no longer delays every step after it in this tick.
+        self._spawn_latency_sweep()
 
         # 1c. Rogue/unmanaged-host scan on a slow cadence (60 s): static-IP
         #     devices are not in the lease file, so they never show in the
@@ -2806,22 +2880,44 @@ class Gateway:
             "idle_reason": self._shaping_idle_reason,
         }
 
-    async def _sync_dns_rules(self) -> None:
+    #: belt-and-braces full DNS-rule re-render cadence: the version gate
+    #: below skips the tick's fetch+render while nothing changed, and
+    #: this slow periodic pass still catches anything the gate cannot
+    #: see (a write from another process, a file removed by hand, a
+    #: write that failed last time).
+    DNS_FULL_SYNC_INTERVAL_S = 300.0
+
+    async def _sync_dns_rules(self, force: bool = False) -> None:
         """Regenerate the dnsmasq domain-rule + tag config from the DB and
         reload dnsmasq if anything changed.
 
-        Mirrors ``_sync_shaping``: reads devices/users/rules fresh every
-        call and lets ``DnsRuleManager.apply`` decide (by content diff)
-        whether a reload is actually needed, so a call with nothing new to
-        say is free. Called once per maintenance tick (new devices need a
-        tag even with no rule edits) and immediately after any DNS-related
-        API edit via ``_apply_dns_now``.
+        The fetch+render is gated BEFORE it starts: with tens of
+        thousands of blocklist rules it cost over a second on every
+        15 s tick even though the content diff at the end almost always
+        said "unchanged". The DB bumps ``dns_rules_version`` on every
+        write that can change the rendered config (rules, presets,
+        imports, per-device/user DNS tags, static leases, schedule
+        sites, new devices), so the tick — a safety net behind the
+        API's immediate apply — only re-renders when that version (or
+        the external-DNS mode) moved, plus one full check every
+        ``DNS_FULL_SYNC_INTERVAL_S``. ``force`` (the API's immediate
+        apply) always renders, exactly as before.
         """
         manager = self.dns_manager
         if manager is None:
             return
         try:
             async with self._dns_lock:
+                from quota import dns_mode as _dm
+                external = _dm.is_external(self._dns_mode_cfg)
+                version = getattr(self.database, "dns_rules_version", None)
+                key = (version, external)
+                now = time.monotonic()
+                if (not force and version is not None
+                        and key == self._dns_synced_key
+                        and now - self._dns_last_full_sync
+                        < self.DNS_FULL_SYNC_INTERVAL_S):
+                    return
                 devices = await self.database.list_devices()
                 users = {u.id: u for u in await self.database.list_users()}
                 rules = await self.database.list_domain_rules(enabled_only=True)
@@ -2854,11 +2950,16 @@ class Gateway:
                     mac: [(r.get("ip", ""), r.get("ip6", "")) for r in rows]
                     for mac, rows in _db.static_leases_by_mac(static_leases_list).items()}
                 schedule_sites = await self.service.schedule_sites()
-                from quota import dns_mode as _dm
                 await asyncio.to_thread(
                     manager.apply, devices, rules, dns_servers, device_ids_by_user,
-                    static_map, schedule_sites,
-                    _dm.is_external(self._dns_mode_cfg))
+                    static_map, schedule_sites, external)
+                # Mark the version captured BEFORE the fetch: a write
+                # that landed mid-render bumped the counter past `key`,
+                # so the next tick renders again instead of trusting
+                # this pass. On failure nothing is marked and the next
+                # tick retries.
+                self._dns_synced_key = key
+                self._dns_last_full_sync = time.monotonic()
         except Exception:  # noqa: BLE001
             log.exception("failed to sync DNS filtering rules")
 
@@ -2886,13 +2987,13 @@ class Gateway:
         refills them for the new one."""
         if self.schedule_fw is not None:
             await asyncio.to_thread(self.schedule_fw.reset_allowed)
-        await self._sync_dns_rules()
+        await self._sync_dns_rules(force=True)
 
     async def _apply_dns_now(self) -> None:
         """Apply a domain-rule / preset / DNS-server edit immediately instead
         of waiting for the next maintenance tick. The API schedules this
         after every /api/dns/* and /api/{users,devices}/{id}/dns edit."""
-        await self._sync_dns_rules()
+        await self._sync_dns_rules(force=True)
 
     async def _sync_refuse_fragment(self) -> bool:
         """Reconcile the DHCP-refusal fragment with BOTH gates' refused sets.
@@ -3218,7 +3319,7 @@ class Gateway:
         domain-rule files that depend on the mode."""
         res = await self._sync_dns_mode()
         await self._sync_guest_vlan()
-        await self._sync_dns_rules()
+        await self._sync_dns_rules(force=True)
         return res
 
     def _lan_interface(self) -> str:
@@ -3792,6 +3893,8 @@ class Gateway:
                 log.debug("migration stop failed", exc_info=True)
         if self._uplink_task is not None:
             self._uplink_task.cancel()
+        if self._latency_task is not None:
+            self._latency_task.cancel()
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
             try:

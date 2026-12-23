@@ -795,6 +795,8 @@ export default {
   "logs.trunc": "مقطوعة",
   "logs.search": "ابحث في السجلات…",
   "logs.refresh": "تحديث",
+  "logs.auto": "تحديث تلقائي",
+  "logs.auto.d": "إعادة تحميل السجل كل بضع ثوانٍ طالما هذا التبويب مفتوح",
   "logs.loading": "بيحمّل…",
   "logs.export": "تصدير",
   "logs.none": "مفيش سطور.",

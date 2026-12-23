@@ -63,7 +63,10 @@ def test_probe_ping_fallback_parses_time_ms():
     assert probe.enabled
     rtts = probe.probe(["1.2.3.4", "10.0.0.9"])
     assert rtts == {"1.2.3.4": [2.51, 1.98, 2.10]}
-    assert [c[0] for c in calls] == ["ip", "ip", "ping", "ping"]
+    # NIC resolution first, then one ping per target (parallel fan-out,
+    # so the two pings may land in either order)
+    assert [c[0] for c in calls[:2]] == ["ip", "ip"]
+    assert sorted(c[-1] for c in calls[2:]) == ["1.2.3.4", "10.0.0.9"]
     assert classify_rtts(rtts["1.2.3.4"], 1.0) == WIFI
 
 

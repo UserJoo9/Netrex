@@ -33,6 +33,7 @@ import logging
 import re
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from quota.arp_scan import (RunCommand, _default_run_command,
@@ -131,54 +132,88 @@ class ArpRttProbe:
             # gives every target a fresh reply window across the whole sweep,
             # and the device's post-wake replies are its true path latency.
             for _ in range(self.samples):
+                sent = 0
                 for ip in targets:
                     try:
                         sock.send(arp_request_frame(box_mac, src, ip))
                     except OSError:
                         continue
                     pending.setdefault(ip, []).append(time.monotonic())
+                    sent += 1
                 # Drain BEFORE sleeping: fast (wired) devices reply in
                 # <1 ms — reading them now gives an honest sub-ms RTT.
                 # Sleeping first would inflate every sample by inter_round_s,
                 # making all devices appear WiFi regardless of medium.
                 # Power-save devices that wake late are still caught by
                 # subsequent rounds (interleaved send/drain).
-                self._drain(sock, pending, rtts)
+                self._drain(sock, pending, rtts, expected=sent)
                 time.sleep(self.inter_round_s)
         finally:
             sock.close()
         return {ip: ts for ip, ts in rtts.items() if ts}
 
     def _drain(self, sock: socket.socket, pending: dict[str, list[float]],
-               rtts: dict[str, list[float]]) -> bool:
-        """Read replies until one timeout; True when anything was received."""
-        got = False
+               rtts: dict[str, list[float]], expected: int = 0) -> bool:
+        """Read replies until this round is answered or one timeout passes.
+
+        ``expected`` is how many requests went out this round: once that
+        many replies are in, every target that was going to answer promptly
+        has answered, so waiting out the full receive timeout would only
+        pad the sweep (it used to add ``timeout_s`` to EVERY round — a
+        ~3 s floor at the defaults even when all devices reply in <1 ms).
+        A target that has not answered yet (offline, still waking) keeps
+        the drain waiting for the timeout exactly as before, and its late
+        reply is still picked up by a later round. True when anything was
+        received."""
+        got = 0
         while True:
+            if expected and got >= expected:
+                return True
             try:
                 frame = sock.recv(2048)
             except socket.timeout:
-                return got
+                return got > 0
             except OSError:
-                return got
+                return got > 0
             parsed = parse_arp_reply(frame)
             if parsed and parsed[0] in pending and pending[parsed[0]]:
                 sent_at = pending[parsed[0]].pop(0)
                 rtts[parsed[0]].append(
                     (time.monotonic() - sent_at) * 1000.0)
-                got = True
+                got += 1
+
+    #: ping fallback fan-out cap — enough to keep a household sweep short
+    #: without forking a ping per leased address at once.
+    _PING_WORKERS = 8
+
+    def _ping_one(self, ip: str) -> tuple[str, list[float]]:
+        # -i 0.2: the default 1 s spacing made one target cost ~samples
+        # seconds; 0.2 s is the smallest interval unprivileged ping allows
+        # and still spaces the samples out. -W 1 caps the wait for the
+        # last reply, so one dead target costs about a second, not more.
+        code, out = self._run(
+            ["ping", "-c", str(self.samples), "-i", "0.2", "-W", "1",
+             "-n", ip])
+        if code != 0:
+            return ip, []
+        return ip, [float(m)
+                    for m in re.findall(r"time=([0-9.]+)\s*ms", out)]
 
     def _ping_probe(self, targets: list[str]) -> dict[str, list[float]]:
         """Parse ``time=`` values out of ``ping`` — the no-raw-socket
-        fallback (ICMP-blocking clients are simply not classified)."""
+        fallback (ICMP-blocking clients are simply not classified).
+
+        Targets are pinged in parallel (capped): serially, a household of
+        leased addresses at ~1 s of ping spacing per sample took tens of
+        seconds per sweep."""
         rtts: dict[str, list[float]] = {}
-        for ip in targets:
-            code, out = self._run(
-                ["ping", "-c", str(self.samples), "-W", "1", "-n", ip])
-            if code != 0:
-                continue
-            values = [float(m) for m in re.findall(r"time=([0-9.]+)\s*ms", out)]
-            if values:
-                rtts[ip] = values
+        if not targets:
+            return rtts
+        workers = min(self._PING_WORKERS, len(targets))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for ip, values in pool.map(self._ping_one, targets):
+                if values:
+                    rtts[ip] = values
         return rtts
 
     def probe(self, targets: list[str]) -> dict[str, list[float]]:
