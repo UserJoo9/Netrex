@@ -4,6 +4,7 @@ import { api } from "../core/api.js";
 import { sw, chip } from "../components/ui.js";
 import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
+import { deviceLabel, personLabel } from "../core/display.js";
 
 let macArmed = "";
 const net = { cfg: null, guest: null, up: null, vlan: null, dns: null, alerts: null, leases: [], vouchers: [], macs: { allow: [], deny: [] }, loading: false, at: 0, failAt: 0 };
@@ -63,13 +64,27 @@ export default function network(ctx) {
   const save = run(async () => { await post({ ...draft }); draft = null; });
   const st = (live.status && live.status.state) || "";
   const sp = d?.shaping, rebuilding = !!(sp && sp.available && !sp.applied), vpnOn = st === "on" || st === "connected" || st === "active";
-  const capped = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name }))).filter((x) => x.limit_down_mbps || x.limit_up_mbps);
+  // Applied limits come from the server shaping_display object: person-
+  // level AND device-level caps, each labelled with its source level.
+  // (Fallback for an older payload: derive both levels from the users.)
+  const capped = d?.shaping_display?.limits || (d?.users || []).filter((u) => !u.protected).flatMap((u) => [
+    ...(u.limit_down_mbps || u.limit_up_mbps ? [{ level: "person", id: u.id, name: u.name, device_macs: (u.devices || []).map((x) => x.mac), down_mbps: u.limit_down_mbps, up_mbps: u.limit_up_mbps }] : []),
+    ...(u.devices || []).filter((x) => !x.gateway && (x.limit_down_mbps || x.limit_up_mbps)).map((x) => ({ level: "device", id: x.id, name: x.name, hostname: x.hostname, vendor: x.vendor, mac: x.mac, owner_name: u.name, down_mbps: x.limit_down_mbps, up_mbps: x.limit_up_mbps })),
+  ]);
+  const shapeWarnings = d?.shaping_display?.warnings || (capped.length && sp && sp.idle_reason ? [{ code: sp.idle_reason === "off" ? "shaping_off_with_limits" : "line_total_zero" }] : []);
+  const fillW = (str, o) => str.replace(/\{(\w+)\}/g, (_, k) => o[k]);
+  const warnText = (w) => w.code === "shaping_off_with_limits" ? t("n.shape.warn.off")
+    : w.code === "line_total_zero" ? t("n.shape.warn.zero")
+    : w.code === "limit_at_or_above_line" ? fillW(t("n.shape.warn.above"), { n: num(w.count || 0, 0), x: num(w.total_mbps || 0, 0) })
+    : w.code === "person_limits_sum_above_line" ? fillW(t("n.shape.warn.sum"), { s: num(w.sum_mbps || 0, 0), x: num(w.total_mbps || 0, 0) })
+    : "";
+  const capLabel = (x) => x.level === "person" ? personLabel(x) : deviceLabel(x);
   const stChip = st ? chip(st === "connected" || st === "active" ? "ok" : st === "error" ? "danger" : "", vpnOn ? `${st} · ${t("n.share.v6chip")}` : st) : null;
 
   function leaseDialog() {
-    const devs = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name })));
+    const devs = (d?.users || []).filter((u) => !u.protected).flatMap((u) => (u.devices || []).filter((x) => !x.gateway).map((x) => ({ ...x, owner: personLabel(u) })));
     const mac = h("input", { class: "input ltr", required: true, placeholder: t("n.lease.mac.ph"), list: "qm-macs", spellcheck: "false" });
-    const list = h("datalist", { id: "qm-macs" }, devs.map((x) => h("option", { value: x.mac }, `${x.name || x.mac} · ${x.owner}`)));
+    const list = h("datalist", { id: "qm-macs" }, devs.map((x) => h("option", { value: x.mac }, `${deviceLabel(x)} · ${x.owner}`)));
     const ip = h("input", { class: "input ltr", required: true, placeholder: "192.168.2.50", spellcheck: "false" });
     const ip6 = h("input", { class: "input ltr", spellcheck: "false" }), host = h("input", { class: "input" });
     const f = (l, i) => h("div", { class: "field" }, h("label", {}, l), i);
@@ -87,7 +102,7 @@ export default function network(ctx) {
 
 
   const MAC = /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
-  const known = new Map((d?.users || []).flatMap((u) => (u.devices || []).map((x) => [String(x.mac).toLowerCase(), `${x.name || x.mac} · ${u.name}`])));
+  const known = new Map((d?.users || []).filter((u) => !u.protected).flatMap((u) => (u.devices || []).filter((x) => !x.gateway).map((x) => [String(x.mac).toLowerCase(), `${deviceLabel(x)} · ${personLabel(u)}`])));
   const macCard = (kind) => {
     const list = net.macs[kind] || [];
     const input = h("input", { class: "input ltr", placeholder: t("n.lease.mac.ph"), list: "qm-macs2", spellcheck: "false", value: macDraft[kind], oninput: (e) => { macDraft[kind] = e.target.value; },
@@ -169,9 +184,10 @@ export default function network(ctx) {
     h("section", { class: "card c7" },
       h("header", { class: "card-h" }, h("h3", {}, t("n.shape")), sw(c.enabled, t("n.enabled"), run(() => post({ enabled: !c.enabled })))),
       h("p", { class: "sub", style: { "margin-bottom": "14px" } }, t("n.shape.d")),
-      // Speed caps (per person / device) only take effect with shaping ON and
-      // a line speed set — say so when caps exist but cannot apply (#87).
-      capped.length && sp && sp.idle_reason ? h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, t(sp.idle_reason === "off" ? "n.shape.idle.off" : "n.shape.idle.line")) : null,
+      // Advisory warnings only (shaping off with limits, a zero line
+      // total, a limit at/above the line, person limits summing above
+      // it). They never block saving and never change a stored value.
+      shapeWarnings.length ? h("div", { style: { "margin-bottom": "14px" } }, shapeWarnings.map((w) => h("div", { class: "warnbox", style: { "margin-bottom": "8px" } }, warnText(w)))) : null,
       h("div", { class: "form-row" }, field(t("n.down"), "total_down_mbps"), field(t("n.up"), "total_up_mbps")),
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("n.lan"), "lan_rate_mbps", t("n.lan.h")), field(t("n.vpnpct"), "vpn_pct", t("n.vpnpct.h"))),
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("n.vpndown"), "vpn_down_mbps"), field(t("n.vpnup"), "vpn_up_mbps")),
@@ -195,7 +211,7 @@ export default function network(ctx) {
         // "IPv4 only") qualifies the state inline, with the tunnel iface.
         h("div", {}, h("span", { class: "k" }, t("n.st.vpn")), h("span", { class: "v" }, vpnOn ? `${t("n.st.on")} (${t("n.share.v6warn")}) · ${(live.status && live.status.interface) || vs.interface || ""}` : t("n.st.off"))),
         h("div", {}, h("span", { class: "k" }, t("n.st.caps")), h("span", { class: "v" }, num(capped.length, 0)))),
-      capped.length ? h("div", { style: { "margin-top": "10px" } }, capped.slice(0, 30).map((x) => h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } }, h("span", { class: "d-ic" }, icon("laptop", 16)), h("div", { class: "c-name" }, x.name || iso(x.mac), h("span", { class: "mono" }, x.owner)), h("span", { class: "sub" }, `↓${x.limit_down_mbps || "∞"} ↑${x.limit_up_mbps || "∞"}`)))) : h("div", { class: "empty", style: { "margin-top": "8px" } }, t("n.st.nocaps"))),
+      capped.length ? h("div", { style: { "margin-top": "10px" } }, capped.slice(0, 30).map((x) => h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } }, h("span", { class: "d-ic" }, icon(x.level === "person" ? "people" : "laptop", 16)), h("div", { class: "c-name" }, capLabel(x), " ", chip(x.level === "person" ? "accent" : "", t(x.level === "person" ? "n.cap.person" : "n.cap.device")), x.level === "device" && x.owner_name ? h("span", {}, x.owner_name) : null), h("span", { class: "sub" }, `↓${x.down_mbps || "∞"} ↑${x.up_mbps || "∞"}`)))) : h("div", { class: "empty", style: { "margin-top": "8px" } }, t("n.st.nocaps"))),
     h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("n.guest")), h("span", { class: "sub" }, t("n.guest.d")))),
       h("div", { class: "grid", style: { "grid-template-columns": "repeat(auto-fit,minmax(280px,1fr))", gap: "0 28px" } },

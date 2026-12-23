@@ -6,6 +6,7 @@ import { toast } from "./toast.js";
 import { bar, sw, chip, userStatus, devIcon, netSplit, clock } from "./ui.js";
 import { dailySection, deviceShare } from "./dailyPlan.js";
 import { openClearHistory } from "./clearHistory.js";
+import { deviceLabel, personLabel, quotaState } from "../core/display.js";
 
 const armed = new Set(); // destructive buttons armed by a first tap (confirm-by-second-tap)
 
@@ -58,7 +59,7 @@ function userDetails(u, run) {
 }
 function deviceDetails(d, u, users, run, danger) {
   const name = h("input", { class: "input", value: d.name || "", "aria-label": t("dr.name") });
-  const owner = h("select", { class: "select" }, users.filter((x) => !x.protected || x.id === u.id).map((x) => h("option", { value: String(x.id), selected: x.id === u.id }, x.name)));
+  const owner = h("select", { class: "select" }, users.filter((x) => !x.protected || x.id === u.id).map((x) => h("option", { value: String(x.id), selected: x.id === u.id }, personLabel(x))));
   const save = run(async () => { const b = { name: name.value.trim() }; if (+owner.value !== u.id) b.user_id = +owner.value; await actions.patchDevice(d.id, b); }, t("dr.saved"));
   return h("div", { class: "dr-sec" },
     h("div", { class: "field" }, h("label", {}, t("dr.name")), name),
@@ -124,8 +125,8 @@ export function openDeviceDrawer(userId, deviceId, getDashboard, refresh) {
     const statusClass = pending ? "accent" : d.blocked ? (isDis ? "warn" : "danger") : d.connected ? "ok" : "";
     const body = [
       h("div", { class: "dr-sec" }, h("h4", {}, t("dr.thisperiod")),
-        h("div", { class: "big" }, num(d.device_used_gb), h("small", {}, `${t("common.gb")} · ${u.name}`)),
-        u.allowance_gb > 0 ? bar(pct) : null,
+        h("div", { class: "big" }, num(d.device_used_gb), h("small", {}, `${t("common.gb")} · ${personLabel(u)}`)),
+        quotaState(u) === "metered" && !d.bypass ? bar(pct) : null,
         h("div", {}, chip(statusClass, statusText))),
       h("div", { class: "dr-sec" }, netSplit({ wan: d.device_used_gb, wanUp: d.device_up_gb, wanDown: d.device_down_gb, lan: d.lan_used_gb, lanUp: d.lan_up_gb, lanDown: d.lan_down_gb })),
     ];
@@ -143,9 +144,9 @@ export function openDeviceDrawer(userId, deviceId, getDashboard, refresh) {
       d.vendor ? h("div", {}, h("span", { class: "k" }, t("dr.vendor")), h("span", { class: "v" }, d.vendor)) : null)));
     if (!d.gateway) body.push(settingsBlock("device", d, run, false, (getDashboard()?.shaping || {}).idle_reason));
     const ds = d.gateway ? null : deviceShare(d, u, run); if (ds) body.push(ds);
-    body.push(recordsSection("device", d.id, d.name || d.mac, refresh));
+    body.push(recordsSection("device", d.id, deviceLabel(d), refresh));
     body.push(deviceDetails(d, u, users, run, danger));
-    return { icon: devIcon(d), title: d.name || d.mac, sub: `${t("dr.dev.sub")} · ${u.name}`, body, footer: [] };
+    return { icon: devIcon(d), title: deviceLabel(d), sub: `${t("dr.dev.sub")} · ${personLabel(u)}`, body, footer: [] };
   });
 }
 
@@ -159,8 +160,8 @@ export function openUserDrawer(userId, getDashboard, refresh) {
     const devices = u.devices || [], st = userStatus(u);
     const body = [
       h("div", { class: "dr-sec" }, h("h4", {}, t("dr.thisperiod")),
-        h("div", { class: "big" }, num(u.used_gb), h("small", {}, u.allowance_gb > 0 ? `${t("common.gb")} ${t("ov.of")} ${num(u.allowance_gb)} ${t("common.gb")}` : `${t("common.gb")} · ${t("pp.unlimited")}`)),
-        bar(u.allowance_gb > 0 ? u.percent : 0), h("div", {}, chip(st.cls.replace("chip", "").trim(), st.text))),
+        h("div", { class: "big" }, num(u.used_gb), h("small", {}, quotaState(u) === "exempt" ? `${t("common.gb")} · ${t("pp.tag.exempt")}` : u.allowance_gb > 0 ? `${t("common.gb")} ${t("ov.of")} ${num(u.allowance_gb)} ${t("common.gb")}` : `${t("common.gb")} · ${t("pp.unlimited")}`)),
+        bar(quotaState(u) === "metered" ? u.percent : 0), h("div", {}, chip(st.cls.replace("chip", "").trim(), st.text))),
       h("div", { class: "dr-sec" }, netSplit({ wan: u.used_gb, lan: u.lan_used_gb })),
     ];
     body.push(h("div", { class: "kv" }, h("div", { class: "row-sw" }, h("div", {}, h("b", {}, t("pp.access")), h("span", {}, u.block_state === "guest_pending" ? t("pp.st.pending") : u.blocked ? (u.quota_mode === "disabled" ? t("pp.st.unassigned") : t("pp.st.blocked")) : t("common.active"))),
@@ -182,11 +183,11 @@ export function openUserDrawer(userId, getDashboard, refresh) {
     body.push(settingsBlock("user", u, run, true, (getDashboard()?.shaping || {}).idle_reason));
     const dq = dailySection(u, getDashboard() || {}, run); if (dq) body.push(dq);
     if (!u.protected) body.push(userDetails(u, run));
-    body.push(recordsSection("user", u.id, u.name, refresh));
+    body.push(recordsSection("user", u.id, personLabel(u), refresh));
     if (!u.protected) body.push(h("div", { class: "dr-sec" }, h("h4", {}, t("dr.danger")),
       h("div", { class: "danger-z" },
         h("div", { class: "dz-r" }, h("div", {}, h("b", {}, t("dr.kick")), h("span", {}, t("dr.kick.sub"))), danger(`kick${u.id}`, t("dr.kick"), () => actions.kickUser(u.id), true)),
         h("div", { class: "dz-r" }, h("div", {}, h("b", {}, t("dr.blacklist")), h("span", {}, t("dr.bl.sub"))), danger(`bl${u.id}`, t("dr.blacklist"), () => actions.blacklistUser(u.id), true)))));
-    return { icon: "people", title: u.name, sub: u.protected ? t("common.protected") : u.guest ? t("common.guest") : t("dr.person_sub"), body, footer: [] };
+    return { icon: "people", title: personLabel(u), sub: u.protected ? t("common.protected") : u.guest ? t("common.guest") : t("dr.person_sub"), body, footer: [] };
   });
 }
