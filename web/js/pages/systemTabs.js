@@ -277,6 +277,39 @@ export function backupTab(ctx) {
 }
 
 /* ---------------- Logs ---------------- */
+/* Audit activity: sign-ins, firewall actions and security-setting changes
+   merged server-side (/api/audit) — one list instead of the old split
+   between Account counters and an empty-after-restart firewall log. */
+const au = { data: null, loading: false, cat: "all", q: "", failAt: 0 };
+async function loadAudit(ctx) {
+  if (au.loading) return; au.loading = true;
+  try { au.data = await api.get(`/api/audit?limit=200&category=${au.cat}`); } catch (e) { au.failAt = Date.now(); au.err = e.message; } finally { au.loading = false; ctx.touch(); }
+}
+function auditCard(ctx) {
+  if (!au.data && Date.now() - au.failAt > 10000) loadAudit(ctx);
+  const kind = (e) => e.level === "error" ? "danger" : e.level === "warn" ? "warn" : "";
+  const row = (e) => h("div", { class: "crow", style: { "grid-template-columns": "76px 1fr" } },
+    chip(kind(e), t("audit." + e.category)),
+    h("div", { class: "c-name", style: { "white-space": "normal" } }, e.message,
+      h("span", { class: "mono" }, `${new Date(e.ts * 1000).toLocaleString()} · ${e.level || ""}`)));
+  const shown = () => (au.data?.entries || []).filter((e) => !au.q || e.message.toLowerCase().includes(au.q.toLowerCase()));
+  const body = h("div", { class: "live-body", style: { height: "300px" } });
+  const paint = () => { const rows = shown().map(row); body.replaceChildren(...(rows.length ? rows : [h("div", { class: "empty" }, t("audit.none"))])); };
+  paint();
+  // Search repaints only the list (like the system-log search) so the
+  // input keeps focus while typing.
+  const search = h("input", { type: "search", class: "input", placeholder: t("audit.search"), value: au.q, "aria-label": t("audit.search"),
+    oninput: (e) => { au.q = e.target.value; paint(); } });
+  return h("section", { class: "card", style: { "margin-bottom": "16px" } },
+    h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("audit.title")), h("span", { class: "sub" }, t("audit.title.d")))),
+    h("div", { class: "toolbar", style: { "margin-bottom": "12px" } },
+      h("div", { class: "seg", role: "group" }, ["all", "login", "firewall", "settings"].map((cat) =>
+        h("button", { type: "button", class: au.cat === cat ? "on" : "", "aria-pressed": String(au.cat === cat),
+          onclick: () => { au.cat = cat; au.data = null; loadAudit(ctx); ctx.touch(); } }, t("audit." + cat)))),
+      h("label", { class: "search", style: { flex: "1", "min-width": "180px" } }, icon("search", 18), search),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => loadAudit(ctx) }, au.loading ? t("logs.loading") : t("logs.refresh"))),
+    au.err && !au.data ? h("div", { class: "empty" }, au.err) : body);
+}
 const lg = { data: null, loading: false, level: "ALL", q: "", failAt: 0, timer: null, view: null, auto: true };
 // match the level column ("2026-10-24 17:10:49,044 WARNING quota.x: ..."), not any "error" word inside the message
 const lvlOk = (l) => { if (lg.level === "ALL") return true; const m = /^\S+\s+\S+\s+([A-Z]+)\b/.exec(l); return m ? m[1] === lg.level : l.toUpperCase().includes(lg.level); };
@@ -321,7 +354,8 @@ export function logsTab(ctx) {
   lg.view = view;
   const exportLogs = () => { const a = h("a", { href: URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/plain" })), download: `quota-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt` }); document.body.append(a); a.click(); a.remove(); };
   const search = h("input", { type: "search", class: "input", placeholder: t("logs.search"), value: lg.q, "aria-label": t("logs.search"), oninput: (e) => { lg.q = e.target.value; const l2 = (lg.data?.lines || []).filter((l) => lvlOk(l) && (!lg.q || l.toLowerCase().includes(lg.q.toLowerCase()))); view.textContent = l2.length ? l2.join("\n") : t("logs.none"); } });
-  return h("section", { class: "card" },
+  return h("div", {}, auditCard(ctx),
+   h("section", { class: "card" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("logs.title")), h("span", { class: "sub" }, lg.data ? `${lines.length} / ${lg.data.total}${lg.data.truncated ? " · " + t("logs.trunc") : ""}` : t("logs.title.d")))),
     h("div", { class: "toolbar", style: { "margin-bottom": "12px" } },
       h("div", { class: "seg", role: "group" }, ["ALL", "INFO", "WARNING", "ERROR"].map((l) => h("button", { type: "button", class: lg.level === l ? "on" : "", "aria-pressed": String(lg.level === l), onclick: () => { lg.level = l; ctx.touch(); } }, l))),
@@ -329,7 +363,7 @@ export function logsTab(ctx) {
       h("button", { type: "button", class: "btn ghost sm" + (lg.auto ? " on" : ""), "aria-pressed": String(lg.auto), title: t("logs.auto.d"), onclick: () => { lg.auto = !lg.auto; if (lg.auto) loadLogs(ctx); ctx.touch(); } }, t("logs.auto")),
       h("button", { type: "button", class: "btn ghost sm", onclick: () => loadLogs(ctx) }, lg.loading ? t("logs.loading") : t("logs.refresh")),
       h("button", { type: "button", class: "btn primary sm", onclick: exportLogs }, t("logs.export"))),
-    lg.err && !lg.data ? h("div", { class: "empty" }, lg.err) : view);
+    lg.err && !lg.data ? h("div", { class: "empty" }, lg.err) : view));
 }
 
 /* ---------------- Power: turn the whole gateway off ---------------- */

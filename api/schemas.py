@@ -795,6 +795,12 @@ class FirewallConfigUpdate(BaseModel):
     scan_detect: Optional[FirewallScanDetect] = None
     geo_block: Optional[bool] = None
     wan_confirmed: Optional[bool] = None
+    #: Transient gate answers for turning ``wan_confirmed`` ON (never
+    #: stored): the admin confirmed the exposure dialog, and — when HTTPS
+    #: is off — explicitly overrode the plain-HTTP refusal. See
+    #: quota/audit.py:wan_enable_gate.
+    wan_confirm: Optional[bool] = None
+    wan_http_override: Optional[bool] = None
 
     @field_validator("allow_cidrs", "deny_cidrs")
     @classmethod

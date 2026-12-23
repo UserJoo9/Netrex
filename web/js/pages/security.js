@@ -8,7 +8,7 @@ import dnsTab from "./securityDns.js";
 import upnpTab from "./securityUpnp.js";
 
 let tab = "firewall";
-const fw = { state: null, cfg: null, tls: null, loading: false, at: 0, failAt: 0, dirty: false, applying: false, warnings: [], banIp: "", armed: null };
+const fw = { state: null, cfg: null, tls: null, loading: false, at: 0, failAt: 0, dirty: false, applying: false, warnings: [], banIp: "", armed: null, wanConfirm: false, wanHttpOverride: false };
 // Login protection: separate state + save from the firewall config —
 // these values go to /api/login/settings, never into the firewall apply().
 const lg = { attempts: 12, seconds: 1800, loading: false, saving: false, at: 0 };
@@ -150,9 +150,13 @@ function firewallTab(ctx) {
         allow_cidrs: c.allow_cidrs || [], deny_cidrs: c.deny_cidrs || [], dmz: c.dmz || "",
         syn_flood: { rate: +c.syn_flood.rate || 10, burst: +c.syn_flood.burst || 20 }, brute_force: { threshold: +c.brute_force.threshold || 10, ban_seconds: +c.brute_force.ban_seconds || 1800 },
         scan_detect: { enabled: c.scan_detect.enabled !== false, syn_threshold: +c.scan_detect.syn_threshold || 200, ban_seconds: +c.scan_detect.ban_seconds || 3600 },
-        geo_block: c.geo_block === true, wan_confirmed: c.wan_confirmed === true });
-      fw.warnings = res.warnings || []; fw.dirty = false; toast(t("fw.applied")); await load(ctx, true);
-    } catch (e) { toast(fwErr(e.detail) || `${t("fw.apply.fail")}: ${e.message}`, "bad"); } finally { fw.applying = false; ctx.touch(); }
+        geo_block: c.geo_block === true, wan_confirmed: c.wan_confirmed === true,
+        wan_confirm: fw.wanConfirm, wan_http_override: fw.wanHttpOverride });
+      fw.warnings = res.warnings || []; fw.dirty = false; fw.wanConfirm = false; fw.wanHttpOverride = false; toast(t("fw.applied")); await load(ctx, true);
+    } catch (e) {
+      const gate = e.detail && e.detail.code;
+      toast(gate === "wan_confirm_required" ? t("fw.wan.err.confirm") : gate === "wan_http_override_required" ? t("fw.wan.err.override") : fwErr(e.detail) || `${t("fw.apply.fail")}: ${e.message}`, "bad");
+    } finally { fw.applying = false; ctx.touch(); }
   };
   const revert = async () => { try { const r = await api.post("/api/firewall/revert"); fw.dirty = false; toast(r.applied ? t("fw.reverted") : t("fw.revert.fail"), r.applied ? "" : "bad"); await load(ctx, true); } catch (e) { toast(`${t("fw.revert.fail")}: ${e.message}`, "bad"); } };
   const ban = async () => { const ip = fw.banIp.trim(); if (!ip) return; try { checkV4(ip, "ip", true); } catch (e) { toast(e.message, "bad"); return; } try { await api.post("/api/firewall/ban", { ip, seconds: 1800, reason: "manual" }); fw.banIp = ""; toast(t("fw.banned")); await load(ctx, true); } catch (e) { toast(fwErr(e.detail) || `${t("dr.failed")}: ${e.message}`, "bad"); } };
@@ -169,7 +173,30 @@ function firewallTab(ctx) {
   };
   const lines = (key, ph) => h("textarea", { class: "input ltr", rows: "5", spellcheck: "false", placeholder: ph, style: { height: "auto", padding: "10px 12px", "font-family": "var(--mono, monospace)" }, oninput: (e) => { c[key] = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean); edit(); } }, (c[key] || []).join("\n"));
 
-  const httpsOn = fw.tls && fw.tls.enforced;
+  const httpsOn = (st.posture && st.posture.https_on) || (fw.tls && fw.tls.enforced);
+  const posture = st.posture || {};
+  // Turning internet access ON goes through an explicit confirmation that
+  // states the exposure and the current HTTPS / 2FA / passkey posture.
+  // With HTTPS off, the "I understand" checkbox is required (the server
+  // refuses the apply without it). Turning it OFF is never gated.
+  const wanToggle = () => {
+    if (c.wan_confirmed === true) { c.wan_confirmed = false; fw.wanConfirm = false; fw.wanHttpOverride = false; edit(); ctx.touch(); return; }
+    const understand = h("input", { type: "checkbox", id: "fw-wan-understand" });
+    const line = (ok, key) => h("p", { class: "sub", style: ok ? {} : { color: "var(--warn)" } }, t(key));
+    openDialog({ title: t("fw.wan.dlg.title"), sub: t("fw.wan.dlg.sub"), submitLabel: t("fw.wan.dlg.go"),
+      content: [
+        line(httpsOn, httpsOn ? "fw.wan.dlg.https.on" : "fw.wan.dlg.https.off"),
+        line(posture.totp_enabled, posture.totp_enabled ? "fw.wan.dlg.2fa.on" : "fw.wan.dlg.2fa.off"),
+        h("p", { class: "sub" }, t("fw.wan.dlg.pk").replace("{n}", String(posture.passkeys ?? 0))),
+        httpsOn ? null : h("label", { class: "row-sw", for: "fw-wan-understand", style: { padding: "10px 0", cursor: "pointer" } },
+          h("div", {}, h("b", {}, t("fw.wan.dlg.understand"))), understand)],
+      onSubmit: async () => {
+        if (!httpsOn && !understand.checked) throw new Error(t("fw.wan.err.override"));
+        c.wan_confirmed = true; fw.wanConfirm = true; fw.wanHttpOverride = !httpsOn && understand.checked;
+        edit(); ctx.touch(); return true;
+      } });
+  };
+  const wanSub = c.wan_confirmed === true ? t(httpsOn ? "fw.wanconf.on" : "fw.wanconf.on.http") : t("fw.wanconf.d");
   const httpsBusy = { v: false };
   const enforce = async (ev) => { if (httpsBusy.v) return;
     if (fw.armed !== "https-on") { fw.armed = "https-on"; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { if (fw.armed === "https-on") { fw.armed = null; ctx.touch(); } }, 4000); return; }
@@ -191,10 +218,11 @@ function firewallTab(ctx) {
       s.apply_ok === false && s.last_error ? h("div", { class: "note", style: { color: "var(--danger)" } }, s.last_error) : null,
       q ? h("div", { class: "note", style: { color: "var(--warn)" } }, h("b", {}, t(q.source === "factory_defaults" ? "fw.quarantined.defaults" : "fw.quarantined").replace("{backup}", q.backup || "")), (q.fields || []).length ? h("div", {}, "• " + q.fields.join(", ")) : null, q.backup_file ? h("div", {}, t("fw.quarantined.file").replace("{file}", q.backup_file)) : null) : null,
       (fw.warnings || []).length ? h("div", { class: "note", style: { color: "var(--warn)" } }, h("b", {}, t("fw.ignored")), fw.warnings.map((w) => h("div", {}, "• " + w))) : null,
+      posture.wan_http ? h("div", { class: "note", role: "alert", style: { color: "var(--danger)" } }, h("b", {}, t("fw.wan.banner"))) : null,
       h("div", { class: "fa", style: { "margin-top": "14px" } },
         h("button", { type: "button", class: "btn primary", disabled: fw.applying, onclick: apply }, fw.applying ? t("fw.applying") : t("fw.apply")),
         h("button", { type: "button", class: "btn ghost", onclick: revert }, t("fw.revert")),
-        fw.dirty ? h("button", { type: "button", class: "btn ghost", onclick: () => { fw.dirty = false; fw.cfg = clone(st.config); ctx.touch(); } }, t("fw.discard")) : null),
+        fw.dirty ? h("button", { type: "button", class: "btn ghost", onclick: () => { fw.dirty = false; fw.wanConfirm = false; fw.wanHttpOverride = false; fw.cfg = clone(st.config); ctx.touch(); } }, t("fw.discard")) : null),
       h("p", { class: "sub", style: { "margin-top": "10px" } }, t("fw.safe"))),
 
     h("section", { class: "card c6" },
@@ -217,7 +245,7 @@ function firewallTab(ctx) {
           return row(t("fw.geo"), t(on ? "fw.geo.nomap.on" : "fw.geo.nomap"), on,
             () => { if (c.geo_block === true) { c.geo_block = false; edit(); ctx.touch(); } }, !on);
         })(),
-        row(t("fw.wanconf"), t("fw.wanconf.d"), c.wan_confirmed === true, flag(c, "wan_confirmed", false)))),
+        row(t("fw.wanconf"), wanSub, c.wan_confirmed === true, wanToggle))),
 
     h("section", { class: "card c6" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("fw.loginprot")), h("span", { class: "sub" }, t("fw.loginprot.d")))),

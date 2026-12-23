@@ -709,6 +709,10 @@ class Gateway:
             try:
                 await self.firewall.load_config()
                 await self.firewall.load_geo()
+                # Refill the Firewall-log ring from persisted events so the
+                # log tab is not empty after a restart (audit rows already
+                # live in the DB; this only replays them into memory).
+                await self.firewall.seed_log_from_db()
                 await asyncio.to_thread(self.firewall.apply)
                 log.info("firewall started (%s mode)",
                          "wan" if self.firewall.topology == "wan" else "lan")

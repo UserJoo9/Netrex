@@ -76,6 +76,7 @@ _MAC_RE_API = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 from core import passwords as _passwords
 from core import timeutil
 from core.config import WafConfig, WebConfig, atomic_write_text
+from quota import audit as _audit
 from quota import daily_plan as _dp
 from quota import db as _db
 from quota import dns_rules as _dns_rules
@@ -237,10 +238,14 @@ class _LoginLimiter:
         # window roll: forget an old locked entry so a stale key unblocks
         return 0.0
 
-    def fail(self, key: str, now: float | None = None) -> None:
+    def fail(self, key: str, now: float | None = None) -> bool:
+        """Record one failure. Returns True exactly once per lockout: on the
+        failure that arms it (per-key or the global breaker), so the caller
+        can write ONE audit row instead of one per throttled retry."""
         now = now if now is not None else time.monotonic()
         fails = self._fails.get(key, 0) + 1
         self._fails[key] = fails
+        armed = fails == self._lockout_attempts + 1
         # No delay for the first LOGIN_FREE_FAILURES failures (typo-friendly);
         # the failure that CROSSES the free tier arms the first backoff step,
         # so the NEXT attempt is the first one throttled.
@@ -255,7 +260,10 @@ class _LoginLimiter:
                               if now - t <= LOGIN_GLOBAL_WINDOW_SEC]
         self._global_fails.append(now)
         if len(self._global_fails) >= LOGIN_GLOBAL_MAX_FAILURES:
+            if len(self._global_fails) == LOGIN_GLOBAL_MAX_FAILURES:
+                armed = True
             self._global_next_allowed = now + self._lockout_sec
+        return armed
 
     def success(self, key: str) -> None:
         self._fails.pop(key, None)
@@ -265,6 +273,27 @@ class _LoginLimiter:
 async def _record_failed_login(database: _db.Database, host: str) -> None:
     """One audit row per failed attempt (drives the dashboard alerting banner)."""
     await database.add_event(f"Failed login attempt from {host}", "warn")
+
+
+async def _record_login_lockout(database: _db.Database, host: str) -> None:
+    """One audit row when a lockout arms (not per throttled retry)."""
+    await database.add_event(
+        f"Login lockout: sign-in locked after repeated failed attempts "
+        f"from {host}", "warn")
+
+
+async def _fail_login(database: _db.Database, limiter: Any, ip_key: str,
+                      acct_key: str, host: str,
+                      record_attempt: bool = True) -> None:
+    """Count one failed sign-in on both limiter keys and audit it: the
+    failed attempt (unless throttled — those were never processed) plus
+    a single lockout row when this failure arms the lockout."""
+    armed_ip = limiter.fail(ip_key)
+    armed_acct = limiter.fail(acct_key)
+    if record_attempt:
+        await _record_failed_login(database, host)
+    if armed_ip or armed_acct:
+        await _record_login_lockout(database, host)
 
 
 def _hash_password(password: str, salt: bytes | None = None,
@@ -811,6 +840,30 @@ def create_app(
 
     # -- dashboard --------------------------------------------------------------
 
+    def _https_on() -> bool:
+        """HTTPS posture of the RUNNING process (TLS cert configured, or
+        secure cookies forced on). Same signal ``_secure_cookies`` uses."""
+        return (bool(getattr(web_cfg, "tls_certfile", "")) or
+                bool(getattr(web_cfg, "secure_cookies", False)))
+
+    async def _wan_confirmed_state() -> bool:
+        """Is "allow dashboard access from the internet" on? Read-only:
+        never writes, never flips the stored value — an existing box with
+        it on keeps it on (the UI warns; nothing here disables it). Reads
+        the manager's in-memory config (loaded at boot, updated by every
+        apply) so the frequent dashboard snapshot stays side-effect-free;
+        falls back to a stored-config load only if that is absent."""
+        if firewall is None:
+            return False
+        in_memory = getattr(firewall, "_config", None)
+        if isinstance(in_memory, dict) and "wan_confirmed" in in_memory:
+            return bool(in_memory.get("wan_confirmed"))
+        try:
+            cfg_ = await firewall.load_config()
+            return bool(cfg_.get("wan_confirmed"))
+        except Exception:  # noqa: BLE001 — posture probe must never 500
+            return False
+
     async def _vpn_share_payload() -> dict[str, Any]:
         """Switch + live kernel state for the WS snapshot (mirrors /api/network)."""
         cfg = await service.get_vpn_config()
@@ -1158,11 +1211,14 @@ def create_app(
                 "default_password": await database.get_setting(
                     "admin_password_default", "") == "1",
                 "totp_enabled": await _totp_enabled(),
-                # WAN over plain HTTP = credentials on the wire. TLS (web.tls_*)
-                # or secure_cookies flips this off; the UI warns loudly while
-                # it's on.
-                "wan_http": (live.wan_status or {}).get("topology") == "wan"
-                            and not _secure_cookies(),
+                # Internet access to the dashboard (the wan_confirmed
+                # switch, either topology) over plain HTTP = credentials
+                # on the wire. The Overview + Security pages render this
+                # as a persistent warning while it is on; it never changes
+                # the stored setting by itself.
+                "wan_confirmed": (wan_on := await _wan_confirmed_state()),
+                "https_on": _https_on(),
+                "wan_http": _audit.wan_http_warning(wan_on, _https_on()),
             },
             "ts": _now().isoformat(),
         }
@@ -2149,12 +2205,25 @@ def create_app(
             return {"available": False, "reason": "firewall disabled in config"}
         cfg_data = await firewall.load_config()
         await firewall.load_geo()
+        # Post-restart the ring is empty; replay persisted firewall events
+        # so the log tab tells the same story as the audit view.
+        seed = getattr(firewall, "seed_log_from_db", None)
+        if seed is not None:
+            await seed()
         cfg_data = {k: v for k, v in cfg_data.items() if not k.startswith("_")}
         geo_raw = await database.get_setting("firewall_geo", "")
         try:
             geo = json.loads(geo_raw) if geo_raw else {}
         except ValueError:
             geo = {}
+        # Sign-in posture for the internet-access confirmation dialog:
+        # HTTPS / 2FA / passkeys must tell the same story as the switch.
+        try:
+            passkey_count = len(json.loads(
+                await database.get_setting("passkeys", "") or "[]"))
+        except (ValueError, TypeError):
+            passkey_count = 0
+        wan_on = bool(cfg_data.get("wan_confirmed"))
         return {
             "available": firewall.available,
             "enabled": bool(cfg_data.get("enabled", True)),
@@ -2166,6 +2235,13 @@ def create_app(
             "warnings": firewall.load_warnings,
             "log": firewall.recent_log(100),
             "geo": geo if isinstance(geo, dict) else {},
+            "posture": {
+                "wan_confirmed": wan_on,
+                "https_on": _https_on(),
+                "wan_http": _audit.wan_http_warning(wan_on, _https_on()),
+                "totp_enabled": await _totp_enabled(),
+                "passkeys": passkey_count,
+            },
         }
 
     @app.post("/api/firewall", dependencies=[Depends(_require_auth)])
@@ -2178,7 +2254,20 @@ def create_app(
             raise HTTPException(404, "firewall disabled in config")
         current = dict(await firewall.load_config())
         incoming = body.model_dump(exclude_none=True)
+        # Transient gate answers: consumed here, never stored in the config.
+        wan_confirm = bool(incoming.pop("wan_confirm", False))
+        wan_http_override = bool(incoming.pop("wan_http_override", False))
+        was_wan_on = bool(current.get("wan_confirmed"))
         current.update(incoming)
+        # Turning internet access to the dashboard ON is gated (explicit
+        # confirmation; plain HTTP additionally needs the explicit
+        # override). Already-on re-applies and turning it off are never
+        # gated — an existing admin cannot be locked out by this check.
+        gate = _audit.wan_enable_gate(
+            was_wan_on, bool(current.get("wan_confirmed")), _https_on(),
+            wan_confirm, wan_http_override)
+        if gate is not None:
+            raise HTTPException(409, {"code": gate})
         if firewall.topology != "wan":
             if current.get("port_forwards") or current.get("dmz"):
                 raise HTTPException(
@@ -2197,6 +2286,14 @@ def create_app(
                                           "field": result.get("field", ""),
                                           "value": result.get("value", "")})
             raise HTTPException(500, result.get("error", "firewall apply failed"))
+        if bool(current.get("wan_confirmed")) != was_wan_on:
+            await database.add_event(
+                "Dashboard internet access turned "
+                + ("on" if current.get("wan_confirmed") else "off")
+                + (" (plain HTTP override confirmed)"
+                   if current.get("wan_confirmed") and not _https_on()
+                   else ""),
+                "warn" if current.get("wan_confirmed") else "info")
         return result
 
     @app.post("/api/firewall/revert", dependencies=[Depends(_require_auth)])
@@ -2251,9 +2348,34 @@ def create_app(
         """Recent Firewall log entries (ban/drop/config events)."""
         if firewall is None:
             return {"log": [], "counters": [], "bans": []}
+        seed = getattr(firewall, "seed_log_from_db", None)
+        if seed is not None:
+            await seed()
         return {"log": firewall.recent_log(200),
                 "counters": firewall.status().get("counters", []),
                 "bans": firewall.list_bans()}
+
+    @app.get("/api/audit", dependencies=[Depends(_require_auth)])
+    async def audit_log(limit: int = 200,
+                        category: str = "all") -> dict[str, Any]:
+        """Unified audit activity: sign-ins (success/failure/lockout),
+        firewall bans/applies and security-setting changes in ONE
+        newest-first list, merged from the DB events table and the
+        firewall ring (deduplicated). Retention is the existing events
+        pruning — this view adds no new store."""
+        if category not in ("all",) + _audit.CATEGORIES:
+            raise HTTPException(400, "unknown audit category")
+        limit = max(1, min(int(limit or 200), 500))
+        ring = []
+        if firewall is not None:
+            seed = getattr(firewall, "seed_log_from_db", None)
+            if seed is not None:
+                await seed()
+            ring = firewall.recent_log(200)
+        entries = _audit.merge_audit(
+            await database.list_events(500), ring,
+            limit=limit, category=category)
+        return {"entries": entries, "category": category}
 
     # -- HTTPS enforcement (one-click TLS setup) ----------------------------
 
@@ -2364,6 +2486,7 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             log.warning("could not schedule restart: %s", exc)
 
+        await database.add_event("HTTPS enforced from the dashboard", "info")
         log.info("HTTPS enforced: cert=%s key=%s", cert_path, key_path)
         return {"ok": True,
                 "cert": str(cert_path),
@@ -2431,6 +2554,8 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             log.warning("could not schedule restart: %s", exc)
 
+        await database.add_event(
+            "HTTPS removed from the dashboard (plain HTTP)", "warn")
         log.info("HTTPS removed: deleted %s", deleted)
         return {"ok": True,
                 "deleted": deleted,
@@ -5003,6 +5128,10 @@ def create_app(
                                        str(body.lockout_seconds))
         cur = await _login_settings()
         login_limiter.configure(cur["lockout_attempts"], cur["lockout_seconds"])
+        await database.add_event(
+            f"Login protection settings changed: lock after "
+            f"{cur['lockout_attempts']} failed attempts for "
+            f"{cur['lockout_seconds']} seconds", "info")
         return cur
 
     def _secure_cookies() -> bool:
@@ -5046,16 +5175,14 @@ def create_app(
             # PBKDF2 work spent on a throttled guess) — and the rejection
             # itself escalates the next Retry-After (1s, 2s, 4s, ...), so a
             # hammering client climbs the ladder fast.
-            login_limiter.fail(ip_key)
-            login_limiter.fail(acct_key)
+            await _fail_login(database, login_limiter, ip_key, acct_key,
+                              host, record_attempt=False)
             raise HTTPException(429, "too many failed logins — try again later",
                                 headers={"Retry-After": f"{int(retry) + 1}"})
         stored = await database.get_setting("admin_password") or _DUMMY_HASH
         valid, needs_rehash = await asyncio.to_thread(_verify_password, body.password, stored)
         if not valid:
-            login_limiter.fail(ip_key)
-            login_limiter.fail(acct_key)
-            await _record_failed_login(database, host)
+            await _fail_login(database, login_limiter, ip_key, acct_key, host)
             # Brute-force -> kernel ban: past the configured failure threshold
             # the source IP is cut at the kernel for the ban window, not just
             # throttled (the app limiter already 429s; the firewall ban is the
@@ -5103,12 +5230,11 @@ def create_app(
             secret = await database.get_setting("totp_secret", "")
             if not _totp.verify_code(secret, code):
                 log.warning("login rejected: password OK but 2FA code wrong from %s", host)
-                login_limiter.fail(ip_key)
-                login_limiter.fail(acct_key)
-                await _record_failed_login(database, host)
+                await _fail_login(database, login_limiter, ip_key, acct_key, host)
                 raise HTTPException(401, "invalid credentials")
             login_limiter.success(ip_key)
             login_limiter.success(acct_key)
+        await database.add_event(f"Successful login from {host}", "info")
         await _issue_session(response, request)
         return {"ok": True}
 
@@ -5245,13 +5371,13 @@ def create_app(
         if retry > 0:
             raise HTTPException(429, "too many failed logins — try again later", headers={"Retry-After": f"{int(retry) + 1}"})
         if await passkeys.authenticate(body.token, body.credential) is None:
-            login_limiter.fail(ip_key)
-            login_limiter.fail(acct_key)
-            await _record_failed_login(database, host)
+            await _fail_login(database, login_limiter, ip_key, acct_key, host)
             log.warning("passkey sign-in rejected from %s", host)
             raise HTTPException(401, "invalid credentials")
         login_limiter.success(ip_key)
         login_limiter.success(acct_key)
+        await database.add_event(
+            f"Successful passkey sign-in from {host}", "info")
         await _issue_session(response, request)
         return {"ok": True}
 
