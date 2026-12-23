@@ -1609,3 +1609,24 @@ def test_vless_link_keeps_its_alpn_list():
         "vless://11111111-2222-3333-4444-555555555555@example.com:443"
         "?security=tls&type=tcp&sni=www.example.net#t")
     assert "alpn" not in ob2["tls"]
+
+
+def test_generated_config_has_no_deprecated_outbound_dns_rule():
+    """The bundled sing-box is 1.14, which REFUSES a config carrying the
+    ``outbound`` DNS rule item ("FATAL ... set ENABLE_DEPRECATED..."). The
+    config must be valid on a stock binary, with no environment variables:
+    that behaviour is expressed by domain_resolver + default_domain_resolver
+    now, so the rule itself must not come back."""
+    import json
+    from quota.vpn_parser import generate_sing_box_config, parse_vpn_link
+
+    _n, _p, ob = parse_vpn_link(
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+        "?security=tls&type=tcp&sni=example.com#t")
+    cfg = generate_sing_box_config(ob, mixed_port=2081)
+    rules = (cfg.get("dns") or {}).get("rules") or []
+    assert all("outbound" not in r for r in rules), rules
+    # what the rule provided is still expressed the supported way
+    assert (cfg.get("route") or {}).get("default_domain_resolver") == "direct-dns"
+    assert any(o.get("domain_resolver") == "direct-dns" for o in cfg["outbounds"])
+    json.dumps(cfg)  # still serialisable

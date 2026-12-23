@@ -394,11 +394,13 @@ def generate_sing_box_config(outbound_or_config: dict[str, Any],
             # not listen on 127.0.0.1 (it binds the LAN NIC only), so pointing
             # these at 127.0.0.1:53 made the lookup of the VPN server's name fail
             # (REFUSED / connection refused) and the whole share had no internet.
+            # No "outbound": "any" rule here: that outbound DNS rule item is
+            # deprecated since sing-box 1.12 and the bundled 1.14 refuses a
+            # config that still carries it. What it did (resolve every
+            # outbound's own server name outside the tunnel) is now expressed
+            # the supported way: route.default_domain_resolver below, plus
+            # domain_resolver on the proxy outbound.
             "rules": [
-                {
-                    "outbound": "any",
-                    "server": "direct-dns",
-                },
                 {
                     "clash_mode": "Direct",
                     "server": "direct-dns",
