@@ -2468,6 +2468,12 @@ class Database:
              "used_gb = ROUND(used_gb * ?, 6)", 2),
             ("vouchers",
              "UPDATE guest_vouchers SET quota_gb = ROUND(quota_gb * ?, 6)", 1),
+            # Today's daily cap is frozen when the day starts, so it would keep
+            # the old unit until midnight. Only the two quota columns are
+            # scaled: daily_gb/anchor_gb are measured usage, not quotas.
+            ("daily_caps",
+             "UPDATE daily_caps SET cap_gb = ROUND(cap_gb * ?, 6), "
+             "allow_gb = ROUND(allow_gb * ?, 6)", 2),
         )
         for name, sql, params in statements:
             try:

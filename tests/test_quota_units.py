@@ -143,6 +143,10 @@ def test_scale_quota_numbers_converts_every_store(tmp_path):
             "INSERT INTO bundle_recharges (gb, used_gb, created_at, expires_at)"
             " VALUES (20, 5, 0, 1)")
         await database.create_guest_voucher("V1", 3, expires_at=None)
+        # a day's frozen cap: the quota columns convert, measured usage does not
+        await database.conn.execute(
+            "INSERT INTO daily_caps (user_id, date, cap_gb, allow_gb, daily_gb)"
+            " VALUES (?, '2026-08-15', 8, 8, 3)", (u.id,))
         await database.conn.commit()
         factor = GIB / GB_DECIMAL
         touched = await database.scale_quota_numbers(factor)
@@ -163,6 +167,11 @@ def test_scale_quota_numbers_converts_every_store(tmp_path):
         assert pack[0] == pytest.approx(20 * factor, abs=0.001)
         assert pack[1] == pytest.approx(5 * factor, abs=0.001)
         assert voucher[0] == pytest.approx(3 * factor, abs=0.001)
+        caps = await database._fetch_one(
+            "SELECT cap_gb, allow_gb, daily_gb FROM daily_caps")
+        assert caps[0] == pytest.approx(8 * factor, abs=0.001)
+        assert caps[1] == pytest.approx(8 * factor, abs=0.001)
+        assert caps[2] == pytest.approx(3, abs=0.001)  # usage stays in the old reading
         # factor 1 is a no-op, so a same-unit "switch" never rewrites rows
         assert await database.scale_quota_numbers(1.0) == {}
 
