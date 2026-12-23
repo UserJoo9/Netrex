@@ -67,6 +67,10 @@ QUOTA_DISABLED = "disabled"  # onboarding lock: 0 GB until the admin assigns
 
 BLOCK_QUOTA = "quota"    # exceeded monthly allowance
 
+# Per-person speed-shaping priority (quota/shaping.py): who is served first
+# when the line is contended. 'normal' (the default) changes nothing.
+SHAPING_PRIORITIES = ("high", "normal", "low")
+
 # Domain-rule scope + action enums (see quota/dns_rules.py for the same
 # constants used by the dnsmasq renderer — kept independent so db.py never
 # has to import the renderer module).
@@ -159,6 +163,9 @@ class User:
     #: user's devices share this ceiling. Enforced by the Linux tc shaper.
     limit_down_mbps: float = 0.0
     limit_up_mbps: float = 0.0
+    #: Speed-shaping priority under contention: 'high' | 'normal' | 'low'.
+    #: Default 'normal' = today's behavior exactly; never raises any cap.
+    shaping_priority: str = "normal"
     #: Milestone-notification flags: once the user's usage crosses a threshold
     #: (50%/75%/100% of their allowance), the milestone page marks it notified
     #: so it is only surfaced ONCE. Reset when the quota period rolls.
@@ -431,7 +438,8 @@ CREATE TABLE IF NOT EXISTS users (
     notified_100     INTEGER NOT NULL DEFAULT 0,
     history_days     INTEGER,             -- NULL = global history.retention_days
     dns_server       TEXT NOT NULL DEFAULT '',
-    vpn_bypass       INTEGER NOT NULL DEFAULT 0
+    vpn_bypass       INTEGER NOT NULL DEFAULT 0,
+    shaping_priority TEXT NOT NULL DEFAULT 'normal'
 );
 
 -- MAC whitelist/blacklist (quota/service.py): 'allow' = never quota-blocked
@@ -777,6 +785,14 @@ class Database:
                 await self._conn.commit()
             except Exception:  # noqa: BLE001  (duplicate column on existing DBs)
                 pass
+        # Per-person shaping priority: additive, default 'normal' = no change.
+        try:
+            await self._conn.execute(
+                "ALTER TABLE users ADD COLUMN shaping_priority "
+                "TEXT NOT NULL DEFAULT 'normal'")
+            await self._conn.commit()
+        except Exception:  # noqa: BLE001  (duplicate column on existing DBs)
+            pass
         await self._migrate_domain_rules_scope_key()
         await self._migrate_static_leases_multi()
         await self._backfill_users()
@@ -1199,18 +1215,21 @@ class Database:
                           limit_down_mbps: float = 0.0,
                           limit_up_mbps: float = 0.0,
                           exempt_quota: bool = False,
-                          vpn_bypass: bool = False) -> User:
+                          vpn_bypass: bool = False,
+                          shaping_priority: str = "normal") -> User:
         """Insert a user (no devices). Used by the API, by new-device
         auto-registration, by the v2 migration backfill, and by
         :meth:`_seed_gateway` (``protected=True`` for the Gateway account)."""
         cur = await self.conn.execute(
             "INSERT INTO users (name, quota_mode, fixed_gb, block_state, "
             "topup_gb, created_at, guest, protected, exempt_quota, "
-            "limit_down_mbps, limit_up_mbps, vpn_bypass) "
-            "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+            "limit_down_mbps, limit_up_mbps, vpn_bypass, shaping_priority) "
+            "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
             (name, quota_mode, fixed_gb, block_state, time.time(),
              int(guest), int(protected), int(exempt_quota),
-             limit_down_mbps, limit_up_mbps, int(vpn_bypass)))
+             limit_down_mbps, limit_up_mbps, int(vpn_bypass),
+             shaping_priority if shaping_priority in SHAPING_PRIORITIES
+             else "normal"))
         await self.conn.commit()
         self._bump_dns_rules_version()
         row = await self._fetch_one("SELECT * FROM users WHERE id=?",
@@ -1233,7 +1252,7 @@ class Database:
                    "history_days", "dns_server", "exempt_quota",
                    "vpn_bypass", "guest", "daily_mode", "daily_gb",
                    "daily_carry", "daily_split", "daily_heavy",
-                   "daily_self_edit"}
+                   "daily_self_edit", "shaping_priority"}
         sets, args = [], []
         for key, value in fields.items():
             if key in allowed:
@@ -1242,6 +1261,8 @@ class Database:
                     value = int(bool(value))
                 elif key == "daily_heavy":
                     value = json.dumps(value or {}, sort_keys=True)
+                elif key == "shaping_priority" and value not in SHAPING_PRIORITIES:
+                    value = "normal"
                 args.append(value)
         if not sets:
             return await self.get_user(user_id)
@@ -2773,6 +2794,9 @@ def _row_to_user(row: Any) -> User:
         vpn_bypass=bool(row["vpn_bypass"]),
         limit_down_mbps=float(row["limit_down_mbps"] or 0.0),
         limit_up_mbps=float(row["limit_up_mbps"] or 0.0),
+        shaping_priority=(_col(row, "shaping_priority")
+                          if _col(row, "shaping_priority") in SHAPING_PRIORITIES
+                          else "normal"),
         notified_50=bool(row["notified_50"]),
         notified_75=bool(row["notified_75"]),
         notified_100=bool(row["notified_100"]),

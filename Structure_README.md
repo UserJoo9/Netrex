@@ -877,6 +877,22 @@ into the user term: `_sync_shaping` caps every guest user's aggregate at
 applies `min(dev, user)`, so only the stricter cap wins) — one field caps the
 whole household's guest allowance set without per-device edits.
 
+**Per-person priority classes** (`users.shaping_priority`: `high` / `normal`
+(default) / `low`, fed to the shaper as `user_priority` in the rate map and
+covered by the state signature): inactive — byte-identical commands — while
+every person present is `normal`. HTB `prio` alone would be a no-op in the
+plain tree (`rate == ceil` classes never borrow, and `prio` only orders
+borrowing above `rate`), so when anyone is non-normal the guaranteed `rate`
+is restructured while every `ceil` (person/device caps, line total) is left
+exactly as computed: `high` gets `rate == ceil` + `prio 1` (served first, up
+to its cap), `normal` keeps the per-device fair-share guarantee + `prio 3`,
+`low` gets a 0.256 Mbps floor guarantee + `prio 5` (surplus only). Device
+leaves mirror the shape; `quantum 1514` applies as in fair sharing, and every
+tracked device gets a leaf (like fair sharing) so an uncapped low person
+cannot escape through the default class. Untracked/orphaned traffic stays in
+the default class and is not ordered against people. The same scheme applies
+in fair-sharing (VPN) mode, where `normal`'s guarantee is unchanged.
+
 **Guest to Regular User Promotion**:
 A guest account can be promoted to a regular permanent user account either via
 `POST /api/users/{user_id}/make-regular` or `PATCH /api/users/{user_id}` with `{"guest": false}`.

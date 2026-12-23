@@ -2756,6 +2756,9 @@ class Gateway:
                         "up": float(dev.limit_up_mbps or 0.0),
                         "user_down": user_down,
                         "user_up": user_up,
+                        "user_priority": (getattr(user, "shaping_priority",
+                                                  "normal") or "normal")
+                        if user else "normal",
                         "ip6": sorted(v6_by_mac.get(mac.lower(), ())),
                     })
                 # "VPN active" = the tunnel is genuinely carrying the client

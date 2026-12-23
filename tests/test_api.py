@@ -3896,3 +3896,31 @@ def test_dashboard_vpn_route_tags(client):
     assert all(d["vpn_route"] == "" for d in devs if d["gateway"])
     c.post("/api/network", json={"vpn_share": False})
     assert set(routes()[0].values()) == {""}
+
+
+def test_user_shaping_priority_round_trip_and_validation(client):
+    c, db, _ = client
+    _login(c)
+    # Default is normal when not sent at create.
+    uid = c.post("/api/users", json={"name": "Prio"}).json()["id"]
+    u = next(x for x in c.get("/api/users").json() if x["id"] == uid)
+    assert u["shaping_priority"] == "normal"
+    # Create with a priority, then patch it; caps are untouched by it.
+    uid2 = c.post("/api/users", json={
+        "name": "Prio2", "shaping_priority": "high",
+        "limit_down_mbps": 20}).json()["id"]
+    u = next(x for x in c.get("/api/users").json() if x["id"] == uid2)
+    assert u["shaping_priority"] == "high"
+    assert u["limit_down_mbps"] == 20.0
+    assert c.patch(f"/api/users/{uid2}",
+                   json={"shaping_priority": "low"}).status_code == 200
+    u = next(x for x in c.get("/api/users").json() if x["id"] == uid2)
+    assert u["shaping_priority"] == "low"
+    assert u["limit_down_mbps"] == 20.0
+    # Invalid values are rejected on create and patch, and change nothing.
+    assert c.post("/api/users", json={
+        "name": "Bad", "shaping_priority": "urgent"}).status_code == 422
+    assert c.patch(f"/api/users/{uid2}",
+                   json={"shaping_priority": "urgent"}).status_code == 422
+    u = next(x for x in c.get("/api/users").json() if x["id"] == uid2)
+    assert u["shaping_priority"] == "low"

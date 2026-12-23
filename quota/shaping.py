@@ -49,6 +49,22 @@ classes stay capped at the line rate.
 Devices with no cap on either axis go to the default class (still capped at the
 direction total + fq_codel, so untracked devices cannot flood the line).
 
+Per-person priority (``user_priority``: ``high`` / ``normal`` / ``low``,
+default ``normal``) only changes the tree when at least one person present is
+not ``normal`` — an all-normal tree is byte-for-byte the tree described above.
+HTB ``prio`` alone would be a no-op in the plain (non-fair) tree, where every
+class has ``rate == ceil`` and therefore never borrows, and ``prio`` only
+orders borrowing above ``rate``. So when priority is active the guaranteed
+``rate`` is restructured too, while every ``ceil`` (the caps) is left exactly
+as computed before: ``high`` gets ``rate == ceil`` (served first, up to its
+cap), ``normal`` keeps a per-device fair-share guarantee (the fair-sharing
+formula) and borrows surplus next (``prio 3`` vs high ``prio 1``), and ``low``
+gets only a minimal floor guarantee and borrows last (``prio 5``) — surplus
+only. Priority mode also gives every tracked device a leaf (like fair
+sharing): an uncapped low person must not escape through the default class,
+and an uncapped normal person must be inside the tree for the ordering to
+mean anything. Untracked/orphaned traffic stays in the default class.
+
 Class ids are deterministic (recomputed each reconcile); device trees live on
 separate qdiscs (``$IF`` / ``ifb0``) so ids may repeat across directions:
 root qdisc ``handle 1: htb default 2``; root class ``1:1`` (rate = LAN link
@@ -113,6 +129,23 @@ def _device_class(devid: int) -> str:
 def _device_qdisc(devid: int) -> str:
     """fq_codel qdisc handle for a device leaf (matches its class minor)."""
     return f"0x{0x8000 + int(devid):x}:"
+
+
+#: Per-person shaping priorities. ``normal`` is the default and, when every
+#: person present is normal, the generated tree is unchanged (no ``prio``
+#: tokens, same rates). See the module docstring for the rate design.
+PRIORITIES = ("high", "normal", "low")
+_PRIORITY_PRIO = {"high": "1", "normal": "3", "low": "5"}
+#: Minimal guaranteed rate for a low-priority class (the same floor the
+#: fair-sharing/VPN code already uses); everything above it is surplus.
+_PRIORITY_FLOOR_MBPS = 0.256
+
+
+def _priority(value: Any) -> str:
+    """Normalize a rate-map priority; anything unknown is ``normal`` (the
+    safe default — a bad stored value must never reshape the tree)."""
+    v = str(value or "normal").strip().lower()
+    return v if v in PRIORITIES else "normal"
 
 
 def _rate(mbps: float) -> str:
@@ -499,6 +532,7 @@ class TcShaper:
              round(float(e.get("up") or 0.0), 3),
              round(float(e.get("user_down") or 0.0), 3),
              round(float(e.get("user_up") or 0.0), 3),
+             _priority(e.get("user_priority")),
              tuple(sorted(e.get("ip6") or ())))
             for e in self._rate_map)
         return (self._enabled, self._fair_sharing, self._vpn_active, self._ppp,
@@ -837,7 +871,8 @@ class TcShaper:
                 continue  # orphaned device — cannot shape (no user class)
             by_user.setdefault(uid, {
                 "cap_down": float(e.get("user_down") or 0.0),
-                "cap_up": float(e.get("user_up") or 0.0), "devs": []})
+                "cap_up": float(e.get("user_up") or 0.0),
+                "priority": _priority(e.get("user_priority")), "devs": []})
             by_user[uid]["devs"].append(e)
 
         base_burst = _burst(stotal)
@@ -931,6 +966,10 @@ class TcShaper:
                                  "1:", "protocol", "ip", "prio", "1", "u32",
                                  "match", "ip", "src", addr, "flowid", "1:99"])
 
+        # Priority restructures guaranteed rates only when somebody present
+        # is not normal; all-normal keeps the exact pre-priority commands.
+        priority_active = any(grp["priority"] != "normal"
+                              for grp in by_user.values())
         total_dev_count = sum(len(grp["devs"]) for grp in by_user.values())
         fair_base_rate = max(0.256, round(stotal / max(total_dev_count, 1), 3)) if total_dev_count > 0 else stotal
 
@@ -938,7 +977,9 @@ class TcShaper:
             grp = by_user[uid]
             cap = (grp["cap_down"] if match_field == "dst" else grp["cap_up"])
             dev_attr = "down" if match_field == "dst" else "up"
-            if self._fair_sharing:
+            if self._fair_sharing or priority_active:
+                # Priority mode leaves every tracked device (see module
+                # docstring): uncapped people must be inside the ordering.
                 leaves = list(grp["devs"])
             else:
                 leaves = [e for e in grp["devs"]
@@ -947,21 +988,45 @@ class TcShaper:
             if not leaves:
                 continue  # every one of this user's devices is unlimited (non-fair mode)
 
+            # ceil is the cap and never moves with priority: a high person
+            # is served first UP TO their cap, never above it.
             user_ceil = min(cap, stotal) if cap > 0 else stotal
-            if self._fair_sharing:
+            if priority_active:
+                if grp["priority"] == "high":
+                    user_rate = user_ceil
+                elif grp["priority"] == "low":
+                    user_rate = min(user_ceil, _PRIORITY_FLOOR_MBPS)
+                else:
+                    user_rate = min(user_ceil, max(
+                        0.256, round(fair_base_rate * len(leaves), 3)))
+            elif self._fair_sharing:
                 user_rate = min(user_ceil, max(0.256, round(fair_base_rate * len(leaves), 3)))
             else:
                 user_rate = user_ceil
 
-            extra_quantum = ["quantum", "1514"] if self._fair_sharing else []
+            extra_quantum = (["quantum", "1514"]
+                             if self._fair_sharing or priority_active else [])
+            prio_args = (["prio", _PRIORITY_PRIO[grp["priority"]]]
+                         if priority_active else [])
             user_cid = _user_class(uid)
             cmds.append(["tc", "class", "add", "dev", dev, "parent", "1:100",
                          "classid", user_cid, "htb", "rate", _rate(user_rate),
-                         "ceil", _rate(user_ceil), *_burst(user_ceil), *extra_quantum])
+                         "ceil", _rate(user_ceil), *prio_args,
+                         *_burst(user_ceil), *extra_quantum])
             for e in sorted(leaves, key=lambda x: str(x.get("ip", ""))):
                 dev_cap = float(e.get(dev_attr) or 0.0)
                 eff = _effective(dev_cap, cap, stotal)
-                if self._fair_sharing:
+                if priority_active:
+                    # Mirror the person's guarantee shape per device; the
+                    # device ceil is still min(device cap, person cap).
+                    dev_ceil = eff if eff is not None else user_ceil
+                    if grp["priority"] == "high":
+                        dev_rate = dev_ceil
+                    elif grp["priority"] == "low":
+                        dev_rate = min(_PRIORITY_FLOOR_MBPS, dev_ceil)
+                    else:
+                        dev_rate = min(fair_base_rate, dev_ceil)
+                elif self._fair_sharing:
                     dev_ceil = eff if eff is not None else user_ceil
                     dev_rate = min(fair_base_rate, dev_ceil)
                 else:

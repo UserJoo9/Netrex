@@ -18,6 +18,8 @@ function settingsBlock(kind, o, run, withQuota, idleReason) {
   const down = num_(o.limit_down_mbps), up = num_(o.limit_up_mbps), dns = h("input", { class: "input ltr", value: o.dns_server || "", placeholder: "1.1.1.1", spellcheck: "false", "aria-label": t("dr.dns") });
   const modes = o.quota_mode === "disabled" ? ["disabled", "auto", "fixed"] : ["auto", "fixed"];
   const mode = h("select", { class: "select" }, modes.map((m) => h("option", { value: m, selected: o.quota_mode === m }, t("dr.quota." + m))));
+  const prio = isUser ? h("select", { class: "select", "aria-label": t("dr.priority") },
+    ["high", "normal", "low"].map((p) => h("option", { value: p, selected: (o.shaping_priority || "normal") === p }, t("dr.priority." + p)))) : null;
   const gb = h("input", { class: "input", type: "number", min: "0", step: "any", value: String(o.fixed_gb ?? 0) });
   const patch = isUser ? actions.patchUser : actions.patchDevice, dnsFn = isUser ? actions.dnsUser : actions.dnsDevice;
   const exempt = isUser ? o.exempt_quota : o.bypass;
@@ -25,6 +27,7 @@ function settingsBlock(kind, o, run, withQuota, idleReason) {
   const row = (title, sub, on, fn) => h("div", { class: "row-sw" }, h("div", {}, h("b", {}, title), h("span", {}, sub)), sw(on, title, fn));
   const save = run(async () => {
     const body = { limit_down_mbps: Math.max(0, +down.value || 0), limit_up_mbps: Math.max(0, +up.value || 0) };
+    if (isUser) body.shaping_priority = prio.value;
     if (withQuota) { body.quota_mode = mode.value; if (mode.value === "fixed") body.fixed_gb = Math.max(0, +gb.value || 0); }
     await patch(o.id, body);
     if (dns.value.trim() !== (o.dns_server || "")) await dnsFn(o.id, dns.value.trim());
@@ -34,6 +37,7 @@ function settingsBlock(kind, o, run, withQuota, idleReason) {
     h("div", { class: "form-row" }, h("div", { class: "field" }, h("label", {}, t("dr.limit.down")), down), h("div", { class: "field" }, h("label", {}, t("dr.limit.up")), up)),
     h("span", { class: "sub" }, t("dr.limit.hint")),
     idleReason ? h("div", { class: "warnbox" }, t(idleReason === "off" ? "dr.limit.idle.off" : "dr.limit.idle.line")) : null,
+    isUser ? h("div", { class: "field" }, h("label", {}, t("dr.priority")), prio, h("span", { class: "sub" }, t("dr.priority.hint"))) : null,
     withQuota ? [h("h4", {}, t("dr.quota")), h("div", { class: "form-row" }, h("div", { class: "field" }, h("label", {}, t("dr.quota.mode")), mode), h("div", { class: "field" }, h("label", {}, t("dr.quota.gb")), gb))] : null,
     row(t("dr.unlimited"), t("dr.unlimited.sub"), exempt, flag(isUser ? "exempt_quota" : "bypass", !exempt)),
     row(t("dr.vpnbypass"), t("dr.vpnbypass.sub"), o.vpn_bypass, flag("vpn_bypass", !o.vpn_bypass)),

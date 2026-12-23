@@ -926,6 +926,8 @@ def create_app(
                 # per-user aggregate speed caps (Mbps, 0 = unlimited)
                 "limit_down_mbps": float(u.limit_down_mbps or 0.0),
                 "limit_up_mbps": float(u.limit_up_mbps or 0.0),
+                # speed-shaping priority: high | normal | low
+                "shaping_priority": getattr(u, "shaping_priority", "normal") or "normal",
                 # DNS-history retention override (days); None = global default
                 "history_days": u.history_days,
                 # per-user upstream DNS-server override (empty = inherit)
@@ -3072,7 +3074,8 @@ def create_app(
             limit_down_mbps=body.limit_down_mbps or 0.0,
             limit_up_mbps=body.limit_up_mbps or 0.0,
             exempt_quota=bool(body.exempt_quota or False),
-            vpn_bypass=bool(body.vpn_bypass or False))
+            vpn_bypass=bool(body.vpn_bypass or False),
+            shaping_priority=body.shaping_priority or "normal")
         await service.recompute_allowances()
         await database.add_event(
             f"User added: {body.name or 'unnamed'}", "info", user_id=user.id)
@@ -3091,7 +3094,7 @@ def create_app(
                     "limit_down_mbps", "limit_up_mbps", "history_days",
                     "exempt_quota", "vpn_bypass", "guest",
                     "daily_mode", "daily_gb", "daily_carry", "daily_split",
-                    "daily_heavy", "daily_self_edit"):
+                    "daily_heavy", "daily_self_edit", "shaping_priority"):
             value = getattr(body, key)
             if value is not None:
                 fields[key] = value

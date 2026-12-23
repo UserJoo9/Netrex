@@ -26,6 +26,8 @@ match it. Release notes are composed from a version's section below.)_
 - **Exempt people no longer show a confusing percentage.** Someone exempt from quota used to show both "unlimited" and a percentage of an allowance that does not apply to them. The card now just shows the exempt badge.
 - **The Quota page shows how the package is divided.** It now states how much is allocated to people out of the package size, how much is reserved for the gateway box itself, and whether anything is left unallocated or the allowances add up to more than the package.
 - **Speed limits list shows person limits too.** The Network page only listed device speed caps, so limits set on a person looked missing. Both are now listed, each labelled as a person limit or a device limit. The page also warns — without blocking you from saving anything — when shaping is off while limits are set, when a line total is zero, when a limit is at or above the whole line speed, or when person limits add up to more than the line.
+### Added
+- **Speed priority per person.** In a person's settings you can now choose High, Normal, or Low. When the line is busy, High is served first, Normal keeps a fair share, and Low uses only the spare speed left over. When the line is not busy, everyone still gets their full speed. Priority never raises anyone's speed limits, and leaving everyone on Normal (the default) changes nothing at all.
 
 ## [0.6.7] — 2026-12-14
 

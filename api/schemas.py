@@ -59,6 +59,9 @@ class UserCreate(BaseModel):
     exempt_quota: Optional[bool] = None
     #: Exclude all this user's devices from the VPN-share tunnel.
     vpn_bypass: Optional[bool] = None
+    #: Speed-shaping priority under contention ('normal' = no change).
+    shaping_priority: Optional[str] = Field(
+        None, pattern="^(high|normal|low)$")
 
 
 class UserUpdate(BaseModel):
@@ -89,6 +92,10 @@ class UserUpdate(BaseModel):
     daily_heavy: Optional[dict[str, float]] = None
     #: May the person edit carry/heavy days/split from the milestone page?
     daily_self_edit: Optional[bool] = None
+    #: Speed-shaping priority under contention ('normal' = no change;
+    #: priority never raises the person's speed caps).
+    shaping_priority: Optional[str] = Field(
+        None, pattern="^(high|normal|low)$")
 
 
 class DailyPreview(BaseModel):
