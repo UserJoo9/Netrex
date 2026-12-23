@@ -108,7 +108,7 @@ from quota.local_share import (
     detect_device_name,
     sanitize_filename,
 )
-from quota.service import GB, QuotaService, normalize_unit
+from quota.service import GB, QuotaService, normalize_unit, unit_bytes
 from quota.vendor import vendor_for
 from quota.version import __version__
 from quota.vpn_manager import STATE_CONNECTED, VpnManager
@@ -3911,11 +3911,19 @@ def create_app(
         if body.unit is not None:
             if body.unit not in ("gib", "gb"):
                 raise HTTPException(400, "unit must be 'gib' or 'gb'")
+            # The stored numbers are in the OLD unit: convert them, so the
+            # switch relabels everyone's allowance instead of changing it.
+            old_unit = service.unit
+            if body.unit != old_unit:
+                await database.scale_quota_numbers(
+                    unit_bytes(old_unit) / unit_bytes(body.unit))
             await database.set_setting("quota_unit", body.unit)
             service.set_unit(body.unit)
             await service.recompute_allowances()
             await database.add_event(
-                f"Quota unit set to {body.unit.upper()}", "warn")
+                f"Quota unit set to {body.unit.upper()}"
+                + (" (stored quota numbers converted)" if body.unit != old_unit
+                   else ""), "warn")
             if body.total_gb is None and body.add_gb is None:
                 b = await database.get_bundle()
                 return {"unit": service.unit, "total_gb": b.total_gb,

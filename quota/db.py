@@ -2434,6 +2434,65 @@ class Database:
         if key == "schedule_sites":  # rendered into the dnsmasq config
             self._bump_dns_rules_version()
 
+    async def scale_quota_numbers(self, factor: float) -> dict[str, int]:
+        """Multiply every STORED quota number by ``factor`` (unit switch).
+
+        Quota numbers are stored in the configured unit, so switching the unit
+        (gib <-> gb) has to convert them instead of reinterpreting them: a
+        person allowed 100 keeps exactly the same number of bytes, and the
+        dashboard only changes the label. Usage is stored in bytes and is never
+        touched; the derived per-day caps are recomputed by the caller from the
+        converted numbers.
+        """
+        try:
+            f = float(factor)
+        except (TypeError, ValueError):
+            return {}
+        if not f or f <= 0 or f == 1.0:
+            return {}
+        touched: dict[str, int] = {}
+        statements = (
+            ("users_fixed",
+             "UPDATE users SET fixed_gb = ROUND(fixed_gb * ?, 6) "
+             "WHERE fixed_gb IS NOT NULL", 1),
+            ("users_topup",
+             "UPDATE users SET topup_gb = ROUND(topup_gb * ?, 6) "
+             "WHERE topup_gb > 0", 1),
+            ("devices_daily_share",
+             "UPDATE devices SET daily_share_gb = ROUND(daily_share_gb * ?, 6) "
+             "WHERE daily_share_gb > 0", 1),
+            ("bundle_total",
+             "UPDATE bundle_config SET total_gb = ROUND(total_gb * ?, 6)", 1),
+            ("recharges",
+             "UPDATE bundle_recharges SET gb = ROUND(gb * ?, 6), "
+             "used_gb = ROUND(used_gb * ?, 6)", 2),
+            ("vouchers",
+             "UPDATE guest_vouchers SET quota_gb = ROUND(quota_gb * ?, 6)", 1),
+        )
+        for name, sql, params in statements:
+            try:
+                cur = await self.conn.execute(sql, tuple([f] * params))
+                touched[name] = max(0, int(cur.rowcount or 0))
+            except Exception:  # noqa: BLE001 — a missing table must not block the switch
+                log.debug("scale_quota_numbers: %s skipped", name, exc_info=True)
+        # The period-start allowance snapshot (user_id -> gb) is a quota number
+        # too: scaling it keeps this period's comparison honest.
+        try:
+            row = await self._fetch_one(
+                "SELECT allowances FROM bundle_config WHERE id=1")
+            raw = (row[0] if row else "") or "{}"
+            snap = json.loads(raw)
+            if isinstance(snap, dict) and snap:
+                scaled = {k: round(float(v) * f, 6) for k, v in snap.items()}
+                await self.conn.execute(
+                    "UPDATE bundle_config SET allowances=? WHERE id=1",
+                    (json.dumps(scaled),))
+                touched["allowance_snapshot"] = len(scaled)
+        except Exception:  # noqa: BLE001 — a malformed snapshot must not block it
+            log.debug("scale_quota_numbers: allowance snapshot skipped", exc_info=True)
+        await self.conn.commit()
+        return touched
+
     async def delete_setting(self, key: str) -> None:
         await self.conn.execute("DELETE FROM settings WHERE key=?", (key,))
         await self.conn.commit()

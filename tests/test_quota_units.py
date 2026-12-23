@@ -84,12 +84,16 @@ def client(tmp_path):
         yield c, service
 
 
-def test_api_unit_switch_changes_enforcement(client):
+def test_api_unit_switch_converts_stored_quotas(client):
+    """Switching the unit relabels the numbers; it must not change what anyone
+    is allowed. alice keeps exactly 10 GiB, so 10.5 decimal GB of usage stays
+    under her allowance after the switch and reads correctly in the new unit."""
     c, service = client
     snap = c.get("/api/dashboard").json()
     assert snap["bundle"]["unit"] == "gib"
     alice = next(u for u in snap["users"] if u["name"] == "alice")
-    assert alice["blocked"] is False  # 10.5 GB < 10 GiB allowance
+    assert alice["blocked"] is False
+    assert alice["allowance_gb"] == pytest.approx(10, abs=0.001)
 
     r = c.post("/api/bundle", json={"unit": "gb"})
     assert r.status_code == 200, r.text
@@ -99,16 +103,67 @@ def test_api_unit_switch_changes_enforcement(client):
     snap = c.get("/api/dashboard").json()
     assert snap["bundle"]["unit"] == "gb"
     alice = next(u for u in snap["users"] if u["name"] == "alice")
+    # usage now reads in decimal GB, and the allowance was converted with it
     assert alice["used_gb"] == pytest.approx(10.5, abs=0.01)
-    assert alice["blocked"] is True  # now over the 10 GB allowance
+    assert alice["allowance_gb"] == pytest.approx(10 * GIB / GB_DECIMAL,
+                                                  abs=0.01)
+    assert alice["blocked"] is False  # same bytes, same verdict
+    bundle = snap["bundle"]
+    assert bundle["total_gb"] == pytest.approx(400 * GIB / GB_DECIMAL, abs=0.01)
 
     # Invalid unit is rejected and changes nothing.
     r = c.post("/api/bundle", json={"unit": "tb"})
     assert r.status_code == 400
     assert service.unit == "gb"
 
-    # Switching back restores the historical reading.
+    # Switching back lands on exactly the same numbers again.
     assert c.post("/api/bundle", json={"unit": "gib"}).status_code == 200
     snap = c.get("/api/dashboard").json()
     alice = next(u for u in snap["users"] if u["name"] == "alice")
+    assert alice["allowance_gb"] == pytest.approx(10, abs=0.001)
     assert alice["blocked"] is False
+
+
+def test_scale_quota_numbers_converts_every_store(tmp_path):
+    """The conversion has to reach every place a quota number is stored, or a
+    switch leaves part of the box reading in the old unit."""
+    database = _db.Database(tmp_path / "scale.db")
+
+    async def _run():
+        await database.connect()
+        await database.set_bundle(_db.Bundle(total_gb=400, reset_day=14,
+                                             period_start="2026-08-01"))
+        u = await database.create_user("bob", quota_mode="fixed", fixed_gb=10)
+        dev = await database.upsert_device("aa:bb:cc:dd:ee:02", user_id=u.id)
+        await database.conn.execute(
+            "UPDATE devices SET daily_share_gb=2 WHERE id=?", (dev.id,))
+        await database.conn.execute(
+            "UPDATE users SET topup_gb=5 WHERE id=?", (u.id,))
+        await database.conn.execute(
+            "INSERT INTO bundle_recharges (gb, used_gb, created_at, expires_at)"
+            " VALUES (20, 5, 0, 1)")
+        await database.create_guest_voucher("V1", 3, expires_at=None)
+        await database.conn.commit()
+        factor = GIB / GB_DECIMAL
+        touched = await database.scale_quota_numbers(factor)
+        bundle = await database.get_bundle()
+        row = await database._fetch_one(
+            "SELECT fixed_gb, topup_gb FROM users WHERE id=?", (u.id,))
+        share = await database._fetch_one(
+            "SELECT daily_share_gb FROM devices WHERE id=?", (dev.id,))
+        pack = await database._fetch_one(
+            "SELECT gb, used_gb FROM bundle_recharges")
+        voucher = await database._fetch_one(
+            "SELECT quota_gb FROM guest_vouchers WHERE code='V1'")
+        assert touched["users_fixed"] >= 1 and touched["bundle_total"] == 1
+        assert bundle.total_gb == pytest.approx(400 * factor, abs=0.01)
+        assert row[0] == pytest.approx(10 * factor, abs=0.001)
+        assert row[1] == pytest.approx(5 * factor, abs=0.001)
+        assert share[0] == pytest.approx(2 * factor, abs=0.001)
+        assert pack[0] == pytest.approx(20 * factor, abs=0.001)
+        assert pack[1] == pytest.approx(5 * factor, abs=0.001)
+        assert voucher[0] == pytest.approx(3 * factor, abs=0.001)
+        # factor 1 is a no-op, so a same-unit "switch" never rewrites rows
+        assert await database.scale_quota_numbers(1.0) == {}
+
+    asyncio.new_event_loop().run_until_complete(_run())

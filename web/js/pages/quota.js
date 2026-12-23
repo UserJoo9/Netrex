@@ -24,7 +24,17 @@ export default function quota(ctx) {
   const reset = h("input", { class: "input", type: "number", min: "0", max: "31", step: "1", value: String(draft.reset_day), oninput: (e) => { draft.reset_day = parseInt(e.target.value || "0", 10); } });
   const ptype = h("select", { class: "select", onchange: (e) => { draft.period_type = e.target.value; } },
     ["renew_day", "end_of_month"].map((v) => h("option", { value: v, selected: draft.period_type === v }, t("q.period." + v))));
-  const unitSel = h("select", { class: "select", onchange: (e) => { run(() => api.post("/api/bundle", { unit: e.target.value }))(); } },
+  const unitSel = h("select", { class: "select", onchange: (e) => {
+    const next = e.target.value, prev = b.unit || "gib";
+    if (next === prev) return;
+    // The switch converts every stored quota, so it changes the numbers on
+    // screen for everyone: say that before applying it.
+    if (!window.confirm(t("q.unit.warn").replace("{unit}", t("q.unit." + next)))) {
+      e.target.value = prev;
+      return;
+    }
+    run(() => api.post("/api/bundle", { unit: next }))();
+  } },
     ["gib", "gb"].map((v) => h("option", { value: v, selected: (b.unit || "gib") === v }, t("q.unit." + v))));
   const save = run(async () => {
     if (!(draft.total_gb > 0)) throw new Error(t("q.total"));
