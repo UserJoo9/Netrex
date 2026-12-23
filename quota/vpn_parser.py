@@ -68,6 +68,7 @@ def parse_vless(uri: str) -> tuple[str, dict[str, Any]]:
     path = get_p("path", "/")
     ws_host = get_p("host", "")
     service_name = get_p("serviceName", "")
+    alpn = get_p("alpn", "")
 
     outbound: dict[str, Any] = {
         "type": "vless",
@@ -86,6 +87,12 @@ def parse_vless(uri: str) -> tuple[str, dict[str, Any]]:
             "enabled": True,
             "server_name": sni or host,
         }
+        if alpn:
+            # Some servers only accept h2 or only http/1.1; dropping the link's
+            # ALPN list made the handshake fail with no useful error.
+            alpn_list = [a.strip() for a in unquote(alpn).split(",") if a.strip()]
+            if alpn_list:
+                tls_obj["alpn"] = alpn_list
         if fp:
             tls_obj["utls"] = {
                 "enabled": True,

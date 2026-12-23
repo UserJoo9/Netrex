@@ -1589,3 +1589,23 @@ def test_generated_config_hijacks_dns_after_sniff():
     assert "hijack-dns" in actions
     assert actions.index("sniff") < actions.index("hijack-dns")
     assert cfg["dns"]["final"] == "direct-dns"
+
+
+def test_vless_link_keeps_its_alpn_list():
+    """A link that asks for h2 only (or http/1.1 only) must carry that into the
+    TLS block: dropping it made the handshake fail against servers that require
+    a specific ALPN, with nothing in the log to explain it."""
+    from quota.vpn_parser import parse_vpn_link
+
+    name, proto, ob = parse_vpn_link(
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+        "?security=tls&type=tcp&sni=www.example.net&alpn=h2%2Chttp%2F1.1#t")
+    assert proto == "vless" and name == "t"
+    assert ob["tls"]["alpn"] == ["h2", "http/1.1"]
+    assert ob["tls"]["server_name"] == "www.example.net"
+
+    # no alpn in the link -> no alpn key (never an empty list)
+    _n, _p, ob2 = parse_vpn_link(
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+        "?security=tls&type=tcp&sni=www.example.net#t")
+    assert "alpn" not in ob2["tls"]
