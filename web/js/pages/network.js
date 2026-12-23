@@ -10,6 +10,10 @@ let macArmed = "";
 const net = { cfg: null, guest: null, up: null, vlan: null, dns: null, alerts: null, leases: [], vouchers: [], macs: { allow: [], deny: [] }, loading: false, at: 0, failAt: 0 };
 const macDraft = { allow: "", deny: "" };
 let draft = null, gdraft = null, udraft = null, vdraft = null, ddraft = null, adraft = null, voucherDraft = { quota_gb: 1, expires_at: "", comment: "" }, armedDel = null, voucherArmed = "", voucherBusy = false, busy = false;
+// Full codes of masked (used/expired/revoked) vouchers the admin
+// explicitly revealed this session, by ref. Never persisted: a
+// reload goes back to the masked list the API sends.
+const voucherRevealed = {};
 
 async function load(ctx, force) {
   if (net.loading || (!force && net.cfg && Date.now() - net.at < 30000)) return;
@@ -154,6 +158,16 @@ export default function network(ctx) {
     } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); }
     finally { voucherBusy = false; ctx.touch(); }
   };
+  const revealVoucher = async (voucher) => {
+    if (voucherRevealed[voucher.ref]) { delete voucherRevealed[voucher.ref]; ctx.touch(); return; }
+    if (voucherBusy) return;
+    voucherBusy = true; ctx.touch();
+    try {
+      const r = await api.post("/api/guest/vouchers/reveal", { ref: voucher.ref });
+      voucherRevealed[voucher.ref] = r.code;
+    } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); }
+    finally { voucherBusy = false; ctx.touch(); }
+  };
   const voucherStatusKey = (status) => `n.voucher.status.${status || "unused"}`;
   const voucherDate = (value) => value
     ? new Date(Number(value) * 1000).toLocaleString(
@@ -161,13 +175,15 @@ export default function network(ctx) {
   const voucherDetail = (label, value, valueClass = "") => h("div", { class: "voucher-detail" },
     h("span", { class: "sub" }, label), h("span", { class: valueClass }, value));
   const voucherRows = net.vouchers.length ? net.vouchers.map((v) => h("div", { class: "crow voucher-row" },
-    h("div", { class: "c-name voucher-code" }, h("code", { class: "mono", dir: "ltr" }, v.code), v.comment ? h("span", { class: "sub" }, v.comment) : null),
+    h("div", { class: "c-name voucher-code" }, h("code", { class: "mono", dir: "ltr" }, voucherRevealed[v.ref] || v.code), v.comment ? h("span", { class: "sub" }, v.comment) : null),
     voucherDetail(t("n.voucher.quota"), `${num(v.quota_gb, 2)} ${t("common.gb")}`),
     voucherDetail(t("n.voucher.status_label"), chip(v.status === "unused" ? "warn" : v.status === "used" ? "ok" : "danger", t(voucherStatusKey(v.status)))),
     voucherDetail(t("n.voucher.expiry_time"), v.expires_at ? voucherDate(v.expires_at) : t("n.voucher.no_expiry")),
     voucherDetail(t("n.voucher.redeemed_by"), v.used_mac || t("n.voucher.not_redeemed"), "mono"),
     voucherDetail(t("n.voucher.redeemed_at"), voucherDate(v.used_at)),
-    h("button", { type: "button", class: "btn danger sm voucher-action", disabled: voucherBusy || v.status !== "unused", onclick: () => revokeVoucher(v) }, voucherArmed === v.code ? t("dr.confirm") : t("n.voucher.revoke"))))
+    v.code_masked
+      ? h("button", { type: "button", class: "btn ghost sm voucher-action", disabled: voucherBusy, onclick: () => revealVoucher(v) }, voucherRevealed[v.ref] ? t("n.voucher.hide") : t("n.voucher.reveal"))
+      : h("button", { type: "button", class: "btn danger sm voucher-action", disabled: voucherBusy || v.status !== "unused", onclick: () => revokeVoucher(v) }, voucherArmed === v.code ? t("dr.confirm") : t("n.voucher.revoke"))))
     : h("div", { class: "empty" }, t("n.voucher.none"));
   const vouchersPanel = () => h("section", { class: "card c12" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("n.voucher.title")), h("span", { class: "sub" }, t("n.voucher.desc")))),

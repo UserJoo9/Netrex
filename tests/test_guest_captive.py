@@ -498,3 +498,38 @@ def test_portal_redirect_keeps_the_scheme_of_the_request(captive_env):
                 assert r.status_code == 302, (scheme, path)
                 loc = r.headers["location"]
                 assert loc.startswith(f"{scheme}://192.168.2.1:8080/guest/pending"), (scheme, path, loc)
+
+
+def test_voucher_list_masks_non_unused_and_reveal_is_logged(captive_env):
+    database, _service, _holder, app = captive_env
+    with TestClient(app, client=("192.168.2.10", 45000)) as admin:
+        assert admin.post("/api/login", json={"password": "admin"}).status_code == 200
+        created = admin.post("/api/guest/vouchers", json={"quota_gb": 1})
+        assert created.status_code == 201, created.text
+        code = created.json()["code"]
+        # Unused: shown in full so the admin can hand it out.
+        listed = admin.get("/api/guest/vouchers").json()["vouchers"]
+        assert listed[0]["code"] == code and listed[0]["code_masked"] is False
+        ref = listed[0]["ref"]
+        # Once revoked, the list masks it (last group only) and the full
+        # code appears nowhere in the payload.
+        assert admin.post(f"/api/guest/vouchers/{code}/revoke").status_code == 200
+        resp = admin.get("/api/guest/vouchers")
+        row = resp.json()["vouchers"][0]
+        assert row["status"] == "revoked" and row["code_masked"] is True
+        assert row["code"].endswith(code.rsplit("-", 1)[-1])
+        assert code not in resp.text
+        # Reveal needs auth, returns the code, and is event-logged
+        # (without the code itself in the log).
+        with TestClient(app, client=("192.168.2.11", 45000)) as anon:
+            assert anon.post("/api/guest/vouchers/reveal",
+                             json={"ref": ref}).status_code == 401
+        revealed = admin.post("/api/guest/vouchers/reveal", json={"ref": ref})
+        assert revealed.status_code == 200, revealed.text
+        assert revealed.json() == {"code": code, "status": "revoked"}
+        assert admin.post("/api/guest/vouchers/reveal",
+                          json={"ref": "0" * 64}).status_code == 404
+    events = _get_loop().run_until_complete(database.list_events(50))
+    messages = [e["message"] for e in events]
+    assert any("revealed" in m for m in messages)
+    assert all(code not in m for m in messages)

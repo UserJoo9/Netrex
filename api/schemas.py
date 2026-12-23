@@ -278,6 +278,14 @@ class GuestVoucherCreate(BaseModel):
         return value
 
 
+class GuestVoucherReveal(BaseModel):
+    """Reveal one masked voucher code, addressed by its opaque ref (a hash
+    of the code, handed out in the list payload) — never by the code itself,
+    so the masked list never has to carry the secret to ask for it."""
+
+    ref: str = Field(..., min_length=16, max_length=128)
+
+
 class GuestVoucherRedeem(BaseModel):
     """Submitted voucher; requester identity is resolved from the gateway."""
 
@@ -1022,7 +1030,7 @@ class UpnpConfigUpdate(BaseModel):
     port_max: int = Field(65535, ge=1, le=65535)
     max_lifetime: int = Field(86400, ge=120, le=604800)
     blocked_ports: list[int] = Field(default_factory=list, max_length=64)
-    relay: bool = True
+    relay: bool = False
     ext_ip: str = Field("", max_length=15)
 
     @field_validator("ext_ip")

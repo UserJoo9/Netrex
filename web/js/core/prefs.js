@@ -17,7 +17,10 @@ export const TONES = {
   nord: { name: "Nord Cyan", a: "#2dd4bf", b: "#5eead4", la: "#0f766e", lb: "#14b8a6", bg: ["#070d12", "#142330", "#1e3549", "#294863"] },
 };
 export const PARTICLES = ["mesh", "dust", "rain", "orbs", "off"];
-const DEFAULTS = { tone: "", particles: "mesh", theme: "dark", lang: (navigator.language || "en").toLowerCase().startsWith("ar") ? "ar" : "en", accent: "azure", fx: "rich", density: "comfortable", rail: false };
+// A fresh browser starts simple and fast: no animated background, subtle
+// effects. The rich look is one click away in System -> Appearance (the
+// preset buttons there), it is just no longer the starting point.
+const DEFAULTS = { tone: "", particles: "off", theme: "dark", lang: (navigator.language || "en").toLowerCase().startsWith("ar") ? "ar" : "en", accent: "azure", fx: "subtle", density: "comfortable", rail: false };
 // Weak machines (2 cores or less, or a browser drawing without a GPU - typical inside a virtual machine)
 // start with the light look: no animated background, effects "subtle". Animations that repaint the whole
 // screen 60 times a second are what makes the panel feel laggy there. Picking particles/effects by hand
@@ -34,11 +37,19 @@ function softwareGpu() {
 export const lowEnd = (() => { try { return (navigator.hardwareConcurrency || 4) <= 2 || softwareGpu(); } catch { return false; } })();
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch { /* private mode */ }
-let prefs = { ...DEFAULTS, ...saved, ...(lowEnd && !saved.fxChosen ? { particles: "off", fx: "subtle" } : {}) };
+// Existing browsers keep the look they already have: any saved preference
+// at all means this browser has used the dashboard before, so if effects
+// were never picked by hand it keeps the old rich default instead of
+// silently changing under the user. Only a browser with nothing saved
+// (a new install / first visit) gets the simple default above.
+const existingBrowser = Object.keys(saved).length > 0;
+let prefs = { ...DEFAULTS, ...saved,
+  ...(existingBrowser && !saved.fxChosen ? { particles: saved.particles ?? "mesh", fx: saved.fx ?? "rich" } : {}),
+  ...(lowEnd && !saved.fxChosen ? { particles: "off", fx: "subtle" } : {}) };
 if (!/^(ar|en)$/.test(prefs.lang)) prefs.lang = DEFAULTS.lang;
 if (!ACCENTS[prefs.accent]) prefs.accent = "azure";
 if (prefs.tone && !TONES[prefs.tone]) prefs.tone = "";
-if (!PARTICLES.includes(prefs.particles)) prefs.particles = "mesh";
+if (!PARTICLES.includes(prefs.particles)) prefs.particles = "off";
 
 export const getPrefs = () => ({ ...prefs });
 export function effTheme() {

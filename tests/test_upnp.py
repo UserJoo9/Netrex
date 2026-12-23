@@ -30,6 +30,11 @@ def test_defaults_are_off_and_safe():
     s = normalize_settings({})
     assert s.enabled is False and s.secure_mode is True
     assert (s.port_min, s.port_max) == (1024, 65535)
+    # Asking the ISP router to open ports is its own opt-in: off unless a
+    # stored setting explicitly chose it (existing installs keep theirs).
+    assert s.relay is False and UpnpSettings().relay is False
+    assert normalize_settings({"relay": True}).relay is True
+    assert normalize_settings({"relay": False}).relay is False
 
 
 def test_normalize_clamps_and_cleans_everything():
@@ -266,7 +271,7 @@ def test_stock_distro_unit_is_stopped_once(host):
 def test_lan_mode_refuses_when_no_public_address(host, router_ip, state):
     h, mgr = host
     h.router_ip = router_ip
-    r = mgr.sync(UpnpSettings(enabled=True), LAN)
+    r = mgr.sync(UpnpSettings(enabled=True, relay=True), LAN)
     assert r["state"] == state and not r["running"]
     assert not any(c[0] == "/usr/sbin/miniupnpd" for c in h.cmds)
 
@@ -335,24 +340,24 @@ def _lease(mgr, h, *rows):
 
 def test_relay_mirrors_and_removes_mappings_on_the_router(host):
     h, mgr = host
-    mgr.sync(UpnpSettings(enabled=True), LAN)
+    mgr.sync(UpnpSettings(enabled=True, relay=True), LAN)
     _lease(mgr, h, ("TCP", 5555, "192.168.2.77", "game"))
-    r = mgr.sync(UpnpSettings(enabled=True), LAN)
+    r = mgr.sync(UpnpSettings(enabled=True, relay=True), LAN)
     assert h.router == {("TCP", 5555): "192.168.1.50"}
     assert r["mappings"][0]["relayed"] is True
     mgr.lease_path.write_text("")
-    mgr.sync(UpnpSettings(enabled=True), LAN)
+    mgr.sync(UpnpSettings(enabled=True, relay=True), LAN)
     assert h.router == {}
 
 
 def test_relay_does_not_spam_the_router(host):
     h, mgr = host
-    mgr.sync(UpnpSettings(enabled=True), LAN)
+    mgr.sync(UpnpSettings(enabled=True, relay=True), LAN)
     _lease(mgr, h, ("UDP", 6000, "192.168.2.8", "x"))
-    mgr.sync(UpnpSettings(enabled=True), LAN)
+    mgr.sync(UpnpSettings(enabled=True, relay=True), LAN)
     adds = sum("-a" in c for c in h.cmds if c[0] == "upnpc")
     for _ in range(4):
-        mgr.sync(UpnpSettings(enabled=True), LAN)
+        mgr.sync(UpnpSettings(enabled=True, relay=True), LAN)
     assert sum("-a" in c for c in h.cmds if c[0] == "upnpc") == adds
 
 

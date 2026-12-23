@@ -12,7 +12,17 @@ function appearance(ctx) {
   const opts = (key, list, withPv) => h("div", { class: "opts" }, list.map(([v, label, desc, pv]) =>
     h("button", { type: "button", class: "opt" + (p[key] === v ? " on" : ""), "aria-pressed": String(p[key] === v), onclick: () => { setPref(key, v); ctx.rerender(true); } },
       pv ? h("span", { class: "pv " + pv }) : null, h("span", {}, h("b", {}, label), desc ? h("span", {}, desc) : null))));
+  const preset = (label, desc, particles, fx) => {
+    const on = p.particles === particles && p.fx === fx;
+    return h("button", { type: "button", class: "opt" + (on ? " on" : ""), "aria-pressed": String(on),
+      onclick: () => { setPref("particles", particles); setPref("fx", fx); ctx.rerender(true); } },
+      h("span", {}, h("b", {}, label), h("span", {}, desc)));
+  };
   return h("div", { class: "grid" },
+      h("section", { class: "card c12" }, h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("sys.preset")), h("span", { class: "sub" }, t("sys.preset.d")))),
+        h("div", { class: "opts" },
+          preset(t("sys.preset.fast"), t("sys.preset.fast.d"), "off", "off"),
+          preset(t("sys.preset.rich"), t("sys.preset.rich.d"), "mesh", "rich"))),
       h("section", { class: "card c6" }, h("header", { class: "card-h" }, h("h3", {}, t("sys.mode"))),
         opts("theme", [["dark", t("sys.theme.dark"), "", "dk"], ["light", t("sys.theme.light"), "", "lt"], ["auto", t("sys.theme.auto"), "", "au"]])),
       h("section", { class: "card c12" }, h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("sys.tone")), h("span", { class: "sub" }, t("sys.tone.d")))),

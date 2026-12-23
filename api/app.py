@@ -53,7 +53,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          FirewallGeoUpdate, FirewallUnbanRequest,
                          UpnpConfigUpdate, UpnpRemove,
                          DnsModeUpdate, AlertConfigUpdate, AlertTestRequest,
-                         GuestUpdate, GuestVlanUpdate, GuestVoucherCreate, GuestVoucherRedeem,
+                         GuestUpdate, GuestVlanUpdate, GuestVoucherCreate, GuestVoucherRedeem, GuestVoucherReveal,
                          UplinkFailoverUpdate,
                          HistoryDelete,
                          LoginRequest, LoginSettingsUpdate, MacListsUpdate,
@@ -4050,6 +4050,12 @@ def create_app(
 
     # -- Guest vouchers --------------------------------------------------------
 
+    def _voucher_ref(code: str) -> str:
+        """Opaque handle for one voucher: a hash of its code. Lets the UI ask
+        to reveal a masked code without the list payload carrying the code
+        itself. Codes are high-entropy, so the hash reveals nothing."""
+        return hashlib.sha256(code.strip().upper().encode()).hexdigest()
+
     def _guest_voucher_payload(voucher: _db.GuestVoucher) -> dict[str, Any]:
         if voucher.revoked_at is not None:
             status = "revoked"
@@ -4059,8 +4065,19 @@ def create_app(
             status = "expired"
         else:
             status = "unused"
+        # An unused voucher is shown in full: the admin created it to hand
+        # out, and hiding it would only force a reveal click every time.
+        # Once it is used, expired or revoked the full code is a spent
+        # secret with no handing-out value, so the list masks it (last
+        # group only, enough to tell rows apart) and the full code comes
+        # back only through the explicit, event-logged reveal below.
+        masked = status != "unused"
+        tail = voucher.code.rsplit("-", 1)[-1][-4:]
         return {
-            "code": voucher.code,
+            "code": f"\u2022\u2022\u2022\u2022-\u2022\u2022\u2022\u2022-"
+                    f"\u2022\u2022\u2022\u2022-{tail}" if masked else voucher.code,
+            "code_masked": masked,
+            "ref": _voucher_ref(voucher.code),
             "quota_gb": voucher.quota_gb,
             "created_at": voucher.created_at,
             "expires_at": voucher.expires_at,
@@ -4087,6 +4104,24 @@ def create_app(
     async def list_guest_vouchers() -> dict[str, Any]:
         vouchers = await database.list_guest_vouchers(active_only=False)
         return {"vouchers": [_guest_voucher_payload(v) for v in vouchers]}
+
+    @app.post("/api/guest/vouchers/reveal",
+              dependencies=[Depends(_require_auth)])
+    async def reveal_guest_voucher(body: GuestVoucherReveal) -> dict[str, Any]:
+        """Return one voucher's full code on explicit admin request.
+
+        The list masks non-unused codes; this is the deliberate way back to
+        the full code (e.g. to check what a guest was given). Every reveal
+        is written to the event log — without the code itself in the log.
+        """
+        for voucher in await database.list_guest_vouchers(active_only=False):
+            if hmac.compare_digest(_voucher_ref(voucher.code), body.ref):
+                payload = _guest_voucher_payload(voucher)
+                await database.add_event(
+                    f"Guest voucher code revealed ({payload['status']})",
+                    "warn")
+                return {"code": voucher.code, "status": payload["status"]}
+        raise HTTPException(404, "Guest voucher not found")
 
     @app.post("/api/guest/vouchers/{code}/revoke",
               dependencies=[Depends(_require_auth)])

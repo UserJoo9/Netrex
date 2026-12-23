@@ -144,6 +144,31 @@ def test_guest_voucher_admin_ui_uses_existing_admin_routes():
     assert ".voucher-row{grid-template-columns:repeat(2,minmax(0,1fr))}" in styles
 
 
+def test_p2_bundle_ui_guards_are_wired():
+    """Geo switch disabled without a map, Samba risk warning at creation,
+    CGNAT warning in UPnP settings, simple default look + one-click preset,
+    masked-voucher reveal, migration fingerprint wording."""
+    security = (UI / "js" / "pages" / "security.js").read_text(encoding="utf-8")
+    assert "fw.geo.nomap" in security and "hasMap" in security
+    disks = (UI / "js" / "pages" / "shareDisks.js").read_text(encoding="utf-8")
+    assert disks.count('t("dk.risk")') == 2  # disk dialog + network-folder dialog
+    upnp = (UI / "js" / "pages" / "securityUpnp.js").read_text(encoding="utf-8")
+    assert 'st.state === "cgnat"' in upnp and "warnbox" in upnp
+    network = (UI / "js" / "pages" / "network.js").read_text(encoding="utf-8")
+    assert 'api.post("/api/guest/vouchers/reveal"' in network
+    assert "code_masked" in network
+    prefs = (UI / "js" / "core" / "prefs.js").read_text(encoding="utf-8")
+    assert 'particles: "off"' in prefs and 'fx: "subtle"' in prefs
+    assert "existingBrowser" in prefs  # saved prefs keep their look
+    system = (UI / "js" / "pages" / "system.js").read_text(encoding="utf-8")
+    assert "sys.preset.fast" in system and "sys.preset.rich" in system
+    for lang in ("en", "ar"):
+        strings = (UI / "js" / "i18n" / f"{lang}.js").read_text(encoding="utf-8")
+        for key in ("fw.geo.nomap", "dk.risk", "n.voucher.reveal",
+                    "sys.preset.fast", "mg.key"):
+            assert f'"{key}"' in strings, (lang, key)
+
+
 def test_guest_voucher_portal_has_accessible_safe_redemption_flow():
     portal = (UI / "guest_pending.html").read_text(encoding="utf-8")
     assert 'id="voucher-form"' in portal

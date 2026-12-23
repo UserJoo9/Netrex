@@ -129,7 +129,7 @@ function firewallTab(ctx) {
   c.syn_flood = c.syn_flood || {}; c.brute_force = c.brute_force || {}; c.scan_detect = c.scan_detect || {};
   const edit = () => { fw.dirty = true; };
   const flag = (obj, key, def) => () => { obj[key] = !(obj[key] ?? def); edit(); ctx.touch(); };
-  const row = (title, sub, on, fn) => h("div", { class: "row-sw", style: { padding: "12px 0" } }, h("div", {}, h("b", {}, title), h("span", {}, sub)), sw(on, title, fn));
+  const row = (title, sub, on, fn, disabled = false) => h("div", { class: "row-sw", style: { padding: "12px 0" } }, h("div", {}, h("b", {}, title), h("span", {}, sub)), sw(on, title, fn, disabled));
   const del = (arr, i) => h("button", { type: "button", class: "btn danger sm", "aria-label": t("q.pack.del"), onclick: () => { arr.splice(i, 1); edit(); ctx.touch(); } }, icon("x", 15));
   const editB = (fn) => h("button", { type: "button", class: "btn ghost sm", onclick: fn }, t("fw.edit"));
   const lst = (arr, render, emptyKey) => arr && arr.length ? h("div", {}, arr.map(render)) : h("div", { class: "empty" }, t(emptyKey));
@@ -203,7 +203,21 @@ function firewallTab(ctx) {
       h("h4", { class: "lbl", style: { "margin-top": "14px" } }, t("fw.bf")), h("div", { class: "form-row" }, field(t("fw.bf.thr"), nIn(() => c.brute_force.threshold ?? 10, (v) => { c.brute_force.threshold = v; }, 1)), field(t("fw.ban.sec"), nIn(() => c.brute_force.ban_seconds ?? 1800, (v) => { c.brute_force.ban_seconds = v; }, 60))),
       row(t("fw.scan"), t("fw.scan.d"), c.scan_detect.enabled !== false, flag(c.scan_detect, "enabled", true)),
       h("div", { class: "form-row" }, field(t("fw.scan.thr"), nIn(() => c.scan_detect.syn_threshold ?? 200, (v) => { c.scan_detect.syn_threshold = v; }, 1)), field(t("fw.ban.sec"), nIn(() => c.scan_detect.ban_seconds ?? 3600, (v) => { c.scan_detect.ban_seconds = v; }, 60))),
-      h("div", { style: { "border-top": "1px solid var(--line)", "margin-top": "8px" } }, row(t("fw.geo"), t("fw.geo.d"), c.geo_block === true, flag(c, "geo_block", false)), row(t("fw.wanconf"), t("fw.wanconf.d"), c.wan_confirmed === true, flag(c, "wan_confirmed", false)))),
+      h("div", { style: { "border-top": "1px solid var(--line)", "margin-top": "8px" } },
+        // Geo-blocking needs a country->CIDR map stored on the box; Netrex
+        // ships none and there is no upload screen, so without a map the
+        // switch could only pretend to work. Disable it and say why. If it
+        // was left on with no map (inert — nothing is blocked), the switch
+        // stays usable to turn it off, never to turn it on.
+        (() => {
+          const geoMap = st.geo && typeof st.geo === "object" ? st.geo : {};
+          const hasMap = Object.values(geoMap).some((v) => Array.isArray(v) && v.length);
+          if (hasMap) return row(t("fw.geo"), t("fw.geo.d"), c.geo_block === true, flag(c, "geo_block", false));
+          const on = c.geo_block === true;
+          return row(t("fw.geo"), t(on ? "fw.geo.nomap.on" : "fw.geo.nomap"), on,
+            () => { if (c.geo_block === true) { c.geo_block = false; edit(); ctx.touch(); } }, !on);
+        })(),
+        row(t("fw.wanconf"), t("fw.wanconf.d"), c.wan_confirmed === true, flag(c, "wan_confirmed", false)))),
 
     h("section", { class: "card c6" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("fw.loginprot")), h("span", { class: "sub" }, t("fw.loginprot.d")))),
