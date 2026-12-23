@@ -39,6 +39,7 @@ export default function people(ctx) {
   if (Date.now() - suggestionsAt > 30000) {
     suggestionsAt = Date.now();
     api.get("/api/identity/suggestions").then((r) => { suggestions = r.suggestions || []; ctx.touch(); }).catch(() => { suggestions = []; });
+  }
   // People are non-protected users only. The gateway box is shown in its
   // own section below (still editable), never counted as a person/device.
   const all = (d.users || []).filter((u) => !u.protected);
