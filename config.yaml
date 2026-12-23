@@ -44,6 +44,8 @@ dhcp:
   # the ISP really delivers IPv6 the box answers client IPv6 with ICMPv6
   # "no route" so apps fall back to IPv4 instantly; the probe re-checks every
   # ipv6_probe_interval_s and opens the path by itself when IPv6 appears.
+  # The dashboard (Internet page) can turn this off for an IPv4-only home;
+  # the choice is written back to this line.
   ipv6_enable: true
   ipv6_prefix: "fd00:da7a:2::/64"
   ipv6_gateway: "fd00:da7a:2::1"

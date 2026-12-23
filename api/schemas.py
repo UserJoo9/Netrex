@@ -952,6 +952,11 @@ class VpnNodeUpdate(BaseModel):
     path: Optional[str] = Field(None, description="WS path or gRPC service name")
 
 
+class Ipv6ToggleRequest(BaseModel):
+    """Turn the local IPv6 (ULA) broadcast on or off."""
+    enabled: bool
+
+
 class VpnConnectRequest(BaseModel):
     """Connect to a specific VPN node."""
     node_id: int

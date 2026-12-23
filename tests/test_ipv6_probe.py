@@ -105,3 +105,49 @@ async def test_deactivation_needs_consecutive_failures():
     assert (await probe.probe_now())["wan_ipv6_active"] is False   # 2nd: off
     assert (await probe.probe_now())["wan_ipv6_active"] is True    # recovers at once
     assert events == [True, False, True]
+
+
+def _cfg(ipv6_enable=True):
+    from types import SimpleNamespace
+    return SimpleNamespace(dhcp=SimpleNamespace(
+        ipv6_enable=ipv6_enable, ipv6_prefix="fd00:da7a:2::/64",
+        ipv6_gateway="fd00:da7a:2::1"))
+
+
+def test_mode_presentation_states():
+    """local_only (IPv4-only line) is neutral; a global address that cannot
+    reach out is the fault state; off/checking/dual_stack are distinct."""
+    probe = Ipv6Probe(cfg=_cfg(), run_command=lambda cmd: (0, ""))
+    assert probe.mode() == "checking"
+    probe.last_probe_status = "isp_no_ipv6"
+    assert probe.mode() == "local_only"
+    probe.last_probe_status = "has_ip_unreachable"
+    assert probe.mode() == "wan_unreachable"
+    probe.last_probe_status = "active_degraded"
+    probe.wan_ipv6_active = True
+    assert probe.mode() == "dual_stack"
+    off = Ipv6Probe(cfg=_cfg(ipv6_enable=False), run_command=lambda cmd: (0, ""))
+    assert off.mode() == "off"
+    st = off.get_status()
+    assert st["lan_ipv6_enabled"] is False and st["ipv6_mode"] == "off"
+
+
+@pytest.mark.anyio
+async def test_unchanged_verdict_logs_once_at_info(caplog):
+    """The steady IPv4-only verdict must not repeat at INFO every interval;
+    a change (here: IPv6 appears) logs at INFO again."""
+    import logging
+    probe = Ipv6Probe(cfg=_cfg(), run_command=lambda cmd: (0, ""))
+    results = iter([(False, "none"), (False, "none"), (True, "ok")])
+
+    async def fake(timeout_sec=3.0):
+        return next(results)
+
+    probe.check_reachability = fake
+    with caplog.at_level(logging.DEBUG, logger="quota.ipv6_probe"):
+        await probe.probe_now()
+        await probe.probe_now()
+        await probe.probe_now()
+    levels = [r.levelno for r in caplog.records
+              if "IPv6 Probe completed" in r.getMessage()]
+    assert levels == [logging.INFO, logging.DEBUG, logging.INFO]

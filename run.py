@@ -768,29 +768,8 @@ class Gateway:
                 log.warning("wifi probe start notice: %s", e)
 
         # -- ISP IPv6 probe (quota.ipv6_probe) ------------------------------
-        dhcp_cfg = getattr(self.cfg, "dhcp", None)
-        if self.ipv6_probe is None and getattr(dhcp_cfg, "ipv6_enable", True):
-            try:
-                from quota.ipv6_probe import Ipv6Probe
-
-                async def _on_ipv6_change(active: bool, details: dict[str, Any]) -> None:
-                    _set6 = getattr(self.engine, "set_ipv6_wan", None)
-                    if _set6 is not None:
-                        await asyncio.to_thread(_set6, active)
-                    await self.database.add_event(
-                        "IPv6: ISP IPv6 is now "
-                        + ("online — dual-stack active" if active
-                           else "offline — clients use IPv4"),
-                        "info" if active else "warn")
-
-                self.ipv6_probe = Ipv6Probe(
-                    cfg=self.cfg,
-                    check_interval_sec=float(
-                        getattr(dhcp_cfg, "ipv6_probe_interval_s", 600.0) or 600.0),
-                    on_status_change=_on_ipv6_change)
-                await self.ipv6_probe.start()
-            except Exception as e:  # noqa: BLE001
-                log.warning("ipv6 probe start notice: %s", e)
+        if getattr(getattr(self.cfg, "dhcp", None), "ipv6_enable", True):
+            await self._start_ipv6_probe()
 
         log.info("DHCP + DNS via dnsmasq on the client subnet — Python "
                  "DHCP/DNS/ARP stack not used")
@@ -1811,6 +1790,162 @@ class Gateway:
         if not bool(getattr(self.ipv6_probe, "wan_ipv6_active", False)):
             return False
         return str(self._last_vpn_status.get("state", "")) != "on"
+
+    async def _start_ipv6_probe(self) -> None:
+        """Create + start the ISP IPv6 probe if it is not running."""
+        if self.ipv6_probe is not None:
+            return
+        dhcp_cfg = getattr(self.cfg, "dhcp", None)
+        try:
+            from quota.ipv6_probe import Ipv6Probe
+
+            async def _on_ipv6_change(active: bool, details: dict[str, Any]) -> None:
+                _set6 = getattr(self.engine, "set_ipv6_wan", None)
+                if _set6 is not None:
+                    await asyncio.to_thread(_set6, self._ipv6_wan_wanted())
+                # Transition only (the probe fires this on a flip): a real
+                # break of working ISP IPv6 stays a warning; the steady
+                # IPv4-only state never reaches here.
+                await self.database.add_event(
+                    "IPv6: ISP IPv6 is now "
+                    + ("online — dual-stack active" if active
+                       else "offline — clients use IPv4"),
+                    "info" if active else "warn")
+
+            self.ipv6_probe = Ipv6Probe(
+                cfg=self.cfg,
+                check_interval_sec=float(
+                    getattr(dhcp_cfg, "ipv6_probe_interval_s", 600.0) or 600.0),
+                on_status_change=_on_ipv6_change)
+            await self.ipv6_probe.start()
+        except Exception as e:  # noqa: BLE001
+            log.warning("ipv6 probe start notice: %s", e)
+
+    def _ipv6_state(self) -> dict[str, Any]:
+        """Configured local-IPv6 state for the API when no probe runs."""
+        dhcp = getattr(self.cfg, "dhcp", None)
+        return {
+            "enabled": bool(getattr(dhcp, "ipv6_enable", True)),
+            "prefix": getattr(dhcp, "ipv6_prefix", "") or "fd00:da7a:2::/64",
+            "gateway": getattr(dhcp, "ipv6_gateway", "") or "fd00:da7a:2::1",
+        }
+
+    def _persist_ipv6_enable(self, enabled: bool) -> None:
+        """Write ``dhcp.ipv6_enable`` into config.yaml, preserving comments.
+
+        Surgical line edit inside the ``dhcp:`` section (inserted when the
+        key is absent); the rest of the file is byte-identical. Atomic
+        replace keeping the file mode, like ``_persist_lan_interface``."""
+        if self.config_path is None:
+            return
+        text = self.config_path.read_text(encoding="utf-8")
+        value = "true" if enabled else "false"
+        lines = text.splitlines(keepends=True)
+        in_dhcp = False
+        dhcp_at = None
+        replaced = False
+        for i, line in enumerate(lines):
+            if re.match(r"^dhcp:\s*(#.*)?$", line):
+                in_dhcp, dhcp_at = True, i
+                continue
+            if in_dhcp and re.match(r"^\S", line):
+                break  # next top-level section
+            if in_dhcp and re.match(r"^\s+ipv6_enable\s*:", line):
+                indent = re.match(r"^(\s+)", line).group(1)
+                comment = re.search(r"(\s+#.*)$", line.rstrip("\n"))
+                lines[i] = (f"{indent}ipv6_enable: {value}"
+                            f"{comment.group(1) if comment else ''}\n")
+                replaced = True
+                break
+        if not replaced:
+            if dhcp_at is None:
+                lines += ["\ndhcp:\n", f"  ipv6_enable: {value}\n"]
+            else:
+                lines.insert(dhcp_at + 1, f"  ipv6_enable: {value}\n")
+        mode = self.config_path.stat().st_mode & 0o777
+        fd, name = tempfile.mkstemp(prefix=f".{self.config_path.name}.",
+                                    dir=self.config_path.parent)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write("".join(lines))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.config_path)
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+
+    async def _apply_ipv6_toggle(self, enabled: bool) -> None:
+        """Dashboard toggle for the local IPv6 (ULA) broadcast: persist the
+        choice, then reconcile host config now — the same ensure/disable
+        paths startup uses, so a toggle and a restart converge.
+
+        IPv4 gateway/DHCP/DNS are never touched: dnsmasq is only restarted
+        through the validated ``_reload_dnsmasq`` when our IPv6 fragment
+        changed, and the rollback guard still drops the fragment if dnsmasq
+        fails to come up with it."""
+        enabled = bool(enabled)
+        dhcp = self.cfg.dhcp
+        if bool(getattr(dhcp, "ipv6_enable", True)) == enabled \
+                and (self.ipv6_probe is not None) == enabled:
+            return  # already in the requested state
+        self._persist_ipv6_enable(enabled)
+        dhcp.ipv6_enable = enabled
+        prefix = getattr(dhcp, "ipv6_prefix", "") or "fd00:da7a:2::/64"
+        gateway = getattr(dhcp, "ipv6_gateway", "") or "fd00:da7a:2::1"
+        iface = self._lan_selection.name if self._lan_selection else ""
+        _set6 = getattr(self.engine, "set_ipv6_wan", None)
+
+        def _host() -> None:
+            from quota.ipv6_setup import (disable_ipv6_host_config,
+                                          ensure_box_ignores_ula_dns,
+                                          ensure_ipv6_host_config,
+                                          rollback_if_dnsmasq_down)
+            if enabled:
+                res = ensure_ipv6_host_config(
+                    prefix=prefix, gateway=gateway, iface=iface)
+                ensure_box_ignores_ula_dns(
+                    prefix=prefix, iface=iface,
+                    fallback_dns=list(getattr(dhcp, "dns_servers", []) or []))
+                if res["dnsmasq_changed"]:
+                    _reload_dnsmasq()
+                rollback_if_dnsmasq_down()
+                # NAT66 + DNS redirect for the ULA clients.
+                from quota.startup_health import ensure_nat_table
+                client_subnet = (getattr(self.cfg.engine, "client_subnet", "")
+                                 or "").strip()
+                if client_subnet:
+                    ensure_nat_table(client_subnet, ipv6_prefix=prefix)
+            else:
+                ensure_box_ignores_ula_dns(
+                    prefix=prefix, iface=iface,
+                    fallback_dns=list(getattr(dhcp, "dns_servers", []) or []))
+                if disable_ipv6_host_config()["dnsmasq_changed"]:
+                    _reload_dnsmasq()
+                # Nothing stranded: drop the NAT66 masquerade + IPv6 DNS
+                # redirects we added (IPv4 rules are never matched).
+                from quota.startup_health import remove_ipv6_nat_rules
+                remove_ipv6_nat_rules()
+
+        await asyncio.to_thread(_host)
+        # WAN gate closed until the probe proves ISP IPv6 (on), and closed
+        # for any client still holding a stale ULA address (off): both get
+        # instant ICMPv6 no-route and fall back to IPv4.
+        if _set6 is not None:
+            await asyncio.to_thread(_set6, False)
+        if enabled:
+            await self._start_ipv6_probe()
+        elif self.ipv6_probe is not None:
+            probe, self.ipv6_probe = self.ipv6_probe, None
+            await probe.stop()
+        # DNS-mode fragments/redirects follow the new state (external-DNS
+        # mode rewrites the IPv6 fragment; off removes its redirects).
+        await self._sync_dns_mode()
+        log.info("local IPv6 (ULA) broadcast turned %s from the dashboard",
+                 "on" if enabled else "off")
 
     def _device_ipv6_map(self) -> dict[str, str]:
         """MAC -> one display IPv6 address (the ULA address the box tracks)."""
@@ -4152,6 +4287,8 @@ def main() -> None:
                          web_config=cfg.web,
                          waf_config=cfg.waf,
                          ipv6_probe=lambda: gateway.ipv6_probe,
+                         ipv6_state_getter=gateway._ipv6_state,
+                         ipv6_apply=gateway._apply_ipv6_toggle,
                          ipv6_map_getter=gateway._device_ipv6_map,
                          ipv6_direct_getter=lambda: sorted(gateway._ipv6_direct_macs),
                          migration=gateway.migration,
