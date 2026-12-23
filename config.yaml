@@ -10,6 +10,9 @@
 
 bundle:
   total_gb: 200.0        # <- change to your monthly bundle
+  unit: gib              # quota unit: gib (1024-based, default) or gb
+                         # (1000-based, how most ISPs count the bundle);
+                         # the dashboard Quota page can switch it too
   reset_day: 0           # day of month the ISP resets; 0 = never auto-reset
   # 'renew_day' = reset on reset_day above (the ISP's expected renew day,
   #   0 = never auto-reset);

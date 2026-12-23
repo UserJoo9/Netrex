@@ -197,6 +197,8 @@ class BundleUpdate(BaseModel):
     #: Escape hatch: "config" returns bundle ownership to config.yaml so it is
     #: re-applied on the next restart (a dashboard edit sets this to "dashboard").
     bundle_source: Optional[str] = None
+    #: Quota unit: "gib" (1024**3, default) or "gb" (1000**3, ISP-style).
+    unit: Optional[str] = None
 
 
 class UplinkFailoverUpdate(BaseModel):

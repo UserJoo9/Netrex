@@ -46,7 +46,25 @@ from quota.vendor import vendor_for
 
 log = logging.getLogger("quota.service")
 
-GB = 1024 ** 3
+#: Quota unit sizes. "gib" (1024**3, the historical behaviour and the
+#: default) vs "gb" (1000**3, how most ISPs count their bundle — issue
+#: #155: a bundle typed as 750 GiB really allows ~805 decimal GB).
+GIB = 1024 ** 3
+GB_DECIMAL = 1000 ** 3
+GB = GIB  # back-compat alias (default unit)
+QUOTA_UNITS = ("gib", "gb")
+
+
+def normalize_unit(unit: str | None) -> str:
+    """Canonical quota unit; anything unknown falls back to "gib" (the
+    historical default, so a typo never changes enforcement)."""
+    u = str(unit or "").strip().lower()
+    return u if u in QUOTA_UNITS else "gib"
+
+
+def unit_bytes(unit: str | None) -> int:
+    """Bytes in one quota unit ("gb" = 1000**3, else 1024**3)."""
+    return GB_DECIMAL if normalize_unit(unit) == "gb" else GIB
 
 #: Consumption-milestone thresholds (percent of the user's allowance). When a
 #: user's usage crosses one, the milestone page surfaces it and marks it
@@ -56,8 +74,12 @@ MILESTONES = (50, 75, 100)
 
 class QuotaService:
     def __init__(self, database: _db.Database, timezone: str = "",
-                 clock: Any = None) -> None:
+                 clock: Any = None, unit: str = "gib") -> None:
         self.db = database
+        #: Quota unit ("gib" default = historical behaviour; "gb" matches
+        #: decimal-GB ISP bundles, issue #155). Stored quota numbers are in
+        #: this unit; usage bytes are divided by ``gb_bytes``.
+        self.unit = normalize_unit(unit)
         self.tz = timeutil.tz_for(timezone) if timezone else None
         #: configured timezone name as written in config ("" = system local
         #: time); the clock-skew banner / schedule page display it verbatim.
@@ -70,6 +92,16 @@ class QuotaService:
         #: opens the internet for all (see refresh_free_mode). Off by default
         #: until the first refresh.
         self.free_mode = False
+
+    @property
+    def gb_bytes(self) -> int:
+        """Bytes per quota unit under the current unit setting."""
+        return unit_bytes(self.unit)
+
+    def set_unit(self, unit: str) -> str:
+        """Switch the quota unit live; returns the canonical unit."""
+        self.unit = normalize_unit(unit)
+        return self.unit
 
     def register_kick_timeout(self, mac: str, duration: float = 5.0) -> None:
         """Hold a kicked MAC in temporary cooldown for ``duration`` seconds."""
@@ -431,7 +463,7 @@ class QuotaService:
         usage_by_user = await self.db.get_period_usage_by_user()
         usage_by_device = await self.db.get_period_usage_by_device()
 
-        total_used_gb = await self.db.get_period_usage_total() / GB
+        total_used_gb = await self.db.get_period_usage_total() / self.gb_bytes
 
         # 1. Base bundle excess for general packs
         excess_general = max(0.0, total_used_gb - bundle.total_gb)
@@ -445,7 +477,7 @@ class QuotaService:
         for u in users:
             u_base = 0.0 if u.quota_mode == _db.QUOTA_DISABLED else (u.fixed_gb if u.quota_mode == _db.QUOTA_FIXED else base_auto_share)
             u_base += (u.topup_gb or 0.0)
-            u_used = (usage_by_user.get(u.id, {}).get("up", 0) + usage_by_user.get(u.id, {}).get("down", 0)) / GB
+            u_used = (usage_by_user.get(u.id, {}).get("up", 0) + usage_by_user.get(u.id, {}).get("down", 0)) / self.gb_bytes
             user_excess_map[u.id] = max(0.0, u_used - u_base)
 
         active_packs = [p for p in packs if p.active]
@@ -498,7 +530,7 @@ class QuotaService:
             if not d_packs:
                 continue
             d_usage = usage_by_device.get(d.id, {"up": 0, "down": 0})
-            d_used_gb = (d_usage["up"] + d_usage["down"]) / GB
+            d_used_gb = (d_usage["up"] + d_usage["down"]) / self.gb_bytes
             d_excess = d_used_gb
             for p in d_packs:
                 if p.expires_at <= now_ts:
@@ -633,7 +665,7 @@ class QuotaService:
                 allowance = (user.fixed_gb or 0.0) if user.quota_mode == _db.QUOTA_FIXED else 0.0
                 allowance += (user.topup_gb or 0.0)
             u = usage_by_user.get(uid, {"up": 0, "down": 0})
-            used_gb = (u["up"] + u["down"]) / GB
+            used_gb = (u["up"] + u["down"]) / self.gb_bytes
             out[uid] = self.user_quota_blocked(user, allowance, used_gb)
         return out
 
@@ -713,7 +745,7 @@ class QuotaService:
                 allowance = (u.fixed_gb or 0.0) if u.quota_mode == _db.QUOTA_FIXED else 0.0
                 allowance += (u.topup_gb or 0.0)
             raw = usage.get(u.id, {"up": 0, "down": 0})
-            if not self.quota_blocked_for(u, allowance, (raw["up"] + raw["down"]) / GB):
+            if not self.quota_blocked_for(u, allowance, (raw["up"] + raw["down"]) / self.gb_bytes):
                 return False
             seen += 1
         return seen > 0
@@ -784,8 +816,8 @@ class QuotaService:
                 continue
             st = _dp.settings_from_user(u)
             st.heavy = dict(u.daily_heavy or {})
-            used_before = usage["before"].get(u.id, 0) / GB
-            used_today = usage["today"].get(u.id, 0) / GB
+            used_before = usage["before"].get(u.id, 0) / self.gb_bytes
+            used_today = usage["today"].get(u.id, 0) / self.gb_bytes
             row = await self.db.get_daily_cap(u.id, today_s)
             sig = _dp.shape_signature(st)
             cap: float
@@ -827,13 +859,13 @@ class QuotaService:
                                     {d.id: d.daily_share_gb for d in devs})
             dev_today = usage["dev_today"]
             dev_blocked = {d.id for d in devs
-                           if d.id in dcaps and dev_today.get(d.id, 0) / GB >= dcaps[d.id]}
+                           if d.id in dcaps and dev_today.get(d.id, 0) / self.gb_bytes >= dcaps[d.id]}
             out[u.id] = {
                 "mode": u.daily_mode, "cap_gb": round(cap, 3),
                 "used_gb": round(used_today, 3),
                 "blocked": used_today >= cap - 1e-9,
                 "device_caps": dcaps, "device_blocked": dev_blocked,
-                "device_used": {d.id: round(dev_today.get(d.id, 0) / GB, 3) for d in devs},
+                "device_used": {d.id: round(dev_today.get(d.id, 0) / self.gb_bytes, 3) for d in devs},
                 "resets_at": resets_at,
             }
         return out
@@ -845,7 +877,7 @@ class QuotaService:
             return 0.0
         prev = await self.db.get_last_daily_cap_before(user_id, today_s)
         if prev and prev["date"] >= (period_start or ""):
-            prev_used = await self.db.get_user_usage_on(user_id, prev["date"]) / GB
+            prev_used = await self.db.get_user_usage_on(user_id, prev["date"]) / self.gb_bytes
             return max(0.0, prev["cap_gb"] - prev_used)
         return 0.0
 
@@ -879,8 +911,8 @@ class QuotaService:
             st.heavy = dict(user.daily_heavy or {})
         allowance = float(bundle.allowances.get(user_id, 0.0) or 0.0)
         usage = await self.db.get_usage_before_and_on(bundle.period_start, today.isoformat())
-        used_before = usage["before"].get(user_id, 0) / GB
-        used_today = usage["today"].get(user_id, 0) / GB
+        used_before = usage["before"].get(user_id, 0) / self.gb_bytes
+        used_today = usage["today"].get(user_id, 0) / self.gb_bytes
         err: str | None = None
         if not st.active:
             return {"error": None, "schedule": [], "cap_gb": 0.0,
@@ -998,7 +1030,7 @@ class QuotaService:
             used_gb, allowance, quota_blocked = 0.0, 0.0, False
             if user is not None:
                 u = usage_by_user.get(user.id, {"up": 0, "down": 0})
-                used_gb = (u["up"] + u["down"]) / GB
+                used_gb = (u["up"] + u["down"]) / self.gb_bytes
                 allowance = allowances.get(user.id, 0.0)
                 quota_blocked = self.user_quota_blocked(
                     user, allowance, used_gb) or dev.id in daily_cut
@@ -1214,7 +1246,7 @@ class QuotaService:
             if u.protected:
                 continue
             usage = usage_by_user.get(u.id, {"up": 0, "down": 0})
-            used_gb = (usage["up"] + usage["down"]) / GB
+            used_gb = (usage["up"] + usage["down"]) / self.gb_bytes
             allowance = allowances.get(u.id, 0.0)
             percent = used_gb / allowance * 100 if allowance > 0 else 0.0
             flags = {50: u.notified_50, 75: u.notified_75, 100: u.notified_100}
@@ -2104,7 +2136,7 @@ class QuotaService:
         new_user_usage_map = await self.db.get_period_usage_by_user()
         new_user_usage = new_user_usage_map.get(user_id, {"up": 0, "down": 0})
         new_user_bytes = new_user_usage["up"] + new_user_usage["down"]
-        new_user_gb = round(new_user_bytes / GB, 3)
+        new_user_gb = round(new_user_bytes / self.gb_bytes, 3)
 
         bundle = await self.db.get_bundle()
         allowance_gb = bundle.allowances.get(user_id, 0.0)
