@@ -96,7 +96,7 @@ class BackupError(RuntimeError):
 def _default_run(argv: list[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
-    except FileNotFoundError:
+    except OSError:
         return 127, f"{argv[0]}: command not found"
     except subprocess.TimeoutExpired:
         return 124, "timed out"

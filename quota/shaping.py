@@ -109,7 +109,7 @@ def _default_run_command(argv: list[str]) -> tuple[int, str]:
     import subprocess
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
-    except FileNotFoundError:
+    except OSError:
         return 127, "command not found"
     except subprocess.TimeoutExpired:
         return 124, "command timed out"

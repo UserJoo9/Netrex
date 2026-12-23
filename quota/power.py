@@ -25,7 +25,7 @@ DELAY_S = 3
 def _default_run(argv: list[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=10)
-    except FileNotFoundError:
+    except OSError:
         return 127, f"{argv[0]}: command not found"
     except subprocess.TimeoutExpired:
         return 124, "timed out"

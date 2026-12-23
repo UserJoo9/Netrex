@@ -61,7 +61,7 @@ _IF_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 def _default_run(argv: list[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=20)
-    except FileNotFoundError:
+    except OSError:
         return 127, f"{argv[0]}: not found"
     except subprocess.TimeoutExpired:
         return 124, f"{argv[0]}: timed out"

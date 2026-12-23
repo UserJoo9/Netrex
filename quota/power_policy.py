@@ -43,7 +43,7 @@ SLEEP_TARGETS = ("sleep.target", "suspend.target",
 def _default_run(argv: list[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
-    except FileNotFoundError:
+    except OSError:
         return 127, f"{argv[0]}: not found"
     except subprocess.TimeoutExpired:
         return 124, f"{argv[0]}: timed out"
