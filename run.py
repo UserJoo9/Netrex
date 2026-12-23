@@ -3213,9 +3213,17 @@ class Gateway:
     async def _upnp_settings(self):
         raw = await self.database.get_setting(UPNP_SETTING_KEY, "")
         try:
-            return upnp_settings(json.loads(raw) if raw else {})
+            data = json.loads(raw) if raw else {}
         except ValueError:
-            return upnp_settings({})
+            data = {}
+        if isinstance(data, dict) and data and "relay" not in data:
+            # Stored before the relay default flipped: that box ran with relay
+            # on (the old default), so keep mirroring to the ISP router rather
+            # than silently dropping it on upgrade. A fresh install (no stored
+            # blob) gets the new, safer off default, and every saved payload
+            # carries "relay" explicitly.
+            data = dict(data, relay=True)
+        return upnp_settings(data)
 
     def _upnp_context(self) -> UpnpContext:
         dhcp = self.cfg.dhcp
