@@ -598,6 +598,9 @@ class Gateway:
         #: turning the new device's LED blue immediately instead of waiting up
         #: to a full sweep interval (30 s).
         self._new_devices_detected = False
+        #: device-identity upkeep (mDNS name capture + offline archiving),
+        #: throttled well below tick rate — see _maybe_identity_tick.
+        self._last_identity_tick = 0.0
         #: per-destination traffic (conntrack byte deltas) for the Live-traffic view
         _hist = getattr(cfg, "history", None)
         self.flows = FlowSampler(
@@ -1433,6 +1436,15 @@ class Gateway:
             # guest mode on, a brand-new device becomes a GUEST account instead
             # of a normal managed user.
             existing = await self.database.get_device(mac=mac)
+            if existing is not None:
+                # Known device: learn/refresh its identity hints and
+                # last-seen stamp (un-archives it if it was archived).
+                await self.database.touch_device_seen(mac, hostname=hostname)
+            elif await self.database.resolve_alias(mac) is not None:
+                # Merged-away MAC: same physical device as the survivor.
+                # Never re-register or re-alert; just refresh the survivor.
+                await self.database.touch_device_seen(mac, hostname=hostname)
+                return
             if existing is None:
                 # Blacklisted MACs (manual delete / Network-tab deny list) never
                 # auto-register, whatever their ownership state. Fetched only
@@ -1577,6 +1589,7 @@ class Gateway:
                     await self._alert_new_device(
                         mac, ip, hostname, state="pending",
                         just_registered=True)
+                await self.database.touch_device_seen(mac, hostname=hostname)
                 # A brand-new device must receive its allowance BEFORE the
                 # next evaluate_blocks run, or allowances.get(mac) returns 0.0
                 # and the device is instantly blocked for "quota exceeded".
@@ -2056,6 +2069,56 @@ class Gateway:
             if self._empty_sweeps >= 2:
                 self._latency_responders = set()
 
+    async def _maybe_identity_tick(self) -> None:
+        """Device-identity upkeep, at most every 5 minutes: capture mDNS
+        instance names (stable across private-MAC rotation) and archive
+        long-offline device rows. Both are hints/display only — every
+        failure degrades to "no names learned" and never stalls the tick."""
+        now = time.monotonic()
+        if now - self._last_identity_tick < 300.0:
+            return
+        self._last_identity_tick = now
+        try:
+            archived = await self.service.archive_stale_devices()
+            if archived:
+                log.info("archived %d long-offline device row(s)", archived)
+        except Exception:  # noqa: BLE001
+            log.exception("offline-device archiving failed")
+        try:
+            names = await asyncio.to_thread(self._mdns_capture_sync)
+        except Exception:  # noqa: BLE001
+            log.debug("mDNS capture unavailable", exc_info=True)
+            return
+        if not names:
+            return
+        leases = {l.ip: l.mac for l in await self.database.list_leases()}
+        for ip, label in names.items():
+            mac = leases.get(ip)
+            if mac:
+                await self.database.touch_device_seen(mac, mdns_name=label)
+
+    @staticmethod
+    def _mdns_capture_sync(timeout_s: float = 2.0) -> dict[str, str]:
+        """One mDNS PTR query round; returns {ipv4: instance_name}."""
+        from quota import identity as _identity
+        packet = _identity.build_mdns_query()
+        found: dict[str, str] = {}
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout_s)
+            sock.sendto(packet, ("224.0.0.251", 5353))
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                try:
+                    data, _addr = sock.recvfrom(65535)
+                except (TimeoutError, socket.timeout):
+                    break
+                for ip, label in _identity.parse_mdns_response(data).items():
+                    found.setdefault(ip, label)
+        finally:
+            sock.close()
+        return found
+
     def _recent_traffic_ips(self) -> set[str]:
         """IPs that moved bytes in the latest counter flush — a device that is
         passing traffic right now is, by definition, connected."""
@@ -2515,6 +2578,13 @@ class Gateway:
         #      no longer delays every step after it in this tick.
         self._spawn_latency_sweep()
 
+        # 1b5. Device identity: mDNS names + offline archiving (5 min).
+        try:
+            await self._timed("_maybe_identity_tick",
+                              self._maybe_identity_tick())
+        except Exception:  # noqa: BLE001 - identity is a hint, never a stall
+            log.exception("identity tick failed")
+
         # 1c. Rogue/unmanaged-host scan on a slow cadence (60 s): static-IP
         #     devices are not in the lease file, so they never show in the
         #     dashboard. Active-but-unleased hosts are surfaced as rogues.
@@ -2620,6 +2690,11 @@ class Gateway:
             if snap.by_ip or snap.gateway.up or snap.gateway.down:
                 devices = await self.database.list_devices()
                 devices_by_mac = {d.mac.lower(): d for d in devices}
+                # Merged-away alias MACs charge their survivor.
+                _by_id = {d.id: d for d in devices}
+                for _alias, _sid in (await self.database.list_device_aliases()).items():
+                    if _sid in _by_id:
+                        devices_by_mac.setdefault(_alias, _by_id[_sid])
                 usage_records: list[tuple[int, str, int, int]] = []
 
                 if snap.by_ip:
@@ -2658,6 +2733,10 @@ class Gateway:
                 try:
                     devices_l = await self.database.list_devices()
                     by_mac_l = {d.mac.lower(): d for d in devices_l}
+                    _by_id_l = {d.id: d for d in devices_l}
+                    for _alias, _sid in (await self.database.list_device_aliases()).items():
+                        if _sid in _by_id_l:
+                            by_mac_l.setdefault(_alias, _by_id_l[_sid])
                     lan_records: list[tuple[int, str, int, int]] = []
                     for ip, c in lan_by_ip.items():
                         mac = snap.ip_to_mac.get(ip) or await self.database.get_mac_for_ip(ip)

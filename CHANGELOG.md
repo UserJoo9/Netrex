@@ -48,6 +48,14 @@ match it. Release notes are composed from a version's section below.)_
 ### Added
 - **Opening the dashboard to the internet now asks first.** Turning on "Allow dashboard access from the internet" shows a confirmation that explains anyone online can reach the sign-in page, and whether HTTPS, two-factor sign-in and passkeys are on. Without HTTPS it refuses unless you tick "I understand" — your password would otherwise travel unencrypted. If internet access is already on without HTTPS, nothing changes by itself: a warning stays on the Overview and Security pages until you enable HTTPS or turn internet access off.
 - **One audit activity list (System → Logs).** Successful and failed sign-ins, sign-in lockouts, firewall bans and rule applies, and security-setting changes (internet access, HTTPS, login protection) now appear together, newest first, with a filter. The Firewall log on the Security page also survives restarts instead of starting empty.
+### Added
+- **Devices that change their address no longer multiply.** Phones and tablets rotate their private network address, so one device could appear as several rows, each with part of its usage. Netrex now learns each device's own name (from its connection request and its announcements on the home network), shows it next to the device, and — when two rows share a name — suggests on the People page that they are the same device. Merging is always your tap, never automatic: all usage history is kept and added together, and if the device comes back under its old address it is recognised as the same device instead of a new unknown one.
+- **Long-gone devices tidy themselves away.** A device not seen for 30 days (adjustable, can be switched off) moves to an "Archived devices" section at the bottom of the People page instead of cluttering the list. Nothing is deleted, its usage still counts, and it comes back by itself the moment it reconnects. You can also archive or restore a device by hand from its card.
+- **A new device waiting for assignment now appears under "Needs attention"** on the Overview, and tapping it opens People & Devices on that device so you can assign, merge or block it.
+
+### Fixed
+- **A person with a fixed allowance of 0 GB no longer shows as "Unlimited"** in the People list, the person card and the Overview. "Unlimited" now only means truly exempt; a waiting/unassigned person says so.
+- **"Disabled (0 GB — unassigned)" can be chosen again** in a person's allowance settings. Before, once a person left that state there was no way back except a fixed allowance of 0, which also kept them in some totals. Disabled people take no share of the package.
 
 ## [0.6.7] — 2026-12-14
 

@@ -22,6 +22,8 @@ function userVpnChip(devs) {
 }
 
 let query = "", filter = "all", timer = null;
+let suggestions = null, suggestionsAt = 0;
+const armedMerge = new Set();
 const openIds = new Set();
 const mine = () => location.hash === "#/people";
 function poll(ctx) {
@@ -34,6 +36,9 @@ export default function people(ctx) {
   const d = ctx.dashboard;
   if (!d) return h("div", { class: "page" }, h("div", { class: "skeleton", style: { height: "320px" } }));
   poll(ctx);
+  if (Date.now() - suggestionsAt > 30000) {
+    suggestionsAt = Date.now();
+    api.get("/api/identity/suggestions").then((r) => { suggestions = r.suggestions || []; ctx.touch(); }).catch(() => { suggestions = []; });
   // People are non-protected users only. The gateway box is shown in its
   // own section below (still editable), never counted as a person/device.
   const all = (d.users || []).filter((u) => !u.protected);
@@ -54,7 +59,7 @@ export default function people(ctx) {
     body.replaceChildren(...(users.length ? users.map((u) => row(u)) : [h("div", { class: "empty" }, h("b", {}, t("pp.empty")), h("span", {}, t("pp.empty.sub")))]));
   };
   function row(u) {
-    const st = userStatus(u), devs = [...(u.devices || [])].sort((a, b) => (b.gateway ? 1 : 0) - (a.gateway ? 1 : 0)), isOpen = openIds.has(u.id);
+    const st = userStatus(u), devs = [...(u.devices || [])].filter((x) => !x.archived).sort((a, b) => (b.gateway ? 1 : 0) - (a.gateway ? 1 : 0)), isOpen = openIds.has(u.id);
     const toggle = () => { if (isOpen) openIds.delete(u.id); else openIds.add(u.id); ctx.touch(); };
     const realDevs = devs.filter((x) => !x.gateway);
     const online = realDevs.filter((x) => x.connected).length;
@@ -67,13 +72,13 @@ export default function people(ctx) {
       u.exempt_quota ? chip("ok", t("pp.tag.exempt")) : unlDevs.length ? chip("ok", t("pp.tag.unl_dev")) : null,
       userVpnChip(devs),
     ];
-    return h("div", {},
+    return h("div", { "data-focus": "user:" + u.id, tabindex: "-1", class: activeFocus() === "user:" + u.id ? "focus-hl" : "" },
       h("div", { class: "urow" + (u.blocked ? " is-off" : isPartialCut ? " has-blocked-dev" : "") },
         h("button", { type: "button", class: "chev" + (isOpen ? " open" : ""), "aria-expanded": String(isOpen), "aria-label": personLabel(u), onclick: toggle }, icon("chev", 18)),
         h("div", { class: "u-id", onclick: () => open(u) }, avatar(personLabel(u), u.id),
           h("div", {}, h("div", { class: "u-name" }, personLabel(u), u.protected ? chip("", t("common.protected")) : null, u.guest ? chip("accent", t("common.guest")) : null, isPartialCut ? chip("warn", `${blockedDevs.length}/${realDevs.length} ${t("pp.devs_cut")}`) : null, ...tags),
             h("div", { class: "u-sub" }, u.protected ? "" : `${num(realDevs.length, 0)} ${t("pp.devs")} · ${num(online, 0)} ${t("pp.on")}`))),
-        h("div", { class: "u-use" }, h("div", { class: "u-num" }, h("b", {}, `${num(u.used_gb)} ${t("common.gb")}`), h("span", {}, quotaState(u) === "exempt" ? t("pp.tag.exempt") : u.allowance_gb > 0 ? `${t("ov.of")} ${num(u.allowance_gb)}` : t("pp.unlimited")), quotaState(u) === "metered" ? h("em", {}, `${num(u.percent, 0)}%`) : null),
+        h("div", { class: "u-use" }, h("div", { class: "u-num" }, h("b", {}, `${num(u.used_gb)} ${t("common.gb")}`), h("span", {}, quotaState(u) === "exempt" ? t("pp.tag.exempt") : u.quota_mode === "disabled" ? t("pp.st.unassigned") : u.allowance_gb > 0 ? `${t("ov.of")} ${num(u.allowance_gb)}` : t("pp.unlimited")), quotaState(u) === "metered" ? h("em", {}, `${num(u.percent, 0)}%`) : null),
           bar(quotaState(u) === "metered" ? u.percent : 0), netLine(u.used_gb, u.lan_used_gb),
           u.daily && u.daily.active ? h("span", { class: "sub dq-mini" + (u.daily.blocked ? " over" : "") }, `${t("dq.today")}: ${num(u.daily.used_gb)} ${t("ov.of")} ${num(u.daily.cap_gb)} ${t("common.gb")}`) : null),
         h("div", { class: "u-stat" }, chip(st.cls.replace("chip", "").trim(), st.text)),
@@ -85,7 +90,7 @@ export default function people(ctx) {
         const dCls = "drow" + (dIsUnassigned ? " is-unassigned" : dIsOff ? " is-off" : "");
         return h("div", { class: dCls },
           h("button", { type: "button", class: "d-main", onclick: () => openDev(u, x) }, h("span", { class: "d-ic" }, icon(devIcon(x), 16)),
-            h("span", {}, h("span", { class: "d-name" }, deviceLabel(x), x.bypass || u.exempt_quota ? chip("ok", t("pp.tag.exempt")) : null, vpnChip(x.vpn_route), x.vlan ? chip("", `VLAN ${x.vlan}`) : null), h("span", { class: "d-meta" }, h("span", { class: "mono" }, iso(x.mac)), x.ip ? h("span", { class: "mono" }, iso(x.ip)) : null))),
+            h("span", {}, h("span", { class: "d-name" }, deviceLabel(x), x.bypass || u.exempt_quota ? chip("ok", t("pp.tag.exempt")) : null, vpnChip(x.vpn_route), x.vlan ? chip("", `VLAN ${x.vlan}`) : null), h("span", { class: "d-meta" }, h("span", { class: "mono" }, iso(x.mac)), x.ip ? h("span", { class: "mono" }, iso(x.ip)) : null, (x.hostname || x.mdns_name) && x.name ? h("span", {}, x.hostname || x.mdns_name) : null))),
           h("div", { class: "d-use" }, h("div", { class: "c-num" }, h("b", {}, `${num(x.device_used_gb)} ${t("common.gb")}`), h("span", {}, quotaState(u) === "metered" && !x.bypass ? `${num((x.device_used_gb / u.allowance_gb) * 100, 0)}%` : "")),
             bar(quotaState(u) === "metered" && !x.bypass ? (x.device_used_gb / u.allowance_gb) * 100 : 0), netLine(x.device_used_gb, x.lan_used_gb)),
           h("div", { class: "d-live" }, x.connected ? [h("span", {}, "↓ ", h("b", {}, fmtBps(lv?.down_bps || 0))), h("span", {}, "↑ ", h("b", {}, fmtBps(lv?.up_bps || 0)))] : h("span", {}, t("pp.st.offline"))),
@@ -98,6 +103,35 @@ export default function people(ctx) {
   const seg = h("div", { class: "seg", role: "group" }, ["all", "online", "blocked", "guest"].map((f) =>
     h("button", { type: "button", class: filter === f ? "on" : "", "aria-pressed": String(filter === f), onclick: () => { filter = f; ctx.touch(); } }, t("pp.f." + f), h("em", {}, num(count(f), 0)))));
   fill();
+  const devById = new Map();
+  for (const u of all) for (const x of u.devices || []) devById.set(x.id, { u, x });
+  const devLabel = (id) => { const e = devById.get(id); return e ? `${e.x.name || e.x.hostname || e.x.mdns_name || e.x.mac} (${e.u.name})` : `#${id}`; };
+  const mergeCard = (suggestions && suggestions.length) ? h("section", { class: "card", style: { "margin-top": "16px" } },
+    h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.merge")), h("span", { class: "sub" }, t("pp.merge.d"))), chip("accent", `${num(suggestions.length, 0)}`)),
+    suggestions.map((s) => {
+      const key = `${s.survivor_id}:${s.duplicate_id}`;
+      return h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } },
+        h("span", { class: "d-ic" }, icon("people", 16)),
+        h("div", { class: "c-name" }, `${devLabel(s.duplicate_id)} → ${devLabel(s.survivor_id)}`,
+          h("span", { class: "sub" }, `${t("pp.merge.match")}: ${s.matched_name}`)),
+        h("button", { type: "button", class: "btn primary sm" + (armedMerge.has(key) ? " armed" : ""),
+          onclick: act(async () => {
+            if (!armedMerge.has(key)) { armedMerge.add(key); ctx.touch(); setTimeout(() => armedMerge.delete(key), 4000); return; }
+            armedMerge.delete(key);
+            await actions.mergeDevice(s.survivor_id, s.duplicate_id);
+            suggestions = null; suggestionsAt = 0;
+            toast(t("pp.merge.done"));
+          }) }, armedMerge.has(key) ? t("dr.confirm") : t("pp.merge.btn")));
+    })) : null;
+  const archivedDevs = [];
+  for (const u of all) for (const x of u.devices || []) if (x.archived) archivedDevs.push({ u, x });
+  const archivedCard = archivedDevs.length ? h("section", { class: "card", style: { "margin-top": "16px" } },
+    h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.archived")), h("span", { class: "sub" }, t("pp.archived.d"))), chip("", `${num(archivedDevs.length, 0)}`)),
+    archivedDevs.map(({ u, x }) => h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } },
+      h("span", { class: "d-ic" }, icon(devIcon(x), 16)),
+      h("div", { class: "c-name" }, `${x.name || x.hostname || x.mdns_name || x.mac} (${u.name})`,
+        h("span", { class: "mono sub" }, iso(x.mac))),
+      h("button", { type: "button", class: "btn sm", onclick: act(async () => { await actions.archiveDevice(x.id, false); toast(t("pp.archived.restored")); }) }, t("pp.archived.restore"))))) : null;
   const hl = activeFocus();
   if (consumeScroll(hl)) requestAnimationFrame(() => { const el = document.querySelector(`[data-focus="${CSS.escape(hl)}"]`); if (el) { el.scrollIntoView({ block: "center", behavior: "smooth" }); el.focus({ preventScroll: true }); } });
   return h("div", { class: "page" },
@@ -110,6 +144,8 @@ export default function people(ctx) {
     gatewayUser ? h("section", { class: "card list-card", style: { "margin-top": "16px" } },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.gateway.section")), h("span", { class: "sub" }, t("pp.gateway.not_counted")))),
       row(gatewayUser)) : null,
+    mergeCard,
+    archivedCard,
     (d.rogue || []).length || d.unmanaged_block === false ? h("section", { class: "card", style: { "margin-top": "16px" } },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.rogue")), h("span", { class: "sub" }, t("pp.rogue.d"))), chip("warn", `${num((d.rogue || []).length, 0)}`)),
       h("div", { class: "row-sw" }, h("div", {}, h("b", {}, t("pp.rogue.sw")), h("span", {}, t("pp.rogue.sw.d"))),
