@@ -2781,7 +2781,7 @@ def test_porn_preset_enable_disable(client):
     # Verify GET /api/dns/rules excludes preset rules by default
     r_rules = c.get("/api/dns/rules")
     assert r_rules.status_code == 200
-    assert r_rules.json() == []
+    assert r_rules.json()["rules"] == [] and r_rules.json()["total"] == 0
 
     # Disable porn preset
     r = c.post("/api/dns/presets/porn/disable", json={"scope": "global"})

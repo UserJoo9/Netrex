@@ -24,6 +24,7 @@ import socket
 import subprocess
 import time
 import urllib.parse
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -42,7 +43,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from contextlib import asynccontextmanager
 
 from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
-                         DeviceUpdate, DnsImportRequest, DnsPresetEnable,
+                         DeviceUpdate, DnsImportRequest, DnsPresetEnable, DnsRuleGroup,
+                         DnsRuleGroupUpdate,
                          DnsQuickRule,
                          DailyPreview, DailyToggle, RogueAction,
                          DnsServerUpdate, DomainRuleCreate, DomainRuleUpdate,
@@ -109,24 +111,19 @@ COOKIE_NAME = "qmsession"
 SESSION_TTL_SEC = 60 * 60 * 24 * 7  # 7 days
 
 
-def _normalize_domains(raw_domains: set[str]) -> tuple[list[str], int]:
-    """Run quota.dns_rules.normalize_pattern over a whole domain set,
-    dropping anything unenforceable rather than failing the batch.
+def _normalize_domains(raw_domains: set[str]
+                       ) -> tuple[list[str], list[dict[str, str]]]:
+    """Split a whole parsed domain set into (accepted, rejected) — see
+    quota.dns_rules.partition_domains. Anything unenforceable (including
+    IP literals where a domain belongs) is rejected by name rather than
+    failing the batch.
 
     Pulled out to module level (not a route-local closure) so it can be
     handed to ``asyncio.to_thread`` — a large preset/import (the
     ads-tracking preset alone is 100k+ domains) is real CPU work worth
     moving off the event loop, not just the network fetch that precedes it.
-    Returns (normalized_domains, skipped_count).
     """
-    domains: list[str] = []
-    skipped = 0
-    for raw in raw_domains:
-        try:
-            domains.append(_dns_rules.normalize_pattern(raw))
-        except ValueError:
-            skipped += 1
-    return domains, skipped
+    return _dns_rules.partition_domains(raw_domains)
 
 
 def _read_log_tail(path: str | Path | None, limit: int = 300) -> dict[str, Any]:
@@ -3172,11 +3169,67 @@ def create_app(
     @app.get("/api/dns/rules", dependencies=[Depends(_require_auth)])
     async def list_dns_rules(scope: Optional[str] = None,
                              scope_id: Optional[int] = None,
-                             include_presets: bool = False) -> list[dict[str, Any]]:
-        rules = await database.list_domain_rules(scope, scope_id)
-        if not include_presets:
-            rules = [r for r in rules if not (r.source and r.source.startswith("preset:"))]
-        return [_rule_view(r) for r in rules]
+                             include_presets: bool = False,
+                             include_imports: bool = False,
+                             source: Optional[str] = None,
+                             action: Optional[str] = None,
+                             q: str = "", limit: int = 50,
+                             offset: int = 0) -> dict[str, Any]:
+        """One server-side page of individual rules, plus the import
+        groups. Preset and bulk-import rows are hidden from the individual
+        list by default (managed as groups / preset cards); ``source``
+        drills into one group, and a non-empty ``q`` searches imported
+        rows too — finding whether a domain is covered somewhere is the
+        point of searching. ``limit`` is clamped to 1..200."""
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        rules, total = await database.search_domain_rules(
+            q=q, limit=limit, offset=offset, scope=scope, scope_id=scope_id,
+            include_presets=include_presets,
+            include_imports=include_imports or bool(q.strip()),
+            source=source, action=action)
+        groups = await database.list_import_groups(scope, scope_id)
+        return {
+            "rules": [_rule_view(r) for r in rules],
+            "total": total, "limit": limit, "offset": offset,
+            "groups": groups,
+        }
+
+    def _require_import_group(body: DnsRuleGroup) -> None:
+        if body.source != "import" and not body.source.startswith("import:"):
+            raise HTTPException(
+                400, "only an imported list can be changed as a group")
+
+    @app.patch("/api/dns/rules/group", dependencies=[Depends(_require_auth)])
+    async def toggle_dns_rule_group(body: DnsRuleGroupUpdate) -> dict[str, Any]:
+        """Enable/disable a whole imported list at once. The rows stay
+        stored exactly as imported; only their enabled flag flips."""
+        _require_import_group(body)
+        count = await database.set_domain_rules_enabled_by_group(
+            body.source, body.scope, body.scope_id, body.action, body.enabled)
+        if not count:
+            raise HTTPException(404, "imported list not found")
+        await database.add_event(
+            f"Imported domain list {'enabled' if body.enabled else 'disabled'}"
+            f" ({count} rule(s), {body.action}, {body.scope})", "info")
+        _schedule_dns_apply()
+        return {"source": body.source, "enabled": body.enabled, "count": count}
+
+    @app.post("/api/dns/rules/group/delete",
+              dependencies=[Depends(_require_auth)])
+    async def delete_dns_rule_group(body: DnsRuleGroup) -> dict[str, Any]:
+        """Delete a whole imported list at once (explicit user action —
+        nothing is ever removed automatically)."""
+        _require_import_group(body)
+        removed = await database.delete_domain_rules_by_group(
+            body.source, body.scope, body.scope_id, body.action)
+        if not removed:
+            raise HTTPException(404, "imported list not found")
+        await database.add_event(
+            f"Imported domain list deleted ({removed} rule(s), "
+            f"{body.action}, {body.scope})", "info")
+        _schedule_dns_apply()
+        return {"source": body.source, "deleted": removed}
 
     @app.post("/api/dns/rules", status_code=201, dependencies=[Depends(_require_auth)])
     async def create_dns_rule(body: DomainRuleCreate) -> dict[str, Any]:
@@ -3262,16 +3315,28 @@ def create_app(
         # very large paste (tens of thousands of lines) is still enough work
         # to be worth moving off the event loop, same reasoning as the
         # preset-enable path below.
-        domains, skipped = await asyncio.to_thread(
+        domains, rejected = await asyncio.to_thread(
             _normalize_domains, raw_domains)
+        # One source id per import, so the list can show (and toggle or
+        # delete) this import as a single group instead of thousands of
+        # individual rows.
+        source = f"import:{uuid.uuid4().hex[:12]}"
         created = await database.create_domain_rules_bulk(
             body.scope, body.action, domains, scope_id=body.scope_id,
-            source="import")
+            source=source)
+        rejected_ip = sum(1 for r in rejected if r["reason"] == "ip")
         await database.add_event(
-            f"Imported {created} domain rule(s) ({body.action}, {skipped} skipped)",
+            f"Imported {created} domain rule(s) ({body.action}, "
+            f"{len(rejected)} rejected, {rejected_ip} IP address(es))",
             "info")
         _schedule_dns_apply()
-        return {"created": created, "skipped": skipped}
+        return {
+            "created": created, "accepted": len(domains),
+            "skipped": len(rejected), "rejected": len(rejected),
+            "rejected_ip": rejected_ip,
+            "rejected_examples": rejected[:10],
+            "source": source,
+        }
 
     @app.get("/api/dns/presets", dependencies=[Depends(_require_auth)])
     async def list_dns_presets() -> list[dict[str, Any]]:
@@ -3306,7 +3371,7 @@ def create_app(
         # Normalization of a 100k+ domain list (ads-tracking) is real CPU
         # work — off the event loop too, so a large preset never stalls the
         # WS push or another request while it enables.
-        domains, _skipped = await asyncio.to_thread(_normalize_domains, raw_domains)
+        domains, _rejected = await asyncio.to_thread(_normalize_domains, raw_domains)
 
         # Scope-change leak fix: if this preset was already enabled at a
         # DIFFERENT scope, its old rules are orphaned unless purged here —

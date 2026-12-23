@@ -196,8 +196,9 @@ class DomainRule:
     target_ip: Optional[str] = None        # only meaningful for 'redirect'
     enabled: bool = True
     #: 'manual' (admin-entered) | 'preset:<preset_id>:<scope>:<scope_id>'
-    #: (from an enabled blocklist preset) | 'import' (pasted hosts/
-    #: AdBlock-Plus text).
+    #: (from an enabled blocklist preset) | 'import:<id>' (one pasted
+    #: hosts/AdBlock-Plus import; bare 'import' on rows imported before
+    #: per-import ids existed).
     source: str = "manual"
     created_at: float = 0.0
 
@@ -2332,6 +2333,127 @@ class Database:
         sql += " ORDER BY id"
         rows = await self.conn.execute_fetchall(sql, args)
         return [_row_to_domain_rule(r) for r in rows]
+
+    async def search_domain_rules(
+            self, q: str = "", limit: int = 50, offset: int = 0,
+            scope: str | None = None, scope_id: int | None = None,
+            include_presets: bool = False, include_imports: bool = False,
+            source: str | None = None,
+            action: str | None = None) -> tuple[list[DomainRule], int]:
+        """One page of domain rules + the full match count, filtered and
+        paged in SQL — the dashboard list must never fetch every row (an
+        imported blocklist alone can be tens of thousands).
+
+        Preset and bulk-import rows are hidden by default, the same way
+        preset rows always were: they are managed as a group (see
+        :meth:`list_import_groups`), not as individual rows. An exact
+        ``source`` selects one group (drill-down) and overrides the
+        hiding. ``q`` is a case-insensitive substring match on the domain;
+        LIKE wildcards in it are escaped, so searching ``%`` finds nothing
+        rather than everything.
+        """
+        where = ["1=1"]
+        args: list[Any] = []
+        if scope is not None:
+            where.append("scope=?")
+            args.append(scope)
+            if scope_id is not None:
+                where.append("scope_id=?")
+                args.append(scope_id)
+        if source is not None:
+            where.append("source=?")
+            args.append(source)
+        if action is not None:
+            where.append("action=?")
+            args.append(action)
+        if source is None:
+            if not include_presets:
+                where.append("source NOT LIKE 'preset:%'")
+            if not include_imports:
+                where.append("source <> 'import' AND source NOT LIKE 'import:%'")
+        needle = q.strip().lower()
+        if needle:
+            escaped = (needle.replace("\\", "\\\\")
+                       .replace("%", "\\%").replace("_", "\\_"))
+            where.append("domain LIKE ? ESCAPE '\\'")
+            args.append(f"%{escaped}%")
+        clause = " AND ".join(where)
+        count_row = await self._fetch_one(
+            f"SELECT COUNT(*) AS n FROM domain_rules WHERE {clause}", args)
+        total = int(count_row["n"]) if count_row else 0
+        rows = await self.conn.execute_fetchall(
+            f"SELECT * FROM domain_rules WHERE {clause} "
+            "ORDER BY id LIMIT ? OFFSET ?",
+            [*args, max(1, int(limit)), max(0, int(offset))])
+        return [_row_to_domain_rule(r) for r in rows], total
+
+    async def list_import_groups(
+            self, scope: str | None = None,
+            scope_id: int | None = None) -> list[dict[str, Any]]:
+        """Bulk-import rows summarized per import, for the grouped list.
+
+        A group is (source, scope, scope_id, action). New imports carry a
+        per-import ``import:<id>`` source, so each is its own group; rows
+        imported before that all share the bare ``import`` source, so they
+        group together per scope/action — the best marker stored for them,
+        which also means they can only be toggled/deleted together.
+        """
+        where = ["(source = 'import' OR source LIKE 'import:%')"]
+        args: list[Any] = []
+        if scope is not None:
+            where.append("scope=?")
+            args.append(scope)
+            if scope_id is not None:
+                where.append("scope_id=?")
+                args.append(scope_id)
+        rows = await self.conn.execute_fetchall(
+            "SELECT source, scope, scope_id, action, COUNT(*) AS n, "
+            "SUM(enabled) AS enabled_n, MIN(created_at) AS first_at, "
+            "MAX(created_at) AS last_at FROM domain_rules "
+            f"WHERE {' AND '.join(where)} "
+            "GROUP BY source, scope, scope_id, action "
+            "ORDER BY first_at, source", args)
+        return [{
+            "source": r["source"], "scope": r["scope"],
+            "scope_id": r["scope_id"], "action": r["action"],
+            "count": int(r["n"]), "enabled_count": int(r["enabled_n"] or 0),
+            "first_created_at": r["first_at"], "last_created_at": r["last_at"],
+        } for r in rows]
+
+    def _note_domain_rules_changed(self) -> None:
+        """Compose with the dns_rules_version dirty-gate (PR #158): when
+        that gate is present, a group write must bump it like every other
+        rule write; on a tree without it this is a no-op."""
+        bump = getattr(self, "_bump_dns_rules_version", None)
+        if bump is not None:
+            bump()
+
+    async def set_domain_rules_enabled_by_group(
+            self, source: str, scope: str, scope_id: int | None,
+            action: str, enabled: bool) -> int:
+        """Enable/disable every rule in one import group in ONE update.
+        Returns how many rows the group holds."""
+        cur = await self.conn.execute(
+            "UPDATE domain_rules SET enabled=? WHERE source=? AND scope=? "
+            "AND scope_id IS ? AND action=?",
+            (int(enabled), source, scope, scope_id, action))
+        await self.conn.commit()
+        self._note_domain_rules_changed()
+        return cur.rowcount
+
+    async def delete_domain_rules_by_group(
+            self, source: str, scope: str, scope_id: int | None,
+            action: str) -> int:
+        """Delete every rule in one import group. Scoped like the group
+        itself, so deleting a legacy ``import`` group at one scope/action
+        never touches imports filed under another. Returns rows removed."""
+        cur = await self.conn.execute(
+            "DELETE FROM domain_rules WHERE source=? AND scope=? "
+            "AND scope_id IS ? AND action=?",
+            (source, scope, scope_id, action))
+        await self.conn.commit()
+        self._note_domain_rules_changed()
+        return cur.rowcount
 
     async def update_domain_rule(self, rule_id: int, **fields: Any) -> DomainRule | None:
         allowed = {"enabled", "target_ip", "domain", "action"}
