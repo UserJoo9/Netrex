@@ -59,6 +59,9 @@ class QuotaService:
                  clock: Any = None) -> None:
         self.db = database
         self.tz = timeutil.tz_for(timezone) if timezone else None
+        #: configured timezone name as written in config ("" = system local
+        #: time); the clock-skew banner / schedule page display it verbatim.
+        self.timezone_name = (timezone or "").strip()
         #: injectable clock (callable returning datetime) for tests
         self._clock = clock
         self._temporary_kicks: dict[str, float] = {}

@@ -4,6 +4,7 @@ import { api } from "../core/api.js";
 import { chip, sw, clock } from "../components/ui.js";
 import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
+import { wallAt, windowShiftMin, convertWindow, browserOffsetMin, fmtUtcOffset } from "../core/clockTime.js";
 
 // Internet schedule: turn the internet off for chosen people / devices at chosen
 // hours of chosen days (bedtime, study time). The gateway enforces it in the
@@ -29,6 +30,18 @@ async function load(ctx, force) {
 const setData = (ctx, d) => { sc.data = d; sc.at = Date.now(); ctx.touch(); ctx.refresh && ctx.refresh(); };
 const mins = (s) => { const [a, b] = String(s).split(":").map(Number); return a * 60 + b; };
 const dayName = (d) => t(`sc.d${d}`);
+const fill = (txt, v) => Object.entries(v).reduce((x, [k, val]) => x.split("{" + k + "}").join(val), txt);
+// Schedules execute in gateway time. Everything on this page renders in
+// gateway wall time (from the server's now + UTC offset); the browser's
+// timezone only appears as a converted secondary line when it differs.
+const gwOffset = () => (sc.data && Number.isFinite(sc.data.utc_offset_min) ? sc.data.utc_offset_min : null);
+const gwWall = (ts) => (gwOffset() === null || !ts ? null : wallAt(ts, gwOffset()));
+const shiftMin = () => {
+  const off = gwOffset(), c = (sc.data && sc.data.clock) || {};
+  return off === null ? 0 : windowShiftMin({
+    gatewayOffsetMin: off, browserOffset: browserOffsetMin(),
+    skewSeconds: c.skew_seconds, warning: !!c.warning });
+};
 const people = (ctx) => ((ctx.dashboard && ctx.dashboard.users) || []).filter((u) => !u.protected);
 const devices = (ctx) => ((ctx.dashboard && ctx.dashboard.devices) || []).filter((d) => d.mac && d.mac !== "00:00:00:00:00:00");
 
@@ -47,7 +60,12 @@ function segments(windows) {
 
 function timeline(windows, active) {
   const segs = segments(windows);
-  const now = new Date(), today = (now.getDay() + 6) % 7, nowPct = ((now.getHours() * 60 + now.getMinutes()) / 1440) * 100;
+  // "Now" is the GATEWAY's now (server epoch in gateway wall time), never
+  // the browser's: mixing the two hid a skewed gateway clock completely.
+  const gw = sc.data && sc.data.now_ts ? gwWall(sc.data.now_ts) : null;
+  const now = new Date();
+  const today = gw ? gw.weekday : (now.getDay() + 6) % 7;
+  const nowPct = (((gw ? gw.minutes : now.getHours() * 60 + now.getMinutes())) / 1440) * 100;
   return h("div", { class: "sc-week", "aria-hidden": "true" },
     WEEK.map((d) => h("div", { class: "sc-row" + (d === today ? " today" : "") },
       h("span", { class: "sc-day" }, dayName(d)),
@@ -59,15 +77,39 @@ function timeline(windows, active) {
 
 function status(s) {
   const st = s.state || {};
+  // Until / next-start are gateway wall times, matching the windows.
+  const at = (ts) => { const w = gwWall(ts); return w ? w.hhmm : clock(ts); };
   if (!s.enabled) return chip("", t("sc.st.disabled"));
-  if (st.active) return chip("danger", `${t("sc.st.on")} ${clock(st.until_ts)}`);
-  if (st.paused) return chip("accent", `${t("sc.st.bonus")} ${clock(s.paused_until)}`);
+  if (st.active) return chip("danger", `${t("sc.st.on")} ${at(st.until_ts)}`);
+  if (st.paused) return chip("accent", `${t("sc.st.bonus")} ${at(s.paused_until)}`);
   if (st.skipped_today && !st.next_start_ts) return chip("", t("sc.st.dayoff"));
   if (st.next_start_ts) {
-    const d = new Date(st.next_start_ts * 1000);
-    return chip("ok", `${t("sc.st.next")} ${dayName((d.getDay() + 6) % 7)} ${clock(st.next_start_ts)}`);
+    const w = gwWall(st.next_start_ts);
+    const day = w ? w.weekday : (new Date(st.next_start_ts * 1000).getDay() + 6) % 7;
+    return chip("ok", `${t("sc.st.next")} ${dayName(day)} ${at(st.next_start_ts)}`);
   }
   return chip("", t("sc.st.idle"));
+}
+
+// One line per configured window in gateway time, plus the same window in
+// browser time when the two differ (different timezone and/or a skewed
+// gateway clock). Display only - the stored window is never rewritten.
+function windowLines(s) {
+  const shift = shiftMin();
+  return h("div", { class: "sc-win-lines" }, (s.windows || []).map((w) => {
+    const days = WEEK.filter((d) => w.days.includes(d)).map(dayName).join(" ");
+    const range = `${w.start}–${w.end}`;
+    let browser = null;
+    if (shift !== 0) {
+      const cv = convertWindow(w, shift);
+      const dayNote = cv.startDayShift > 0 ? ` ${t("sc.tz.nextday")}`
+        : cv.startDayShift < 0 ? ` ${t("sc.tz.prevday")}` : "";
+      browser = h("span", { class: "sub" },
+        " " + fill(t("sc.tz.browser"), { range: `${cv.start}–${cv.end}` }) + dayNote);
+    }
+    return h("div", {}, h("span", { class: "sub" },
+      `${days} · ${fill(t("sc.tz.window"), { range })}`), browser);
+  }));
 }
 
 function who(ctx, s) {
@@ -104,6 +146,8 @@ function editor(ctx, s) {
   openDialog({ title: s ? t("sc.edit") : t("sc.new"), sub: t("sc.dlg.sub"), submitLabel: t("sc.save"), wide: true,
     content: [
       h("div", { class: "field" }, h("label", {}, t("sc.name")), name),
+      h("p", { class: "sub" }, fill(t("sc.tz.editor"),
+        { tz: (sc.data && sc.data.timezone) || "—" })),
       h("div", { class: "field" }, h("label", {}, t("sc.presets")),
         h("div", { class: "fa" }, PRESETS.map(([k, w]) => h("button", { type: "button", class: "btn ghost sm", onclick: () => { st.windows = JSON.parse(JSON.stringify(w)); if (!name.value.trim()) name.value = t(k); redraw(); } }, t(k))))),
       h("div", { class: "field" }, h("label", {}, t("sc.when")), winBox,
@@ -156,6 +200,7 @@ export default function schedulePage(ctx) {
         h("div", { class: "c-name" }, s.name, h("span", { class: "sub" }, `${who(ctx, s)} · ${s.device_count} ${t("sc.devs")}`)),
         status(s),
         sw(s.enabled, t("sc.enabled"), () => act(() => api.put(`/api/schedules/${s.id}`, body(s, { enabled: !s.enabled }))))),
+      windowLines(s),
       timeline(s.windows, st.active),
       h("div", { class: "fa" },
         st.active || st.paused ? h("div", { class: "fa", role: "group", "aria-label": t("sc.bonus") },
@@ -170,6 +215,11 @@ export default function schedulePage(ctx) {
     h("section", { class: "card c7" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("sc.title")), h("span", { class: "sub" }, t("sc.title.d"))),
         h("button", { type: "button", class: "btn primary sm", onclick: () => editor(ctx, null) }, icon("plus", 15), t("sc.new"))),
+      d && d.now_ts && gwWall(d.now_ts) ? h("p", { class: "sub sc-tz" }, fill(t("sc.tz.line"), {
+        time: gwWall(d.now_ts).hhmm, tz: d.timezone || "—",
+        offset: fmtUtcOffset(d.utc_offset_min || 0) })) : null,
+      d && d.clock && d.clock.warning
+        ? h("p", { class: "banner warn", role: "alert" }, t("sc.tz.skew")) : null,
       offNow ? h("p", { class: "banner warn", role: "status" }, `${offNow} ${t("sc.offnow")}`) : null,
       !d ? h("div", { class: "skeleton", style: { height: "160px" } })
         : list.length ? h("div", { class: "sc-list" }, list.map(card))

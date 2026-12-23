@@ -977,6 +977,15 @@ class ScheduleSites(BaseModel):
     sites: list[str] = Field(default_factory=list, max_length=200)
 
 
+class ClockClientTime(BaseModel):
+    """The admin browser's clock as Unix epoch seconds, sent with an
+    authenticated dashboard request so a gateway clock that disagrees with
+    every trusted reference (or has none reachable) can be flagged. Epoch,
+    not wall time: timezone offsets never enter the comparison."""
+
+    client_ts: float = Field(..., gt=0)
+
+
 class UpnpConfigUpdate(BaseModel):
     """UPnP / NAT-PMP settings (sanitized again in ``quota.upnp``)."""
 
