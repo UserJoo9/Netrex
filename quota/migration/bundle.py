@@ -63,8 +63,14 @@ def _row_counts(con: sqlite3.Connection) -> dict[str, int]:
     return {t: con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in sorted(tables)}
 
 
-def snapshot_db(db_path: str | Path, out: str | Path, *, skip_dns_history: bool = False) -> dict[str, int]:
-    """Consistent copy (sqlite online backup) minus per-machine settings."""
+def snapshot_db(db_path: str | Path, out: str | Path, *, skip_dns_history: bool = False,
+                strip_settings: tuple[str, ...] = LOCAL_SETTINGS) -> dict[str, int]:
+    """Consistent copy (sqlite online backup) minus ``strip_settings``.
+
+    Migration strips the per-machine settings (session token + WAN card);
+    a same-box backup (quota/backup.py) keeps the WAN card and strips only
+    the session token, so a leaked archive cannot hijack the dashboard.
+    """
     src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
     dst = sqlite3.connect(str(out))
     try:
@@ -72,7 +78,7 @@ def snapshot_db(db_path: str | Path, out: str | Path, *, skip_dns_history: bool 
     finally:
         src.close()
     try:
-        dst.executemany("DELETE FROM settings WHERE key = ?", [(k,) for k in LOCAL_SETTINGS])
+        dst.executemany("DELETE FROM settings WHERE key = ?", [(k,) for k in strip_settings])
         if skip_dns_history:
             dst.execute("DELETE FROM dns_history")
         dst.commit()

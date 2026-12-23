@@ -340,6 +340,21 @@ updates:
   repo: UserJoo9/Netrex
   interval_hours: 24
 
+# Scheduled config + data backups (System > Backup): dated archives of the
+# database + this file in <db dir>/backups/, pruned so they cannot fill the
+# disk. These are only the defaults — the dashboard toggle / cadence / keep
+# count are stored in the DB and win once saved. Archives contain secrets
+# (password hash, PPPoE login): treat downloads like a password file.
+#   enabled: true        # schedule on by default (manual backup always works)
+#   interval_hours: 24   # daily
+#   keep: 7              # dated archives kept
+#   max_total_mb: 1024   # total cap for the backups folder (newest always kept)
+backup:
+  enabled: true
+  interval_hours: 24
+  keep: 7
+  max_total_mb: 1024
+
 # Kernel firewall (nftables table `inet quota_firewall`), layered NEXT TO the
 # quota engine (forward/input hook priority -100, before the engine's priority
 # 0): firewall-denied traffic never reaches the quota counters, and quota cuts

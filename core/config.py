@@ -624,6 +624,29 @@ class MigrationConfig:
 
 
 @dataclass
+class BackupConfig:
+    """Scheduled config + data backups (quota/backup.py, System > Backup).
+
+    These are only the DEFAULTS: the dashboard toggle / cadence / retention
+    live in DB settings (``backup_enabled`` etc.) and win once saved, like
+    the update toggles. ``enabled: false`` here just means a fresh box does
+    not schedule backups until the admin turns them on in the dashboard;
+    manual backup / export / restore always work. Archives land in
+    ``<db dir>/backups/`` and are pruned to ``keep`` copies AND
+    ``max_total_mb`` in total (the newest copy is always kept), so they can
+    never fill the disk.
+    """
+
+    enabled: bool = True
+    #: Hours between scheduled backups (dashboard can change it).
+    interval_hours: int = 24
+    #: Dated archives to keep (dashboard can change it).
+    keep: int = 7
+    #: Total size cap for the backups folder, MB.
+    max_total_mb: int = 1024
+
+
+@dataclass
 class Config:
     db_path: str = "data/quota.db"
     log_file: str = "logs/quota.log"
@@ -642,6 +665,7 @@ class Config:
     firewall: FirewallConfig = field(default_factory=FirewallConfig)
     waf: WafConfig = field(default_factory=WafConfig)
     migration: MigrationConfig = field(default_factory=MigrationConfig)
+    backup: BackupConfig = field(default_factory=BackupConfig)
     timezone: str = ""  # empty => system local timezone
 
 

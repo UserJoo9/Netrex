@@ -22,6 +22,7 @@ import re
 import secrets
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -64,6 +65,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          VpnConnectRequest, VpnNodeCreate, VpnNodeUpdate,
                          VpnRoutingUpdateRequest, VpnSettingsUpdate,
                          DiskShareAccess, DiskShareCreate, FactoryReset, GatewayOff, SystemRestart,
+                         BackupRestore, BackupSettings,
                          ScheduleBody, SchedulePause, ScheduleSites,
                          ClockClientTime,
                          WanRenewConfig, WanTest, WanUpdate,
@@ -401,6 +403,7 @@ def create_app(
     upnp_save: Optional[Callable[[dict], Any]] = None,
     upnp_action: Optional[Callable[..., Any]] = None,
     migration: Optional[Any] = None,
+    backup_manager: Optional[Any] = None,
 ) -> FastAPI:
     web_cfg: WebConfig = web_config or WebConfig()
     tailscale = tailscale_manager or TailscaleManager()
@@ -2478,6 +2481,111 @@ def create_app(
                                            database.path, body.keep_users)
         except RuntimeError as exc:
             raise HTTPException(500, f"could not reset: {exc}")
+
+    # -- config + data backups (System > Backup, quota/backup.py) -----------
+    # Archives contain secrets (admin password hash, PPPoE login, config),
+    # so every route here is admin-authenticated, exports included.
+    def _backup() -> Any:
+        nonlocal backup_manager
+        if backup_manager is None:
+            from quota.backup import BackupManager
+            backup_manager = BackupManager(database)
+        return backup_manager
+
+    @app.get("/api/backup", dependencies=[Depends(_require_auth)])
+    async def backup_status() -> dict[str, Any]:
+        return await _backup().status()
+
+    @app.post("/api/backup/settings", dependencies=[Depends(_require_auth)])
+    async def backup_settings(body: BackupSettings) -> dict[str, Any]:
+        return await _backup().save_settings(
+            enabled=body.enabled, interval_hours=body.interval_hours,
+            keep=body.keep)
+
+    @app.post("/api/backup/run", dependencies=[Depends(_require_auth)])
+    async def backup_run() -> dict[str, Any]:
+        from quota.backup import BackupError
+        try:
+            made = await _backup().create_now("manual")
+        except BackupError as exc:
+            raise HTTPException(500, str(exc)) from exc
+        await database.add_event("Manual backup created", "info")
+        made.pop("path", None)
+        return {**made, **await _backup().status()}
+
+    @app.post("/api/backup/export", dependencies=[Depends(_require_auth)])
+    async def backup_export() -> FileResponse:
+        """Download a fresh backup archive. It contains secrets — the UI
+        warns before calling this, and the route needs the admin session."""
+        from quota.backup import BackupError
+        try:
+            made = await _backup().create_now("export")
+        except BackupError as exc:
+            raise HTTPException(500, str(exc)) from exc
+        await database.add_event("Backup exported (downloaded)", "warn")
+        return FileResponse(made["path"], media_type="application/gzip",
+                            filename=made["name"])
+
+    @app.get("/api/backup/download/{name}",
+             dependencies=[Depends(_require_auth)])
+    async def backup_download(name: str) -> FileResponse:
+        from quota.backup import BackupError
+        try:
+            path = _backup().resolve(name)
+        except BackupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        await database.add_event("Backup downloaded", "warn")
+        return FileResponse(str(path), media_type="application/gzip",
+                            filename=path.name)
+
+    @app.post("/api/backup/restore/{name}",
+              dependencies=[Depends(_require_auth)])
+    async def backup_restore_listed(name: str,
+                                    body: BackupRestore) -> dict[str, Any]:
+        from quota.backup import BackupError
+        try:
+            path = _backup().resolve(name)
+            result = await _backup().schedule_restore(path)
+        except BackupError as exc:
+            code = 404 if str(exc) == "unknown backup" else 400
+            raise HTTPException(code, str(exc)) from exc
+        await database.add_event(
+            "Backup restore requested; the gateway will restart", "warn")
+        return result
+
+    @app.post("/api/backup/restore", dependencies=[Depends(_require_auth)])
+    async def backup_restore_upload(request: Request) -> dict[str, Any]:
+        """Restore from an uploaded archive (raw ``.tar.gz`` body, streamed
+        to disk with a size cap). The ``X-Netrex-Confirm: RESTORE`` header
+        is the explicit owner confirmation; the archive is fully validated
+        before anything is scheduled, and the restore process snapshots
+        the current state before replacing it."""
+        from quota.backup import MAX_ARCHIVE, BackupError
+        if request.headers.get("x-netrex-confirm") != "RESTORE":
+            raise HTTPException(400, "restore not confirmed")
+        mgr = _backup()
+        mgr.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp_name = tempfile.mkstemp(prefix=".upload-", dir=str(mgr.folder))
+        tmp = Path(tmp_name)
+        try:
+            total = 0
+            with os.fdopen(fd, "wb") as fh:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > MAX_ARCHIVE:
+                        raise HTTPException(413, "backup file is too large")
+                    fh.write(chunk)
+            os.chmod(tmp, 0o600)
+            try:
+                result = await mgr.schedule_restore(tmp)
+            except BackupError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        finally:
+            tmp.unlink(missing_ok=True)
+        await database.add_event(
+            "Backup restore requested from an uploaded file; "
+            "the gateway will restart", "warn")
+        return result
 
     # -- disks shared on the network (SMB) -----------------------------------
     async def _disk_share_list() -> list[dict[str, Any]]:
@@ -5472,7 +5580,17 @@ def create_app(
             return None
 
         # -- cheap whole-request caps (before touching the body) --------------
+        # The backup-restore upload is a binary archive streamed to disk by
+        # its (admin-authenticated) handler with its own 1 GB cap; buffering
+        # it here for signature inspection would blow up memory and the
+        # generic 1 MB cap would make restore impossible from off-LAN.
+        # Header caps and path/query signatures still apply.
+        is_restore_upload = (request.method == "POST"
+                             and request.url.path == "/api/backup/restore")
         max_body_bytes = getattr(cfg, "max_body_bytes", 1_048_576)
+        if is_restore_upload:
+            from quota.backup import MAX_ARCHIVE
+            max_body_bytes = MAX_ARCHIVE
         cl = request.headers.get("content-length", "")
         if cl.isascii() and cl.isdecimal():
             # Compare decimal strings so even a long header needs no bigint.
@@ -5491,7 +5609,8 @@ def create_app(
 
         # -- signatures over path / query / body ------------------------------
         body_text = ""
-        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") \
+                and not is_restore_upload:
             body_text = await body.inspect(max_body_bytes)
             if body_text is None:
                 return await _waf_block(request, host, waf_mode,

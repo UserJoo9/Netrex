@@ -188,6 +188,94 @@ export function updatesTab(ctx) {
       h("div", { style: { "border-top": "1px solid var(--line)" } }, row(t("upd.auto"), t("upd.auto.d"), !!u.auto_install, run("auto", () => api.post("/api/updates", { auto_install: !u.auto_install }))))));
 }
 
+/* ---------------- Backup & restore ---------------- */
+const bk = { data: null, loading: false, at: 0, failAt: 0, busy: "" };
+async function loadBk(ctx, force) {
+  if (bk.loading || (!force && bk.data && Date.now() - bk.at < 20000)) return;
+  bk.loading = true;
+  try { bk.data = await api.get("/api/backup"); bk.at = Date.now(); } catch { bk.failAt = Date.now(); } finally { bk.loading = false; ctx.touch(); }
+}
+const bkSize = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+function bkRestoreDialog(ctx, label, send) {
+  const word = h("input", { class: "input ltr", required: true, autocomplete: "off", placeholder: "RESTORE" });
+  openDialog({ title: t("bk.rs.title"), sub: label, submitLabel: t("bk.rs.go"),
+    content: [h("p", { class: "sub" }, t("bk.rs.sub")), h("p", { class: "sub" }, t("bk.rs.warn")),
+      h("div", { class: "field" }, h("label", {}, t("bk.rs.type")), word)],
+    onSubmit: async () => {
+      if (word.value.trim() !== "RESTORE") throw new Error(t("bk.rs.type"));
+      await send();
+      toast(t("bk.rs.done")); setTimeout(() => location.reload(), 15000); return true;
+    } });
+}
+export function backupTab(ctx) {
+  if (Date.now() - bk.failAt > 10000) loadBk(ctx);
+  const d = bk.data;
+  if (!d) return h("div", { class: "skeleton", style: { height: "220px" } });
+  const run = (key, fn, ok) => async () => {
+    if (bk.busy) return; bk.busy = key; ctx.touch();
+    try { const r = await fn(); if (r && Array.isArray(r.backups)) { bk.data = r; bk.at = Date.now(); } if (ok) toast(ok); }
+    catch (e) { fail(e); } finally { bk.busy = ""; await loadBk(ctx, true); }
+  };
+  const save = (patch) => run("save", () => api.post("/api/backup/settings", patch))();
+  const download = async (res, fallback) => {
+    if (!res.ok) { let m = "HTTP " + res.status; try { m = (await res.json()).detail || m; } catch { /* keep */ } throw new Error(m); }
+    const name = (/filename="?([^";]+)"?/.exec(res.headers.get("content-disposition") || "") || [])[1] || fallback;
+    const a = h("a", { href: URL.createObjectURL(await res.blob()), download: name });
+    document.body.append(a); a.click(); a.remove();
+  };
+  const exportNow = run("export", async () => {
+    await download(await fetch("/api/backup/export", { method: "POST", headers: { "X-QM-CSRF": "1" }, credentials: "same-origin" }), "netrex-backup.tar.gz");
+  });
+  const fileIn = h("input", { type: "file", accept: ".gz,.tar.gz,application/gzip", hidden: true, onchange: (e) => {
+    const f = e.target.files[0]; e.target.value = "";
+    if (!f) return;
+    bkRestoreDialog(ctx, f.name, async () => {
+      const res = await fetch("/api/backup/restore", { method: "POST", body: f, credentials: "same-origin",
+        headers: { "X-QM-CSRF": "1", "X-Netrex-Confirm": "RESTORE", "Content-Type": "application/gzip" } });
+      if (!res.ok) { let m = "HTTP " + res.status; try { m = (await res.json()).detail || m; } catch { /* keep */ } throw new Error(m); }
+    });
+  } });
+  const when = (ts) => ts ? new Date(ts * 1000).toLocaleString() : t("bk.never");
+  const sel = (value, opts, fn, label) => h("select", { class: "select", "aria-label": label, disabled: !!bk.busy,
+    onchange: (e) => fn(+e.target.value) },
+    (opts.some(([v]) => v === value) ? opts : [[value, iso(value)], ...opts])
+      .map(([v, l]) => h("option", { value: String(v), selected: v === value }, l)));
+  return h("div", { class: "grid" },
+    h("section", { class: "card c12" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("bk.title")), h("span", { class: "sub" }, t("bk.d"))),
+        chip(d.enabled ? "ok" : "", d.enabled ? t("bk.auto") : t("upd.st.off"))),
+      h("p", { class: "note" }, t("bk.secret")),
+      h("div", { class: "row-sw", style: { padding: "12px 0" } },
+        h("div", {}, h("b", {}, t("bk.auto")), h("span", {}, t("bk.auto.d"))),
+        sw(!!d.enabled, t("bk.auto"), () => save({ enabled: !d.enabled }))),
+      h("div", { class: "toolbar", style: { "margin-top": "6px" } },
+        field(t("bk.every"), sel(d.interval_hours, [6, 12, 24, 168].map((v) => [v, t("bk.h" + v)]), (v) => save({ interval_hours: v }), t("bk.every"))),
+        field(t("bk.keep"), sel(d.keep, [3, 7, 14, 30].map((v) => [v, t("bk.keep.n").replace("{n}", iso(v))]), (v) => save({ keep: v }), t("bk.keep")))),
+      h("div", { class: "kv" },
+        h("div", {}, h("span", { class: "k" }, t("bk.last")), h("span", { class: "v" }, when(d.last_at))),
+        d.enabled ? h("div", {}, h("span", { class: "k" }, t("bk.next")), h("span", { class: "v" }, d.next_at ? when(d.next_at) : t("bk.never"))) : null),
+      d.last_error ? h("p", { class: "sub", style: { color: "var(--warn)", "margin-top": "10px" } }, t("bk.error") + ": " + d.last_error) : null,
+      h("div", { class: "fa", style: { "margin-top": "14px" } },
+        h("button", { type: "button", class: "btn primary", disabled: !!bk.busy, onclick: run("now", () => api.post("/api/backup/run"), t("bk.done")) }, t("bk.now")),
+        h("button", { type: "button", class: "btn ghost", disabled: !!bk.busy, onclick: exportNow }, t("bk.export")))),
+    h("section", { class: "card c12" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("bk.list")),
+        h("span", { class: "sub" }, bkSize(d.total_size || 0)))),
+      (d.backups || []).length ? h("div", { class: "kv" }, d.backups.map((b) => h("div", {},
+        h("span", { class: "k" }, new Date(b.created_at).toLocaleString(), " · ", t("bk.reason." + b.reason), " · ", bkSize(b.size)),
+        h("span", { class: "v" },
+          h("a", { class: "btn ghost sm", href: "/api/backup/download/" + encodeURIComponent(b.name), download: b.name }, t("bk.download")),
+          " ",
+          h("button", { type: "button", class: "btn danger sm", disabled: !!bk.busy,
+            onclick: () => bkRestoreDialog(ctx, new Date(b.created_at).toLocaleString(),
+              () => api.post("/api/backup/restore/" + encodeURIComponent(b.name), { confirm: "RESTORE" })) }, t("bk.restore"))))))
+        : h("div", { class: "empty" }, t("bk.none"))),
+    h("section", { class: "card c12" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("bk.import")), h("span", { class: "sub" }, t("bk.import.d")))),
+      fileIn,
+      h("div", { class: "fa" }, h("button", { type: "button", class: "btn ghost", disabled: !!bk.busy, onclick: () => fileIn.click() }, t("bk.choose")))));
+}
+
 /* ---------------- Logs ---------------- */
 const lg = { data: null, loading: false, level: "ALL", q: "", failAt: 0, timer: null, view: null, auto: true };
 // match the level column ("2026-10-24 17:10:49,044 WARNING quota.x: ..."), not any "error" word inside the message

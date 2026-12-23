@@ -588,6 +588,23 @@ class FactoryReset(BaseModel):
     confirm: str = Field(..., pattern="^RESET$")
 
 
+class BackupSettings(BaseModel):
+    """Scheduled-backup preferences (System > Backup). Partial save: only
+    the fields present change. Ranges keep a typo from scheduling a backup
+    every minute or keeping an unbounded history."""
+
+    enabled: Optional[bool] = None
+    interval_hours: Optional[int] = Field(None, ge=1, le=720)
+    keep: Optional[int] = Field(None, ge=1, le=30)
+
+
+class BackupRestore(BaseModel):
+    """Restore a listed backup (System > Backup). ``confirm`` must be the
+    word RESTORE so a stray request can never replace the box's state."""
+
+    confirm: str = Field(..., pattern="^RESTORE$")
+
+
 class DiskShareCreate(BaseModel):
     """Share storage on the home network (SMB).
 
