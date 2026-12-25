@@ -37,6 +37,7 @@ import re
 import shutil
 import shlex
 import signal
+import sys
 import socket
 import subprocess
 import tempfile
@@ -4485,7 +4486,13 @@ async def _prepare_migration(gateway: "Gateway", cfg: cfg_mod.Config, config_pat
 def main() -> None:
     args = _parse_args()
     resolved_config_path = cfg_mod.resolve_config_path(args.config)
-    cfg = cfg_mod.load_config(resolved_config_path)
+    try:
+        cfg = cfg_mod.load_config(resolved_config_path)
+    except FileNotFoundError as exc:
+        # A typo'd --config path is an operator mistake, not a crash: one line
+        # that says which path and what to do, not a traceback.
+        print(f"netrex: {exc}", file=sys.stderr)
+        raise SystemExit(2)
     if args.port is not None:
         cfg.web.port = args.port
     if args.debug:
