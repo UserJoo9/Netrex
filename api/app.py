@@ -3323,11 +3323,21 @@ def create_app(
             "Automatic cut-off of unmanaged devices " + ("enabled" if body.enabled else "disabled"), "info")
         return {"enabled": await service.block_unmanaged_enabled()}
 
-    def _rogue_target(body: RogueAction) -> tuple[str, str]:
-        """Validate the MAC + resolve the IP (body, else the live scan)."""
+    def _rogue_mac(body: RogueAction) -> str:
+        """Validate the MAC on its own, before anything else looks at the host.
+
+        The "already managed" answer must not depend on the host still being
+        in the live scan: adopting a host drops it from that list (see
+        ``_forget_rogue``), so a second Manage click used to fall through to
+        "its IPv4 address is unknown yet" (400) instead of "already managed".
+        """
         mac = body.mac.strip().lower()
         if not _MAC_RE_API.match(mac) or mac == GATEWAY_MAC:
             raise HTTPException(400, "invalid MAC address")
+        return mac
+
+    def _rogue_ip(body: RogueAction, mac: str) -> str:
+        """Resolve the host's IPv4 address: the body, else the live scan."""
         ip = body.ip.strip()
         if not ip:
             for r in holder.get().rogue:
@@ -3339,7 +3349,7 @@ def create_app(
                 raise ValueError
         except ValueError:
             raise HTTPException(400, "this device's IPv4 address is unknown yet - wait for the next scan") from None
-        return mac, ip
+        return ip
 
     def _forget_rogue(mac: str) -> None:
         """Drop a host from the unmanaged list the moment it is adopted.
@@ -3372,9 +3382,10 @@ def create_app(
         gives it an allowance) and keeps its static IP, so it is counted and
         controlled per person from now on.
         """
-        mac, ip = _rogue_target(body)
+        mac = _rogue_mac(body)
         if await database.get_device(mac=mac) is not None:
             raise HTTPException(409, "this device is already managed")
+        ip = _rogue_ip(body, mac)
         dev = await database.upsert_device(mac, body.name.strip(), _db.QUOTA_DISABLED, 0.0)
         await service.adopt_static_host(mac, ip)
         await database.upsert_lease(mac, ip, 24)
