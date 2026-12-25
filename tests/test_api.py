@@ -4103,7 +4103,6 @@ def test_guest_status_does_not_crash_for_a_known_device(tmp_path):
                                          "name": "Portal probe",
                                          "quota_mode": "fixed", "fixed_gb": 5})
         assert r.status_code == 201, r.text
-        user_id = r.json()["user_id"]
         # the lease is what the portal resolves a person by (dnsmasq owns this
         # table in production; here the test writes it the same shape)
         conn = sqlite3.connect(tmp_path / "gueststatus.db")

@@ -108,7 +108,7 @@ from quota.local_share import (
     detect_device_name,
     sanitize_filename,
 )
-from quota.service import GB, QuotaService, normalize_unit, unit_bytes
+from quota.service import QuotaService, unit_bytes
 from quota.vendor import vendor_for
 from quota.version import __version__
 from quota.vpn_manager import STATE_CONNECTED, VpnManager
