@@ -3968,3 +3968,39 @@ def test_user_shaping_priority_round_trip_and_validation(client):
                    json={"shaping_priority": "urgent"}).status_code == 422
     u = next(x for x in c.get("/api/users").json() if x["id"] == uid2)
     assert u["shaping_priority"] == "low"
+
+
+def test_wan_renew_save_is_visible_immediately(tmp_path):
+    """Reported on 0.6.7: turning the automatic-renewal toggle on and pressing
+    Save showed it off again, and changing the interval from 15 to 5 saved but
+    came back 15. The save was stored, but the WAN tab reads its values from
+    the maintenance snapshot, which is rebuilt only every 15 s — so the reload
+    right after saving re-read the pre-save values. Saving must publish the new
+    schedule into the live snapshot."""
+    database = _db.Database(tmp_path / "wan-renew-live.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    base = {"topology": "wan", "configured": "wan", "source": "dashboard",
+            "ppp0": "up", "ppp_ip": "1.2.3.4", "ppp_peer": "",
+            "renew_enabled": False, "renew_minutes": 15, "renew_last": ""}
+    holder.swap(EngineSnapshot(wan_status=base))
+    app = create_app(database, service, holder)
+    with TestClient(app) as c:
+        c.post("/api/login", json={"password": "admin"})
+        assert c.get("/api/wan").json()["renew_enabled"] is False
+
+        # the exact two reports: toggle on, and 15 -> 5
+        r = c.post("/api/wan/renew-config", json={"enabled": True, "minutes": 5})
+        assert r.status_code == 200, r.text
+        live = c.get("/api/wan").json()
+        assert live["renew_enabled"] is True, "the toggle must stay on after saving"
+        assert live["renew_minutes"] == 5, "the saved interval must survive the reload"
+        # the dashboard payload the UI reloads reads the same snapshot
+        assert c.get("/api/dashboard").json()["wan"]["renew_minutes"] == 5
+
+        # and turning it back off is visible just as fast
+        c.post("/api/wan/renew-config", json={"enabled": False, "minutes": 30})
+        live = c.get("/api/wan").json()
+        assert live["renew_enabled"] is False and live["renew_minutes"] == 30
+    _get_loop().run_until_complete(database.close())

@@ -2878,7 +2878,21 @@ def create_app(
         PPPoE re-dial and ``minutes`` is its interval (clamped to a 5-minute
         floor — every renewal drops internet briefly). Returns the stored
         config (``{enabled, minutes, last}``)."""
-        return await service.set_wan_renew_config(body.enabled, body.minutes)
+        result = await service.set_wan_renew_config(body.enabled, body.minutes)
+        # The WAN tab reads its toggle and interval out of the maintenance
+        # snapshot, which is rebuilt only every 15 s. Saving therefore looked
+        # undone: the control reloaded the pre-save values and snapped back
+        # (reported on 0.6.7 — "turn it on, save, and it is off again").
+        # Push the saved schedule into the live snapshot so the next read is
+        # already correct; the tick keeps it right from then on.
+        status = getattr(holder.get(), "wan_status", None)
+        if isinstance(status, dict) and status and (
+                status.get("topology") == "wan"
+                or status.get("configured") == "wan"):
+            status["renew_enabled"] = bool(result.get("enabled"))
+            status["renew_minutes"] = int(result.get("minutes") or 15)
+            status["renew_last"] = result.get("last") or ""
+        return result
 
     async def _is_wan_firewall_exposed() -> bool:
         if firewall is None:
