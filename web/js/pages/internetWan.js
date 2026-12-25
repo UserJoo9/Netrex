@@ -293,14 +293,17 @@ export default function wanCard(ctx) {
       h("p", { class: "sub" }, renewOk ? t("ln.info.auto") : t("ln.info.wanonly")),
       h("div", { class: "row-sw", style: { margin: "10px 0" } }, h("div", {}, h("b", {}, t("i.auto.on"))), sw(s.auto.enabled, t("i.auto.on"), () => { if (renewOk) { s.auto.enabled = !s.auto.enabled; ctx.touch(); } })),
       field(t("i.auto.min"), h("input", { class: "input", type: "number", min: "5", step: "1", disabled: !renewOk, value: String(s.auto.minutes), oninput: (e) => { s.auto.minutes = parseInt(e.target.value || "15", 10); ctx.touch(); } })),
-      h("div", { class: "fa", style: { "margin-top": "12px" } }, h("button", { type: "button", class: "btn primary sm", disabled: !renewOk || !autoDirty || s.busy, onclick: saveAuto }, t("i.save")))),
-    h("section", { class: "frame" }, h("h4", { class: "frame-t" }, t("i.rep")),
-      h("p", { class: "sub" }, t("i.rep.d")),
-      h("div", { class: "row-sw", style: { margin: "10px 0" } },
-        h("div", {}, h("b", {}, t("i.rep.on")), h("span", { class: "sub" }, t("i.rep.warn"))),
-        sw(!!rep.enabled, t("i.rep.on"), () => { if (renewOk) saveRep(!rep.enabled); })),
+      h("div", { class: "fa", style: { "margin-top": "12px" } }, h("button", { type: "button", class: "btn primary sm", disabled: !renewOk || !autoDirty || s.busy, onclick: saveAuto }, t("i.save"))),
+      // Second level of the same card: the reputation guard sits under the
+      // schedule it applies to, behind a divider so the two stay readable
+      // without spending another card's worth of screen.
+      h("div", { style: { "border-top": "1px solid var(--line)", margin: "16px 0 12px" } }),
+      h("div", { class: "row-sw" },
+        h("div", {}, h("b", {}, t("i.rep")), h("span", { class: "sub" }, t("i.rep.d"))),
+        sw(!!rep.enabled, t("i.rep"), () => { if (renewOk) saveRep(!rep.enabled); })),
+      h("p", { class: "sub", style: { "margin-top": "6px" } }, t("i.rep.warn")),
       h("p", { class: "sub" }, rep.searching ? t("i.rep.searching")
-        : rep.gave_up ? t("i.rep.gaveup").replace("{a}", String(rep.attempts || 0))
+        : rep.gave_up ? t("i.rep.gaveup").replace("{a}", String(rep.attempts || 0)).replace("{n}", String(rep.stored || 0))
         : t("i.rep.state").replace("{n}", String(rep.stored || 0)).replace("{a}", String(rep.attempts || 0)).replace("{ip}", rep.last_ip || "—")),
       h("div", { class: "fa", style: { "margin-top": "10px" } },
         h("button", { type: "button", class: "btn ghost sm", disabled: !rep.stored || s.busy, onclick: clearRep }, t("i.rep.clear"))))];
