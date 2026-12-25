@@ -59,7 +59,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          GuestUpdate, GuestVlanUpdate, GuestVoucherCreate, GuestVoucherRedeem,
                          GuestVoucherReveal,
                          UplinkFailoverUpdate,
-                         HistoryDelete, Ipv6ToggleRequest,
+                         HistoryDelete, Ipv6ToggleRequest, IpReputationConfig,
                          LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
                          NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, ProfileUpdate, RechargeCreate, SetupComplete,
@@ -2893,6 +2893,43 @@ def create_app(
             status["renew_minutes"] = int(result.get("minutes") or 15)
             status["renew_last"] = result.get("last") or ""
         return result
+
+    def _publish_ip_reputation(payload: dict[str, Any]) -> None:
+        """Make a just-saved switch visible without waiting for the next tick.
+
+        Same reason as the renew schedule above: the WAN tab reads this from
+        the maintenance snapshot.
+        """
+        status = getattr(holder.get(), "wan_status", None)
+        if isinstance(status, dict) and status and (
+                status.get("topology") == "wan"
+                or status.get("configured") == "wan"):
+            status["ip_reputation"] = dict(payload)
+
+    @app.post("/api/wan/ip-reputation", dependencies=[Depends(_require_auth)])
+    async def set_ip_reputation(body: IpReputationConfig) -> dict[str, Any]:
+        """Arm/disarm "avoid IP reputation": when on, a renewal keeps
+        re-dialling until the line lands on an address this box has never
+        held. The hunt is capped (each dial drops the internet), and at the
+        cap the working connection is kept rather than left offline."""
+        result = await service.set_ip_reputation_config(bool(body.enabled))
+        _publish_ip_reputation({**result, "attempts": 0, "last_ip": "",
+                                "fresh": False, "searching": False,
+                                "gave_up": False})
+        return result
+
+    @app.post("/api/wan/ip-reputation/clear",
+             dependencies=[Depends(_require_auth)])
+    async def clear_ip_reputation() -> dict[str, Any]:
+        """Wipe the stored addresses ("Clear stored base") so the comparison
+        starts from zero again — the escape hatch when a long history has made
+        the hunt slow."""
+        cleared = await service.clear_wan_ip_history()
+        rep = await service.get_ip_reputation_config()
+        _publish_ip_reputation({**rep, "attempts": 0, "last_ip": "",
+                                "fresh": False, "searching": False,
+                                "gave_up": False})
+        return {"cleared": cleared, **rep}
 
     async def _is_wan_firewall_exposed() -> bool:
         if firewall is None:

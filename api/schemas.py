@@ -1092,3 +1092,8 @@ class UpnpConfigUpdate(BaseModel):
 class UpnpRemove(BaseModel):
     proto: str = Field(..., pattern="^(TCP|UDP|tcp|udp)$")
     port: int = Field(..., ge=1, le=65535)
+
+
+class IpReputationConfig(BaseModel):
+    """Body of POST /api/wan/ip-reputation — the avoid-reputation switch."""
+    enabled: bool = False

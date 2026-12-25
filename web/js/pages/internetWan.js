@@ -253,6 +253,9 @@ export default function wanCard(ctx) {
     try { await fn(); if (ok) toast(ok); await ctx.refresh(); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } finally { s.busy = false; ctx.touch(); }
   };
   const renew = () => { if (s.armed !== "renew") { arm(ctx, "renew"); return; } s.armed = ""; return run(() => api.post("/api/wan/renew"), t("i.renewed"))(); };
+  const rep = w.ip_reputation || { enabled: false, stored: 0, attempts: 0, last_ip: "", searching: false, gave_up: false };
+  const saveRep = run(async (on) => { await api.post("/api/wan/ip-reputation", { enabled: on }); ctx.touch(); }, t("q.saved"));
+  const clearRep = run(async () => { await api.post("/api/wan/ip-reputation/clear", {}); ctx.touch(); }, t("i.rep.cleared"));
   const saveAuto = run(async () => { await api.post("/api/wan/renew-config", { enabled: s.auto.enabled, minutes: Math.max(5, s.auto.minutes || 15) }); s.auto = null; }, t("q.saved"));
 
   const working = s.applying || s.testing || (s.prog && !s.prog.done && !s.prog.fail);
@@ -290,7 +293,17 @@ export default function wanCard(ctx) {
       h("p", { class: "sub" }, renewOk ? t("ln.info.auto") : t("ln.info.wanonly")),
       h("div", { class: "row-sw", style: { margin: "10px 0" } }, h("div", {}, h("b", {}, t("i.auto.on"))), sw(s.auto.enabled, t("i.auto.on"), () => { if (renewOk) { s.auto.enabled = !s.auto.enabled; ctx.touch(); } })),
       field(t("i.auto.min"), h("input", { class: "input", type: "number", min: "5", step: "1", disabled: !renewOk, value: String(s.auto.minutes), oninput: (e) => { s.auto.minutes = parseInt(e.target.value || "15", 10); ctx.touch(); } })),
-      h("div", { class: "fa", style: { "margin-top": "12px" } }, h("button", { type: "button", class: "btn primary sm", disabled: !renewOk || !autoDirty || s.busy, onclick: saveAuto }, t("i.save"))))];
+      h("div", { class: "fa", style: { "margin-top": "12px" } }, h("button", { type: "button", class: "btn primary sm", disabled: !renewOk || !autoDirty || s.busy, onclick: saveAuto }, t("i.save")))),
+    h("section", { class: "frame" }, h("h4", { class: "frame-t" }, t("i.rep")),
+      h("p", { class: "sub" }, t("i.rep.d")),
+      h("div", { class: "row-sw", style: { margin: "10px 0" } },
+        h("div", {}, h("b", {}, t("i.rep.on")), h("span", { class: "sub" }, t("i.rep.warn"))),
+        sw(!!rep.enabled, t("i.rep.on"), () => { if (renewOk) saveRep(!rep.enabled); })),
+      h("p", { class: "sub" }, rep.searching ? t("i.rep.searching")
+        : rep.gave_up ? t("i.rep.gaveup").replace("{a}", String(rep.attempts || 0))
+        : t("i.rep.state").replace("{n}", String(rep.stored || 0)).replace("{a}", String(rep.attempts || 0)).replace("{ip}", rep.last_ip || "—")),
+      h("div", { class: "fa", style: { "margin-top": "10px" } },
+        h("button", { type: "button", class: "btn ghost sm", disabled: !rep.stored || s.busy, onclick: clearRep }, t("i.rep.clear"))))];
 
   return h("section", { class: "card c12" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("wan.title")), h("span", { class: "sub" }, t("wan.sub"))),

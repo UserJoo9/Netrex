@@ -1709,6 +1709,18 @@ class QuotaService:
     #: keeps a typo or a malicious edit from hammering the line. No upper
     #: bound: any longer interval is allowed.
     WAN_RENEW_MIN_MINUTES = 5
+    #: "Avoid IP reputation": when on, a renewal keeps re-dialling until the
+    #: line comes back on an address this box has never held, so a provider
+    #: that hands back a flagged address is not accepted silently.
+    WAN_AVOID_REP_KEY = "wan_ip_avoid_reputation"
+    WAN_IP_HISTORY_KEY = "wan_ip_history"
+    #: Hard cap on dials per renewal. Each dial drops the internet for a few
+    #: seconds, so an unbounded hunt for a fresh address could leave the box
+    #: offline for minutes; at the cap it keeps the working connection.
+    WAN_AVOID_MAX_ATTEMPTS = 6
+    #: The history is a bounded ring: enough to recognise a provider's reuse
+    #: pattern without growing the settings blob forever.
+    WAN_IP_HISTORY_MAX = 500
 
     async def get_uplink_config(self) -> dict[str, Any]:
         """Saved backup-uplink config, normalized (defaults if unset/invalid)."""
@@ -1942,6 +1954,57 @@ class QuotaService:
              if enabled else "disabled"),
             "warn" if enabled else "info")
         return await self.get_wan_renew_config()
+
+    async def get_wan_ip_history(self) -> list[str]:
+        """Every public address this box has held, oldest first."""
+        raw = await self.db.get_setting(self.WAN_IP_HISTORY_KEY, "")
+        try:
+            data = json.loads(raw) if raw else []
+        except ValueError:
+            return []
+        return [str(ip) for ip in data if str(ip).strip()] if isinstance(data, list) else []
+
+    async def remember_wan_ip(self, ip: str) -> bool:
+        """Record a public address. Returns True when it had never been seen.
+
+        An address already in the history is not duplicated (the provider
+        handing the same one back is exactly what the feature is watching for).
+        """
+        ip = str(ip or "").strip()
+        if not ip:
+            return False
+        history = await self.get_wan_ip_history()
+        if ip in history:
+            return False
+        history.append(ip)
+        if len(history) > self.WAN_IP_HISTORY_MAX:
+            history = history[-self.WAN_IP_HISTORY_MAX:]
+        await self.db.set_setting(self.WAN_IP_HISTORY_KEY, json.dumps(history))
+        return True
+
+    async def clear_wan_ip_history(self) -> int:
+        """Wipe the stored addresses ("Clear stored base"). Returns how many."""
+        count = len(await self.get_wan_ip_history())
+        await self.db.set_setting(self.WAN_IP_HISTORY_KEY, "[]")
+        return count
+
+    async def get_ip_reputation_config(self) -> dict[str, Any]:
+        """The avoid-reputation switch + how much history it is comparing to."""
+        enabled = (await self.db.get_setting(self.WAN_AVOID_REP_KEY, "0")) == "1"
+        return {"enabled": enabled,
+                "stored": len(await self.get_wan_ip_history()),
+                "max_attempts": self.WAN_AVOID_MAX_ATTEMPTS}
+
+    async def set_ip_reputation_config(self, enabled: bool) -> dict[str, Any]:
+        """Arm or disarm "avoid IP reputation". Only the switch is stored; the
+        next renewal (manual or scheduled) applies it."""
+        await self.db.set_setting(self.WAN_AVOID_REP_KEY, "1" if enabled else "0")
+        await self.db.add_event(
+            "WAN public-IP renewals will keep re-dialling until they land on an "
+            "address this box has never had" if enabled else
+            "WAN public-IP renewals accept the first address the provider "
+            "hands back", "warn" if enabled else "info")
+        return await self.get_ip_reputation_config()
 
     async def mark_wan_renew(self) -> None:
         """Record that a renewal just happened (manual or scheduled) so the

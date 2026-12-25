@@ -458,6 +458,7 @@ class Gateway:
         #: only caller and it is already serialized per-tick; the lock also
         #: guards a manual click landing mid-tick).
         self._renew_lock = asyncio.Lock()
+        self._last_ip_search: dict[str, object] = {}
         #: the last PPPoE restart result ({restarted, state, detail}); logged
         #: and exposed to tests (no API surface of its own — the auto-renew
         #: timestamp in the DB is what the WAN tab shows).
@@ -3837,17 +3838,127 @@ class Gateway:
         ``systemctl`` calls off the event loop; never raises (the injectable
         restarter degrades to ``restarted=False`` with an honest detail).
         """
+        try:
+            rep = await self.service.get_ip_reputation_config()
+        except Exception:  # noqa: BLE001 — the switch must never block a renew
+            log.exception("wan renew: failed to read the reputation setting")
+            rep = {}
+        avoid = bool(rep.get("enabled"))
+        cap = max(1, min(int(rep.get("max_attempts") or 6), 20))
+        #: A dial is not instant (the unit stops, settles and re-dials), so the
+        #: hunt is bounded by wall-clock as well as by dial count: the box must
+        #: never spend more than this without a working line.
+        budget_s = 180.0
+        hunt_deadline = time.monotonic() + budget_s
         async with self._renew_lock, self._lan_lock:
             # _lan_lock is the topology apply lock (and the PPPoE test's): a
             # renew must not tear the dial down while a switch or a test runs.
             result = await asyncio.to_thread(self._pppoe_restart)
+            attempts = 1
+            # Only wait for the new session when the address actually matters
+            # (the avoid-reputation hunt); otherwise a single quick read keeps
+            # a plain renewal as fast as it always was.
+            ip = await self._wait_for_ppp_ip(8.0 if avoid else 0.0)
+            fresh = False
+            try:
+                fresh = await self.service.remember_wan_ip(ip)
+            except Exception:  # noqa: BLE001 — history is a convenience
+                log.exception("wan renew: could not record the public address")
+            if avoid and ip and not fresh:
+                # "Avoid IP reputation": the provider handed back an address
+                # this box has held before, so dial again — bounded, because
+                # every dial drops the internet and the box must not be left
+                # offline hunting for a fresh address.
+                self._last_ip_search = {"attempts": attempts, "last_ip": ip,
+                                        "fresh": False, "searching": True,
+                                        "gave_up": False}
+                await self._publish_ip_search()
+                log.info("wan renew: %s was seen before — re-dialling (cap %d)",
+                         ip, cap)
+                while attempts < cap and time.monotonic() < hunt_deadline:
+                    result = await asyncio.to_thread(self._pppoe_restart)
+                    attempts += 1
+                    ip = await self._wait_for_ppp_ip(8.0)
+                    if not ip:
+                        # no link at all: stop instead of hammering a dead dial
+                        break
+                    try:
+                        fresh = await self.service.remember_wan_ip(ip)
+                    except Exception:  # noqa: BLE001
+                        fresh = False
+                    self._last_ip_search = {"attempts": attempts, "last_ip": ip,
+                                            "fresh": fresh, "searching": True,
+                                            "gave_up": False}
+                    await self._publish_ip_search()
+                    if fresh:
+                        break
+                if not fresh:
+                    # Cap reached (or the line stopped answering): keep the
+                    # working connection rather than re-dialling forever.
+                    log.warning(
+                        "wan renew: gave up after %d dial(s); keeping %s — "
+                        "internet stays up", attempts, ip or "the current line")
+                    _ = hunt_deadline  # bounded by dial count and by wall clock
+                    try:
+                        await self.service.db.add_event(
+                            "Avoid-IP-reputation: no unseen address after "
+                            f"{attempts} dial(s) — kept the current line", "warn")
+                    except Exception:  # noqa: BLE001
+                        log.exception("wan renew: failed to record the give-up")
+            self._last_ip_search = {"attempts": attempts, "last_ip": ip,
+                                    "fresh": bool(fresh), "searching": False,
+                                    "gave_up": bool(avoid and ip and not fresh)}
+            await self._publish_ip_search()
             try:
                 await self.service.mark_wan_renew()
             except Exception:  # noqa: BLE001
                 log.exception("wan renew: failed to record renewal time")
             self._last_wan_renew = dict(result)
+            self._last_wan_renew["ip"] = ip
+            self._last_wan_renew["attempts"] = attempts
             log.info("wan renew: %s", result)
-            return result
+            return self._last_wan_renew
+
+    async def _publish_ip_search(self) -> None:
+        """Push the hunt's state into the live WAN snapshot.
+
+        The WAN tab reads ``ip_reputation`` from the maintenance snapshot (the
+        same place the renew schedule lives), so without this the "searching /
+        attempts / gave up" line — and the stored-address count — would only
+        appear on the next tick, after the hunt it describes has finished.
+        """
+        try:
+            status = self.holder.get().wan_status
+        except Exception:  # noqa: BLE001 — cosmetic, never fail a renewal
+            return
+        if not isinstance(status, dict) or not status:
+            return
+        rep = dict(status.get("ip_reputation") or {})
+        try:
+            rep.update(await self.service.get_ip_reputation_config())
+        except Exception:  # noqa: BLE001
+            log.debug("wan renew: could not refresh the stored count", exc_info=True)
+        rep.update(self._last_ip_search)
+        status["ip_reputation"] = rep
+
+    async def _wait_for_ppp_ip(self, timeout_s: float = 8.0) -> str:
+        """The address ppp0 came back on, or "" if the link did not return.
+
+        A re-dial is asynchronous: the unit restarts and ppp0 is up a few
+        seconds later. Polls briefly so the caller can compare addresses
+        instead of reading the old session's.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            try:
+                link = await asyncio.to_thread(detect_ppp, "ppp0")
+            except Exception:  # noqa: BLE001 — a probe failure is "not yet"
+                link = {}
+            if str(link.get("state") or "") == "up" and str(link.get("local") or ""):
+                return str(link["local"])
+            if time.monotonic() >= deadline:
+                return ""
+            await asyncio.sleep(0.5)
 
     async def _wan_ip_renew_tick(self) -> None:
         """Run the WAN auto-renew schedule once per maintenance tick.
@@ -4106,10 +4217,26 @@ class Gateway:
             out["renew_enabled"] = renew["enabled"]
             out["renew_minutes"] = renew["minutes"]
             out["renew_last"] = renew["last"]
+            try:
+                rep = await self.service.get_ip_reputation_config()
+            except Exception:  # noqa: BLE001 — the tab must still render
+                rep = {"enabled": False, "stored": 0, "max_attempts": 6}
+            out["ip_reputation"] = {
+                **rep,
+                "attempts": int(self._last_ip_search.get("attempts") or 0),
+                "last_ip": str(self._last_ip_search.get("last_ip") or ""),
+                "fresh": bool(self._last_ip_search.get("fresh")),
+                "searching": bool(self._last_ip_search.get("searching")),
+                "gave_up": bool(self._last_ip_search.get("gave_up")),
+            }
         else:
             out["renew_enabled"] = False
             out["renew_minutes"] = 15
             out["renew_last"] = ""
+            out["ip_reputation"] = {"enabled": False, "stored": 0,
+                                    "max_attempts": 6, "attempts": 0,
+                                    "last_ip": "", "fresh": False,
+                                    "searching": False, "gave_up": False}
         if effective == "wan":
             # detect_ppp runs `ip` subprocesses — off the event loop.
             ppp = await asyncio.to_thread(detect_ppp, "ppp0")
