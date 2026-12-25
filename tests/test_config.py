@@ -328,3 +328,23 @@ def test_resolve_config_path_and_directory_mounts():
         with pytest.raises(FileNotFoundError):
             cfg_mod.load_config(empty_dir)
 
+
+
+def test_missing_config_path_fails_with_one_line_not_a_traceback(tmp_path):
+    """`run.py --config <typo>` must say what is wrong, not dump a traceback.
+
+    REGRESSION (found by the coverage sweep): a missing config file raised
+    FileNotFoundError straight out of main(), so the operator got a Python
+    traceback instead of the one line the error message already contains.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    missing = tmp_path / "nope.yaml"
+    proc = subprocess.run([sys.executable, str(root / "run.py"),
+                           "--config", str(missing)],
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 2, proc.stderr
+    assert "config file not found" in proc.stderr
+    assert "Traceback" not in proc.stderr

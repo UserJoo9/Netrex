@@ -156,6 +156,13 @@ export function updatesTab(ctx) {
   const res = updateResult(u);
   const resBox = res ? h("div", { class: "banner " + res.kind, role: "status" }, h("b", {}, t("upd.res.title") + " "), res.text, res.extra ? h("div", {}, res.extra) : null,
     !res.acked && res.kind !== "info" ? h("div", { class: "fa", style: { "margin-top": "8px" } }, h("button", { type: "button", class: "btn sm", onclick: run("ack", () => api.post("/api/updates/ack")) }, t("upd.res.dismiss"))) : null) : null;
+  // The last install attempt stays on the card (when, which version, how it
+  // ended, and why) — an auto-install that keeps failing must say so here,
+  // not only in the system log.
+  const att = u.last_attempt;
+  const attText = att ? `${new Date(att.at).toLocaleString()} · v${att.version} · ${t(att.result === "success" ? "upd.attempt.ok" : "upd.attempt.failed")}${att.trigger ? " · " + t("upd.attempt." + att.trigger) : ""}` : t("upd.attempt.none");
+  const attBox = att && att.result === "failure" && att.reason
+    ? h("p", { class: "sub", role: "alert", style: { color: "var(--warn)", "margin-top": "10px" } }, h("b", {}, t("upd.attempt.reason") + " "), h("span", { dir: "auto" }, att.reason)) : null;
   const row = (title, sub, on, fn) => h("div", { class: "row-sw", style: { padding: "12px 0" } }, h("div", {}, h("b", {}, title), h("span", {}, sub)), sw(on, title, fn));
   return h("div", { class: "grid" },
     h("section", { class: "card c12" },
@@ -163,7 +170,9 @@ export function updatesTab(ctx) {
       h("div", { class: "kv" },
         h("div", {}, h("span", { class: "k" }, t("upd.current")), h("span", { class: "v mono" }, u.current_version ? "v" + u.current_version : "—")),
         h("div", {}, h("span", { class: "k" }, t("upd.latest")), h("span", { class: "v mono" }, off ? "—" : u.latest_version ? "v" + u.latest_version : u.checking ? t("upd.st.checking") : "—")),
-        h("div", {}, h("span", { class: "k" }, t("upd.checked")), h("span", { class: "v" }, off || !u.checked_at ? (off ? "—" : t("upd.never")) : new Date(u.checked_at).toLocaleString()))),
+        h("div", {}, h("span", { class: "k" }, t("upd.checked")), h("span", { class: "v" }, off || !u.checked_at ? (off ? "—" : t("upd.never")) : new Date(u.checked_at).toLocaleString())),
+        h("div", {}, h("span", { class: "k" }, t("upd.attempt")), h("span", { class: "v" }, attText))),
+      attBox,
       resBox,
       u.error && !off ? h("p", { class: "sub", style: { color: "var(--warn)", "margin-top": "10px" } }, /403|forbidden/i.test(u.error) ? t("upd.err.403") : /timeout|timed ?out|urlopen|resolution|unreachable|refused/i.test(u.error) ? t("upd.err.net") : u.error) : null,
       h("div", { class: "fa", style: { "margin-top": "14px" } },
@@ -179,28 +188,182 @@ export function updatesTab(ctx) {
       h("div", { style: { "border-top": "1px solid var(--line)" } }, row(t("upd.auto"), t("upd.auto.d"), !!u.auto_install, run("auto", () => api.post("/api/updates", { auto_install: !u.auto_install }))))));
 }
 
+/* ---------------- Backup & restore ---------------- */
+const bk = { data: null, loading: false, at: 0, failAt: 0, busy: "" };
+async function loadBk(ctx, force) {
+  if (bk.loading || (!force && bk.data && Date.now() - bk.at < 20000)) return;
+  bk.loading = true;
+  try { bk.data = await api.get("/api/backup"); bk.at = Date.now(); } catch { bk.failAt = Date.now(); } finally { bk.loading = false; ctx.touch(); }
+}
+const bkSize = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+function bkRestoreDialog(ctx, label, send) {
+  const word = h("input", { class: "input ltr", required: true, autocomplete: "off", placeholder: "RESTORE" });
+  openDialog({ title: t("bk.rs.title"), sub: label, submitLabel: t("bk.rs.go"),
+    content: [h("p", { class: "sub" }, t("bk.rs.sub")), h("p", { class: "sub" }, t("bk.rs.warn")),
+      h("div", { class: "field" }, h("label", {}, t("bk.rs.type")), word)],
+    onSubmit: async () => {
+      if (word.value.trim() !== "RESTORE") throw new Error(t("bk.rs.type"));
+      await send();
+      toast(t("bk.rs.done")); setTimeout(() => location.reload(), 15000); return true;
+    } });
+}
+export function backupTab(ctx) {
+  if (Date.now() - bk.failAt > 10000) loadBk(ctx);
+  const d = bk.data;
+  if (!d) return h("div", { class: "skeleton", style: { height: "220px" } });
+  const run = (key, fn, ok) => async () => {
+    if (bk.busy) return; bk.busy = key; ctx.touch();
+    try { const r = await fn(); if (r && Array.isArray(r.backups)) { bk.data = r; bk.at = Date.now(); } if (ok) toast(ok); }
+    catch (e) { fail(e); } finally { bk.busy = ""; await loadBk(ctx, true); }
+  };
+  const save = (patch) => run("save", () => api.post("/api/backup/settings", patch))();
+  const download = async (res, fallback) => {
+    if (!res.ok) { let m = "HTTP " + res.status; try { m = (await res.json()).detail || m; } catch { /* keep */ } throw new Error(m); }
+    const name = (/filename="?([^";]+)"?/.exec(res.headers.get("content-disposition") || "") || [])[1] || fallback;
+    const a = h("a", { href: URL.createObjectURL(await res.blob()), download: name });
+    document.body.append(a); a.click(); a.remove();
+  };
+  const exportNow = run("export", async () => {
+    await download(await fetch("/api/backup/export", { method: "POST", headers: { "X-QM-CSRF": "1" }, credentials: "same-origin" }), "netrex-backup.tar.gz");
+  });
+  const fileIn = h("input", { type: "file", accept: ".gz,.tar.gz,application/gzip", hidden: true, onchange: (e) => {
+    const f = e.target.files[0]; e.target.value = "";
+    if (!f) return;
+    bkRestoreDialog(ctx, f.name, async () => {
+      const res = await fetch("/api/backup/restore", { method: "POST", body: f, credentials: "same-origin",
+        headers: { "X-QM-CSRF": "1", "X-Netrex-Confirm": "RESTORE", "Content-Type": "application/gzip" } });
+      if (!res.ok) { let m = "HTTP " + res.status; try { m = (await res.json()).detail || m; } catch { /* keep */ } throw new Error(m); }
+    });
+  } });
+  const when = (ts) => ts ? new Date(ts * 1000).toLocaleString() : t("bk.never");
+  const sel = (value, opts, fn, label) => h("select", { class: "select", "aria-label": label, disabled: !!bk.busy,
+    onchange: (e) => fn(+e.target.value) },
+    (opts.some(([v]) => v === value) ? opts : [[value, iso(value)], ...opts])
+      .map(([v, l]) => h("option", { value: String(v), selected: v === value }, l)));
+  return h("div", { class: "grid" },
+    h("section", { class: "card c12" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("bk.title")), h("span", { class: "sub" }, t("bk.d"))),
+        chip(d.enabled ? "ok" : "", d.enabled ? t("bk.auto") : t("upd.st.off"))),
+      h("p", { class: "note" }, t("bk.secret")),
+      h("div", { class: "row-sw", style: { padding: "12px 0" } },
+        h("div", {}, h("b", {}, t("bk.auto")), h("span", {}, t("bk.auto.d"))),
+        sw(!!d.enabled, t("bk.auto"), () => save({ enabled: !d.enabled }))),
+      h("div", { class: "toolbar", style: { "margin-top": "6px" } },
+        field(t("bk.every"), sel(d.interval_hours, [6, 12, 24, 168].map((v) => [v, t("bk.h" + v)]), (v) => save({ interval_hours: v }), t("bk.every"))),
+        field(t("bk.keep"), sel(d.keep, [3, 7, 14, 30].map((v) => [v, t("bk.keep.n").replace("{n}", iso(v))]), (v) => save({ keep: v }), t("bk.keep")))),
+      h("div", { class: "kv" },
+        h("div", {}, h("span", { class: "k" }, t("bk.last")), h("span", { class: "v" }, when(d.last_at))),
+        d.enabled ? h("div", {}, h("span", { class: "k" }, t("bk.next")), h("span", { class: "v" }, d.next_at ? when(d.next_at) : t("bk.never"))) : null),
+      d.last_error ? h("p", { class: "sub", style: { color: "var(--warn)", "margin-top": "10px" } }, t("bk.error") + ": " + d.last_error) : null,
+      h("div", { class: "fa", style: { "margin-top": "14px" } },
+        h("button", { type: "button", class: "btn primary", disabled: !!bk.busy, onclick: run("now", () => api.post("/api/backup/run"), t("bk.done")) }, t("bk.now")),
+        h("button", { type: "button", class: "btn ghost", disabled: !!bk.busy, onclick: exportNow }, t("bk.export")))),
+    h("section", { class: "card c12" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("bk.list")),
+        h("span", { class: "sub" }, bkSize(d.total_size || 0)))),
+      (d.backups || []).length ? h("div", { class: "kv" }, d.backups.map((b) => h("div", {},
+        h("span", { class: "k" }, new Date(b.created_at).toLocaleString(), " · ", t("bk.reason." + b.reason), " · ", bkSize(b.size)),
+        h("span", { class: "v" },
+          h("a", { class: "btn ghost sm", href: "/api/backup/download/" + encodeURIComponent(b.name), download: b.name }, t("bk.download")),
+          " ",
+          h("button", { type: "button", class: "btn danger sm", disabled: !!bk.busy,
+            onclick: () => bkRestoreDialog(ctx, new Date(b.created_at).toLocaleString(),
+              () => api.post("/api/backup/restore/" + encodeURIComponent(b.name), { confirm: "RESTORE" })) }, t("bk.restore"))))))
+        : h("div", { class: "empty" }, t("bk.none"))),
+    h("section", { class: "card c12" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("bk.import")), h("span", { class: "sub" }, t("bk.import.d")))),
+      fileIn,
+      h("div", { class: "fa" }, h("button", { type: "button", class: "btn ghost", disabled: !!bk.busy, onclick: () => fileIn.click() }, t("bk.choose")))));
+}
+
 /* ---------------- Logs ---------------- */
-const lg = { data: null, loading: false, level: "ALL", q: "", failAt: 0 };
+/* Audit activity: sign-ins, firewall actions and security-setting changes
+   merged server-side (/api/audit) — one list instead of the old split
+   between Account counters and an empty-after-restart firewall log. */
+const au = { data: null, loading: false, cat: "all", q: "", failAt: 0 };
+async function loadAudit(ctx) {
+  if (au.loading) return; au.loading = true;
+  try { au.data = await api.get(`/api/audit?limit=200&category=${au.cat}`); } catch (e) { au.failAt = Date.now(); au.err = e.message; } finally { au.loading = false; ctx.touch(); }
+}
+function auditCard(ctx) {
+  if (!au.data && Date.now() - au.failAt > 10000) loadAudit(ctx);
+  const kind = (e) => e.level === "error" ? "danger" : e.level === "warn" ? "warn" : "";
+  const row = (e) => h("div", { class: "crow", style: { "grid-template-columns": "76px 1fr" } },
+    chip(kind(e), t("audit." + e.category)),
+    h("div", { class: "c-name", style: { "white-space": "normal" } }, e.message,
+      h("span", { class: "mono" }, `${new Date(e.ts * 1000).toLocaleString()} · ${e.level || ""}`)));
+  const shown = () => (au.data?.entries || []).filter((e) => !au.q || e.message.toLowerCase().includes(au.q.toLowerCase()));
+  const body = h("div", { class: "live-body", style: { height: "300px" } });
+  const paint = () => { const rows = shown().map(row); body.replaceChildren(...(rows.length ? rows : [h("div", { class: "empty" }, t("audit.none"))])); };
+  paint();
+  // Search repaints only the list (like the system-log search) so the
+  // input keeps focus while typing.
+  const search = h("input", { type: "search", class: "input", placeholder: t("audit.search"), value: au.q, "aria-label": t("audit.search"),
+    oninput: (e) => { au.q = e.target.value; paint(); } });
+  return h("section", { class: "card", style: { "margin-bottom": "16px" } },
+    h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("audit.title")), h("span", { class: "sub" }, t("audit.title.d")))),
+    h("div", { class: "toolbar", style: { "margin-bottom": "12px" } },
+      h("div", { class: "seg", role: "group" }, ["all", "login", "firewall", "settings"].map((cat) =>
+        h("button", { type: "button", class: au.cat === cat ? "on" : "", "aria-pressed": String(au.cat === cat),
+          onclick: () => { au.cat = cat; au.data = null; loadAudit(ctx); ctx.touch(); } }, t("audit." + cat)))),
+      h("label", { class: "search", style: { flex: "1", "min-width": "180px" } }, icon("search", 18), search),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => loadAudit(ctx) }, au.loading ? t("logs.loading") : t("logs.refresh"))),
+    au.err && !au.data ? h("div", { class: "empty" }, au.err) : body);
+}
+const lg = { data: null, loading: false, level: "ALL", q: "", failAt: 0, timer: null, view: null, auto: true };
 // match the level column ("2026-10-24 17:10:49,044 WARNING quota.x: ..."), not any "error" word inside the message
 const lvlOk = (l) => { if (lg.level === "ALL") return true; const m = /^\S+\s+\S+\s+([A-Z]+)\b/.exec(l); return m ? m[1] === lg.level : l.toUpperCase().includes(lg.level); };
 async function loadLogs(ctx) {
   if (lg.loading) return; lg.loading = true;
-  try { lg.data = await api.get("/api/logs?limit=600"); } catch (e) { lg.failAt = Date.now(); lg.err = e.message; } finally { lg.loading = false; ctx.touch(); }
+  // Lines are newest-first: new lines land on TOP. Remember where the
+  // reader is so a refresh keeps the same lines in view instead of
+  // shoving them down; a reader parked at the top follows the newest.
+  const old = lg.view && document.contains(lg.view) ? lg.view : null;
+  const top = old ? old.scrollTop : 0, height = old ? old.scrollHeight : 0;
+  const before = lg.data ? (lg.data.lines || []).join("\n") : null;
+  const prevErr = lg.err || "";
+  try { lg.data = await api.get("/api/logs?limit=600"); lg.err = ""; } catch (e) { lg.failAt = Date.now(); lg.err = e.message; } finally {
+    lg.loading = false;
+    const after = lg.data ? (lg.data.lines || []).join("\n") : null;
+    if (after !== before || (lg.err || "") !== prevErr) {
+      ctx.touch();
+      if (old && top > 24) requestAnimationFrame(() => {
+        if (lg.view && document.contains(lg.view)) lg.view.scrollTop = top + Math.max(0, lg.view.scrollHeight - height);
+      });
+    }
+  }
+}
+// Auto-refresh while the logs tab is on screen; pauses in a hidden
+// browser tab and stops when another page/tab replaces the log view
+// (the next visit to the tab starts it again from logsTab).
+function pollLogs(ctx) {
+  if (lg.timer) return;
+  lg.timer = setInterval(() => {
+    if (!String(location.hash).startsWith("#/system") || !(lg.view && document.contains(lg.view))) {
+      clearInterval(lg.timer); lg.timer = null; return;
+    }
+    if (document.hidden || !lg.auto) return;
+    loadLogs(ctx);
+  }, 5000);
 }
 export function logsTab(ctx) {
   if (!lg.data && Date.now() - lg.failAt > 10000) loadLogs(ctx);
+  pollLogs(ctx);
   const lines = (lg.data?.lines || []).filter((l) => lvlOk(l) && (!lg.q || l.toLowerCase().includes(lg.q.toLowerCase())));
   const view = h("pre", { class: "logs ltr" }, lines.length ? lines.join("\n") : t("logs.none"));
+  lg.view = view;
   const exportLogs = () => { const a = h("a", { href: URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/plain" })), download: `quota-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt` }); document.body.append(a); a.click(); a.remove(); };
   const search = h("input", { type: "search", class: "input", placeholder: t("logs.search"), value: lg.q, "aria-label": t("logs.search"), oninput: (e) => { lg.q = e.target.value; const l2 = (lg.data?.lines || []).filter((l) => lvlOk(l) && (!lg.q || l.toLowerCase().includes(lg.q.toLowerCase()))); view.textContent = l2.length ? l2.join("\n") : t("logs.none"); } });
-  return h("section", { class: "card" },
+  return h("div", {}, auditCard(ctx),
+   h("section", { class: "card" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("logs.title")), h("span", { class: "sub" }, lg.data ? `${lines.length} / ${lg.data.total}${lg.data.truncated ? " · " + t("logs.trunc") : ""}` : t("logs.title.d")))),
     h("div", { class: "toolbar", style: { "margin-bottom": "12px" } },
       h("div", { class: "seg", role: "group" }, ["ALL", "INFO", "WARNING", "ERROR"].map((l) => h("button", { type: "button", class: lg.level === l ? "on" : "", "aria-pressed": String(lg.level === l), onclick: () => { lg.level = l; ctx.touch(); } }, l))),
       h("label", { class: "search", style: { flex: "1", "min-width": "180px" } }, icon("search", 18), search),
+      h("button", { type: "button", class: "btn ghost sm" + (lg.auto ? " on" : ""), "aria-pressed": String(lg.auto), title: t("logs.auto.d"), onclick: () => { lg.auto = !lg.auto; if (lg.auto) loadLogs(ctx); ctx.touch(); } }, t("logs.auto")),
       h("button", { type: "button", class: "btn ghost sm", onclick: () => loadLogs(ctx) }, lg.loading ? t("logs.loading") : t("logs.refresh")),
       h("button", { type: "button", class: "btn primary sm", onclick: exportLogs }, t("logs.export"))),
-    lg.err && !lg.data ? h("div", { class: "empty" }, lg.err) : view);
+    lg.err && !lg.data ? h("div", { class: "empty" }, lg.err) : view));
 }
 
 /* ---------------- Power: turn the whole gateway off ---------------- */

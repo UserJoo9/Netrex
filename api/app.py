@@ -22,8 +22,10 @@ import re
 import secrets
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.parse
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -42,7 +44,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from contextlib import asynccontextmanager
 
 from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
-                         DeviceUpdate, DnsImportRequest, DnsPresetEnable,
+                         DeviceUpdate, DnsImportRequest, DnsPresetEnable, DnsRuleGroup,
+                         DnsRuleGroupUpdate,
                          DnsQuickRule,
                          DailyPreview, DailyToggle, RogueAction,
                          DnsServerUpdate, DomainRuleCreate, DomainRuleUpdate,
@@ -50,9 +53,13 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          FirewallGeoUpdate, FirewallUnbanRequest,
                          UpnpConfigUpdate, UpnpRemove,
                          DnsModeUpdate, AlertConfigUpdate, AlertTestRequest,
+                         IdentitySettingsUpdate, DeviceMergeRequest,
+                         DeviceArchiveRequest,
+                         DhcpPoolUpdate,
                          GuestUpdate, GuestVlanUpdate, GuestVoucherCreate, GuestVoucherRedeem,
+                         GuestVoucherReveal,
                          UplinkFailoverUpdate,
-                         HistoryDelete,
+                         HistoryDelete, Ipv6ToggleRequest, IpReputationConfig,
                          LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
                          NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, ProfileUpdate, RechargeCreate, SetupComplete,
@@ -62,7 +69,9 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          VpnConnectRequest, VpnNodeCreate, VpnNodeUpdate,
                          VpnRoutingUpdateRequest, VpnSettingsUpdate,
                          DiskShareAccess, DiskShareCreate, FactoryReset, GatewayOff, SystemRestart,
+                         BackupRestore, BackupSettings,
                          ScheduleBody, SchedulePause, ScheduleSites,
+                         ClockClientTime,
                          WanRenewConfig, WanTest, WanUpdate,
                          TailscaleDisconnect)
 from api import waf as _waf
@@ -71,6 +80,7 @@ _MAC_RE_API = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 from core import passwords as _passwords
 from core import timeutil
 from core.config import WafConfig, WebConfig, atomic_write_text
+from quota import audit as _audit
 from quota import daily_plan as _dp
 from quota import db as _db
 from quota import dns_rules as _dns_rules
@@ -80,12 +90,14 @@ from quota.guest_state import is_pending_guest
 from quota.service_name import service_name
 from quota.guest_vouchers import VoucherAttemptLimiter, generate_voucher_code
 from quota import totp as _totp
+from quota.clock_check import ClockMonitor
 try:  # Optional for existing installations that have not installed the new dependency.
     from quota import passkeys as _passkeys
 except ImportError:
     _passkeys = None  # type: ignore[assignment]
 from quota.tailscale import TailscaleManager
 from quota.engine import GATEWAY_MAC, EngineSnapshot, SnapshotHolder
+from quota.display import build_counts, is_gateway_mac, shaping_display
 from quota.history_analytics import get_history_analytics, get_live_traffic_analytics
 from quota.local_share import (
     MAX_LIVE_DIRECT_BYTES,
@@ -96,7 +108,7 @@ from quota.local_share import (
     detect_device_name,
     sanitize_filename,
 )
-from quota.service import GB, QuotaService
+from quota.service import GB, QuotaService, normalize_unit, unit_bytes
 from quota.vendor import vendor_for
 from quota.version import __version__
 from quota.vpn_manager import STATE_CONNECTED, VpnManager
@@ -109,24 +121,19 @@ COOKIE_NAME = "qmsession"
 SESSION_TTL_SEC = 60 * 60 * 24 * 7  # 7 days
 
 
-def _normalize_domains(raw_domains: set[str]) -> tuple[list[str], int]:
-    """Run quota.dns_rules.normalize_pattern over a whole domain set,
-    dropping anything unenforceable rather than failing the batch.
+def _normalize_domains(raw_domains: set[str]
+                       ) -> tuple[list[str], list[dict[str, str]]]:
+    """Split a whole parsed domain set into (accepted, rejected) — see
+    quota.dns_rules.partition_domains. Anything unenforceable (including
+    IP literals where a domain belongs) is rejected by name rather than
+    failing the batch.
 
     Pulled out to module level (not a route-local closure) so it can be
     handed to ``asyncio.to_thread`` — a large preset/import (the
     ads-tracking preset alone is 100k+ domains) is real CPU work worth
     moving off the event loop, not just the network fetch that precedes it.
-    Returns (normalized_domains, skipped_count).
     """
-    domains: list[str] = []
-    skipped = 0
-    for raw in raw_domains:
-        try:
-            domains.append(_dns_rules.normalize_pattern(raw))
-        except ValueError:
-            skipped += 1
-    return domains, skipped
+    return _dns_rules.partition_domains(raw_domains)
 
 
 def _read_log_tail(path: str | Path | None, limit: int = 300) -> dict[str, Any]:
@@ -235,10 +242,14 @@ class _LoginLimiter:
         # window roll: forget an old locked entry so a stale key unblocks
         return 0.0
 
-    def fail(self, key: str, now: float | None = None) -> None:
+    def fail(self, key: str, now: float | None = None) -> bool:
+        """Record one failure. Returns True exactly once per lockout: on the
+        failure that arms it (per-key or the global breaker), so the caller
+        can write ONE audit row instead of one per throttled retry."""
         now = now if now is not None else time.monotonic()
         fails = self._fails.get(key, 0) + 1
         self._fails[key] = fails
+        armed = fails == self._lockout_attempts + 1
         # No delay for the first LOGIN_FREE_FAILURES failures (typo-friendly);
         # the failure that CROSSES the free tier arms the first backoff step,
         # so the NEXT attempt is the first one throttled.
@@ -253,7 +264,10 @@ class _LoginLimiter:
                               if now - t <= LOGIN_GLOBAL_WINDOW_SEC]
         self._global_fails.append(now)
         if len(self._global_fails) >= LOGIN_GLOBAL_MAX_FAILURES:
+            if len(self._global_fails) == LOGIN_GLOBAL_MAX_FAILURES:
+                armed = True
             self._global_next_allowed = now + self._lockout_sec
+        return armed
 
     def success(self, key: str) -> None:
         self._fails.pop(key, None)
@@ -263,6 +277,27 @@ class _LoginLimiter:
 async def _record_failed_login(database: _db.Database, host: str) -> None:
     """One audit row per failed attempt (drives the dashboard alerting banner)."""
     await database.add_event(f"Failed login attempt from {host}", "warn")
+
+
+async def _record_login_lockout(database: _db.Database, host: str) -> None:
+    """One audit row when a lockout arms (not per throttled retry)."""
+    await database.add_event(
+        f"Login lockout: sign-in locked after repeated failed attempts "
+        f"from {host}", "warn")
+
+
+async def _fail_login(database: _db.Database, limiter: Any, ip_key: str,
+                      acct_key: str, host: str,
+                      record_attempt: bool = True) -> None:
+    """Count one failed sign-in on both limiter keys and audit it: the
+    failed attempt (unless throttled — those were never processed) plus
+    a single lockout row when this failure arms the lockout."""
+    armed_ip = limiter.fail(ip_key)
+    armed_acct = limiter.fail(acct_key)
+    if record_attempt:
+        await _record_failed_login(database, host)
+    if armed_ip or armed_acct:
+        await _record_login_lockout(database, host)
 
 
 def _hash_password(password: str, salt: bytes | None = None,
@@ -376,6 +411,8 @@ def create_app(
     lan_interface_getter: Optional[Callable[[], str]] = None,
     guest_vlan_sync: Optional[Callable[[], object]] = None,
     dns_mode_sync: Optional[Callable[[], object]] = None,
+    dhcp_pool_sync: Optional[Callable[[], object]] = None,
+    dhcp_defaults: Optional[dict] = None,
     lan_networks_getter: Optional[Callable[[], list[str]]] = None,
     shaping_state_getter: Optional[Callable[[], dict]] = None,
     active_ips_getter: Optional[Callable[[], Optional[set[str]]]] = None,
@@ -390,16 +427,21 @@ def create_app(
     waf_config: WafConfig | None = None,
     local_share_manager: LocalShareManager | None = None,
     ipv6_probe: Optional[object] = None,
+    ipv6_state_getter: Optional[Callable[[], dict]] = None,
+    ipv6_apply: Optional[Callable[[bool], object]] = None,
     ipv6_map_getter: Optional[Callable[[], dict[str, str]]] = None,
     ipv6_direct_getter: Optional[Callable[[], list[str]]] = None,
     tailscale_manager: Optional[object] = None,
     disk_share_manager: Optional[object] = None,
     schedule_apply: Optional[Callable[[], object]] = None,
+    clock_monitor: Optional[ClockMonitor] = None,
     schedule_sites_apply: Optional[Callable[[], object]] = None,
     upnp_get: Optional[Callable[[], Any]] = None,
     upnp_save: Optional[Callable[[dict], Any]] = None,
     upnp_action: Optional[Callable[..., Any]] = None,
     migration: Optional[Any] = None,
+    backup_manager: Optional[Any] = None,
+    rogue_forget: Optional[Callable[[str], object]] = None,
 ) -> FastAPI:
     web_cfg: WebConfig = web_config or WebConfig()
     tailscale = tailscale_manager or TailscaleManager()
@@ -422,6 +464,28 @@ def create_app(
                   else None)
 
     voucher_attempts = VoucherAttemptLimiter()
+
+    # Clock-skew monitor (quota/clock_check.py). Production wiring (run.py)
+    # passes the real one and the lifespan runs its startup + hourly checks;
+    # without one (tests / degraded boot) a browser-only monitor still lets
+    # an authenticated dashboard visit flag a skewed gateway clock, and no
+    # network reference is ever contacted from here.
+    clock = clock_monitor or ClockMonitor(
+        fetchers=[],
+        timezone_name=getattr(service, "timezone_name", "") or "")
+    app.state.clock_monitor = clock
+
+    def _clock_payload() -> dict[str, Any]:
+        now = service._now()
+        payload = clock.state(box_now=now.timestamp())
+        payload["utc_offset_min"] = int(
+            (now.utcoffset() or _dt.timedelta()).total_seconds() // 60)
+        if not payload.get("timezone"):
+            payload["timezone"] = (
+                getattr(service, "timezone_name", "")
+                or getattr(service.tz, "key", "")
+                or now.tzname() or "")
+        return payload
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request,
@@ -674,7 +738,8 @@ def create_app(
                      active_ips: Optional[set[str]] = None,
                      lan_usage: dict[str, int] | None = None,
                      ip6: str = "",
-                     ipv6_direct: bool = False) -> dict[str, Any]:
+                     ipv6_direct: bool = False,
+                     hostname: str = "") -> dict[str, Any]:
         """Device card. allowance/used/percent are the USER's aggregates (all of
         a user's devices report the same), ``state`` is the resolved block state
         (service.resolve_device_state) so a user cut reaches every device.
@@ -686,11 +751,20 @@ def create_app(
         live_c = live.counters_for(dev.mac)
         dusage = dusage or {"up": 0, "down": 0}
         lan_usage = lan_usage or {"up": 0, "down": 0}
-        dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / GB
+        dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / service.gb_bytes
         return {
             "id": dev.id,
             "mac": dev.mac,
             "name": dev.name,
+            # Display hostname: the name the device announced
+            # (learned by quota/identity.py), else the static-lease
+            # record; "" when unknown. The stored name above is never
+            # rewritten for display.
+            "hostname": dev.hostname or hostname or "",
+            # learned identity hints + offline state (quota/identity.py)
+            "mdns_name": dev.mdns_name or "",
+            "last_seen": dev.last_seen or 0,
+            "archived": bool(dev.archived),
             # The gateway sentinel MAC would otherwise resolve to a real OUI
             # ("XEROX CORPORATION"); the box has no vendor.
             "vendor": "" if dev.mac == GATEWAY_MAC else vendor_for(dev.mac),
@@ -740,13 +814,13 @@ def create_app(
             # this device's OWN consumption this period (not the user aggregate)
             "device_used_gb": round(dused_gb, 3),
             "device_percent": round(dused_gb / allowance * 100, 1) if allowance > 0 else 0.0,
-            "device_up_gb": round(dusage.get("up", 0) / GB, 3),
-            "device_down_gb": round(dusage.get("down", 0) / GB, 3),
+            "device_up_gb": round(dusage.get("up", 0) / service.gb_bytes, 3),
+            "device_down_gb": round(dusage.get("down", 0) / service.gb_bytes, 3),
             # LOCAL (LAN) traffic this period - monitoring only, never counted
             # against the bundle (device_* above is the metered internet)
-            "lan_up_gb": round(lan_usage.get("up", 0) / GB, 3),
-            "lan_down_gb": round(lan_usage.get("down", 0) / GB, 3),
-            "lan_used_gb": round((lan_usage.get("up", 0) + lan_usage.get("down", 0)) / GB, 3),
+            "lan_up_gb": round(lan_usage.get("up", 0) / service.gb_bytes, 3),
+            "lan_down_gb": round(lan_usage.get("down", 0) / service.gb_bytes, 3),
+            "lan_used_gb": round((lan_usage.get("up", 0) + lan_usage.get("down", 0)) / service.gb_bytes, 3),
         }
 
     def _pending_guest_user_ids(users: list[_db.User],
@@ -777,6 +851,30 @@ def create_app(
         }
 
     # -- dashboard --------------------------------------------------------------
+
+    def _https_on() -> bool:
+        """HTTPS posture of the RUNNING process (TLS cert configured, or
+        secure cookies forced on). Same signal ``_secure_cookies`` uses."""
+        return (bool(getattr(web_cfg, "tls_certfile", "")) or
+                bool(getattr(web_cfg, "secure_cookies", False)))
+
+    async def _wan_confirmed_state() -> bool:
+        """Is "allow dashboard access from the internet" on? Read-only:
+        never writes, never flips the stored value — an existing box with
+        it on keeps it on (the UI warns; nothing here disables it). Reads
+        the manager's in-memory config (loaded at boot, updated by every
+        apply) so the frequent dashboard snapshot stays side-effect-free;
+        falls back to a stored-config load only if that is absent."""
+        if firewall is None:
+            return False
+        in_memory = getattr(firewall, "_config", None)
+        if isinstance(in_memory, dict) and "wan_confirmed" in in_memory:
+            return bool(in_memory.get("wan_confirmed"))
+        try:
+            cfg_ = await firewall.load_config()
+            return bool(cfg_.get("wan_confirmed"))
+        except Exception:  # noqa: BLE001 — posture probe must never 500
+            return False
 
     async def _vpn_share_payload() -> dict[str, Any]:
         """Switch + live kernel state for the WS snapshot (mirrors /api/network)."""
@@ -833,10 +931,15 @@ def create_app(
         active_ips = active_ips_getter() if active_ips_getter else None
         static_leases = await database.list_static_leases()
         static_ip6_map: dict[str, str] = {}
+        static_hostname_map: dict[str, str] = {}
         for _s_mac, _s_rows in _db.static_leases_by_mac(static_leases).items():
             _ip6 = next((r["ip6"] for r in _s_rows if r.get("ip6")), "")
             if _ip6:
                 static_ip6_map[_s_mac] = _ip6
+            _host = next((r["hostname"] for r in _s_rows
+                          if r.get("hostname")), "")
+            if _host:
+                static_hostname_map[_s_mac] = _host
         dynamic_ip6_map = ipv6_map_getter() if ipv6_map_getter else {}
         direct_macs = set(ipv6_direct_getter()) if ipv6_direct_getter else set()
         allowances = bundle.allowances
@@ -864,7 +967,7 @@ def create_app(
         user_views: dict[int, dict[str, Any]] = {}
         for u in users:
             usage = usage_by_user.get(u.id, {"up": 0, "down": 0})
-            used_gb = (usage["up"] + usage["down"]) / GB
+            used_gb = (usage["up"] + usage["down"]) / service.gb_bytes
             allowance = allowances.get(u.id, 0.0)
             # quota_blocked_for special-cases protected users: an allowance of
             # 0 cuts the box IMMEDIATELY (the engine's `allowance > 0` guard
@@ -893,6 +996,8 @@ def create_app(
                 # per-user aggregate speed caps (Mbps, 0 = unlimited)
                 "limit_down_mbps": float(u.limit_down_mbps or 0.0),
                 "limit_up_mbps": float(u.limit_up_mbps or 0.0),
+                # speed-shaping priority: high | normal | low
+                "shaping_priority": getattr(u, "shaping_priority", "normal") or "normal",
                 # DNS-history retention override (days); None = global default
                 "history_days": u.history_days,
                 # per-user upstream DNS-server override (empty = inherit)
@@ -901,7 +1006,7 @@ def create_app(
                 "used_gb": round(used_gb, 3),
                 "percent": round(used_gb / allowance * 100, 1) if allowance > 0 else 0.0,
                 # LOCAL (LAN) traffic of all this user's devices (monitoring only)
-                "lan_used_gb": round(sum(lan_by_user.get(u.id, {"up": 0, "down": 0}).values()) / GB, 3),
+                "lan_used_gb": round(sum(lan_by_user.get(u.id, {"up": 0, "down": 0}).values()) / service.gb_bytes, 3),
                 "blocked": (admin_blocked or u.id in pending_guest_user_ids
                             or quota_blocked),
                 "block_state": state,
@@ -953,7 +1058,8 @@ def create_app(
                 active_ips,
                 ip6=dev_ip6,
                 ipv6_direct=dev_mac in direct_macs,
-                lan_usage=lan_by_device.get(d.id))
+                lan_usage=lan_by_device.get(d.id),
+                hostname=static_hostname_map.get(dev_mac, ""))
             dev_view["daily_share_gb"] = float(d.daily_share_gb or 0.0)
             # VPN share tag: through / exempt / down / outside ("" = share off
             # or the box itself, which shows no tag).
@@ -993,7 +1099,7 @@ def create_app(
         gw_desired = bool(gw_view["blocked"]) if gw_view else False
 
         total_used_bytes = await database.get_period_usage_total()
-        total_used = total_used_bytes / GB
+        total_used = total_used_bytes / service.gb_bytes
         days_left = timeutil.days_remaining(_now(), bundle.effective_reset_day)
         # No renewal date (manual period): estimate one from the last manual
         # reset so the dashboard forecast is never empty.
@@ -1008,6 +1114,7 @@ def create_app(
             "admin_name": await database.get_setting("admin_display_name", ""),
             "bundle_source": await database.get_setting("bundle_source", "config"),
             "bundle": {
+                "unit": service.unit,
                 "base_total_gb": bundle.total_gb,
                 "total_gb": effective_total,
                 "used_gb": round(total_used, 3),
@@ -1072,6 +1179,22 @@ def create_app(
             # top-bar indicator can read it without digging into wan_status;
             # None = not probed yet (pre-first-tick).
             "internet": (live.wan_status or {}).get("internet"),
+            # ONE counts object with named definitions (quota/display.py):
+            # every page renders these instead of recounting the payload
+            # with its own silent definition. Display only — accounting
+            # totals above still include the gateway box's own traffic.
+            "counts": build_counts(
+                [user_views[u.id] for u in users], devices_view,
+                device_records=len(devices), person_records=len(users),
+                package_gb=effective_total),
+            # Person- and device-level speed limits with source level, plus
+            # advisory warnings (never block saving, never change a value).
+            "shaping_display": shaping_display(
+                [user_views[u.id] for u in users],
+                await service.get_shaping_config()),
+            # Legacy record totals, kept for API compatibility: these count
+            # stored rows INCLUDING the gateway entity (and, for devices,
+            # blacklisted records). New UI must use "counts" above.
             "total_devices": len(devices),
             "total_users": len(users),
             "blocked_count": sum(1 for dv in devices_view if dv["blocked"]),
@@ -1080,6 +1203,11 @@ def create_app(
             # "Update available" notification (None = not wired — tests /
             # degraded boot; the JS treats it as "no updater").
             "update": (await updater.state()) if updater is not None else None,
+            # Gateway clock verdict (quota/clock_check.py): the banner above
+            # every page warns when the box clock disagrees with a trusted
+            # reference by more than the threshold. Schedules keep running
+            # on gateway time either way - this only makes skew visible.
+            "clock": _clock_payload(),
             # Security alerting (authentication hardening): counts for the
             # dashboard banner + the WAN/TLS posture. The admin SEES an active
             # attack (failed-login clusters + WAF blocks in the last hour), not
@@ -1095,11 +1223,14 @@ def create_app(
                 "default_password": await database.get_setting(
                     "admin_password_default", "") == "1",
                 "totp_enabled": await _totp_enabled(),
-                # WAN over plain HTTP = credentials on the wire. TLS (web.tls_*)
-                # or secure_cookies flips this off; the UI warns loudly while
-                # it's on.
-                "wan_http": (live.wan_status or {}).get("topology") == "wan"
-                            and not _secure_cookies(),
+                # Internet access to the dashboard (the wan_confirmed
+                # switch, either topology) over plain HTTP = credentials
+                # on the wire. The Overview + Security pages render this
+                # as a persistent warning while it is on; it never changes
+                # the stored setting by itself.
+                "wan_confirmed": (wan_on := await _wan_confirmed_state()),
+                "https_on": _https_on(),
+                "wan_http": _audit.wan_http_warning(wan_on, _https_on()),
             },
             "ts": _now().isoformat(),
         }
@@ -1136,14 +1267,14 @@ def create_app(
             if d.mac in deny_set:
                 continue
             dusage = usage_by_device.get(d.id, {"up": 0, "down": 0})
-            dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / GB
+            dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / service.gb_bytes
             device_rows.append({
                 "id": d.id,
                 "name": d.name,
                 "mac": d.mac,
                 "device_used_gb": round(dused_gb, 3),
-                "device_up_gb": round(dusage.get("up", 0) / GB, 3),
-                "device_down_gb": round(dusage.get("down", 0) / GB, 3),
+                "device_up_gb": round(dusage.get("up", 0) / service.gb_bytes, 3),
+                "device_down_gb": round(dusage.get("down", 0) / service.gb_bytes, 3),
                 "device_percent": round(
                     dused_gb / allowance * 100, 1) if allowance > 0 else 0.0,
             })
@@ -1210,7 +1341,12 @@ def create_app(
             raise HTTPException(403, "unknown requester")
         if dev.user_id != body.user_id:
             raise HTTPException(403, "not your user")
-        await service.mark_milestone_notified(body.user_id, body.milestone)
+        try:
+            await service.mark_milestone_notified(body.user_id, body.milestone)
+        except ValueError as exc:
+            # An unknown milestone is a bad request, not a server fault: the
+            # service validates it and raises ValueError.
+            raise HTTPException(400, str(exc))
         return {"ok": True}
 
     _daily_edit_times: dict[int, list[float]] = {}
@@ -1294,12 +1430,12 @@ def create_app(
         pending_guest_user_ids = _pending_guest_user_ids(users, devices)
 
         total_used_bytes = await database.get_period_usage_total()
-        total_used = total_used_bytes / GB
+        total_used = total_used_bytes / service.gb_bytes
 
         user_rows = []
         for u in users:
             usage = usage_by_user.get(u.id, {"up": 0, "down": 0})
-            used_gb = (usage["up"] + usage["down"]) / GB
+            used_gb = (usage["up"] + usage["down"]) / service.gb_bytes
             allowance = allowances.get(u.id, 0.0)
             quota_blocked = service.user_quota_blocked(u, allowance, used_gb)
             admin_blocked = u.block_state == _db.BLOCK_ADMIN
@@ -1335,7 +1471,7 @@ def create_app(
                 continue
             urow = by_uid.get(d.user_id)
             dusage = usage_by_device.get(d.id, {"up": 0, "down": 0})
-            dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / GB
+            dused_gb = (dusage.get("up", 0) + dusage.get("down", 0)) / service.gb_bytes
             allowance = urow["allowance_gb"] if urow else 0.0
             dev_row = {
                 "id": d.id,
@@ -1343,8 +1479,8 @@ def create_app(
                 "mac": d.mac,
                 "ip": leases.get(d.mac, ""),
                 "device_used_gb": round(dused_gb, 3),
-                "device_up_gb": round(dusage.get("up", 0) / GB, 3),
-                "device_down_gb": round(dusage.get("down", 0) / GB, 3),
+                "device_up_gb": round(dusage.get("up", 0) / service.gb_bytes, 3),
+                "device_down_gb": round(dusage.get("down", 0) / service.gb_bytes, 3),
                 "device_percent": round(
                     dused_gb / allowance * 100, 1) if allowance > 0 else 0.0,
             }
@@ -1821,6 +1957,13 @@ def create_app(
         users_map = {u.id: u.name for u in users_list}
         leases = {l.mac: l.ip for l in await database.list_leases()}
         live = holder.get()
+        hostnames = {}
+        for _mac, _rows in _db.static_leases_by_mac(
+                await database.list_static_leases()).items():
+            _host = next((r["hostname"] for r in _rows
+                          if r.get("hostname")), "")
+            if _host:
+                hostnames[_mac] = _host
         res = await get_live_traffic_analytics(
             db=database,
             devices=devices,
@@ -1829,6 +1972,7 @@ def create_app(
             users=users_map,
             selected_device_id=did,
             ip6_by_mac=(ipv6_map_getter() if ipv6_map_getter else None),
+            hostnames=hostnames,
         )
         if did is None and isinstance(res, dict):
             # The last few minutes of speed, kept here so a page refresh (or a
@@ -1939,7 +2083,8 @@ def create_app(
         since = (_now() - _dt.timedelta(days=days - 1)).date().isoformat()
         rows = await database.get_usage_daily_totals(since)
         lan_rows = await database.get_lan_usage_daily_totals(since)
-        return {"days": days, "since": since, "rows": rows, "lan_rows": lan_rows}
+        return {"days": days, "since": since, "rows": rows, "lan_rows": lan_rows,
+                "unit": service.unit}
 
     @app.get("/api/wan", dependencies=[Depends(_require_auth)])
     async def get_wan() -> dict[str, Any]:
@@ -2035,6 +2180,8 @@ def create_app(
             st["configured"] = body.topology
             st["pending"] = body.topology
             st["applies_on_restart"] = True
+            _publish_wan_status(source="dashboard", configured=body.topology,
+                                pending=body.topology, applies_on_restart=True)
             return st
         try:
             # Firewall WAN-transition pre-apply: program the TARGET posture
@@ -2064,6 +2211,12 @@ def create_app(
         st["applies_on_restart"] = True
         st["restart_scheduled"] = bool(result.get("restart_scheduled"))
         st["script_output"] = result.get("script_output", "")
+        # Same reason as the no-manager path above: the mode switch and the
+        # "pending, applies on restart" line are read from the snapshot, so
+        # an unpublished apply showed the OLD mode again a second later.
+        _publish_wan_status(source="dashboard", configured=body.topology,
+                            pending=body.topology, applies_on_restart=True,
+                            restart_scheduled=st["restart_scheduled"])
         return st
 
     # -- firewall ------------------------------------------------------------
@@ -2077,12 +2230,25 @@ def create_app(
             return {"available": False, "reason": "firewall disabled in config"}
         cfg_data = await firewall.load_config()
         await firewall.load_geo()
+        # Post-restart the ring is empty; replay persisted firewall events
+        # so the log tab tells the same story as the audit view.
+        seed = getattr(firewall, "seed_log_from_db", None)
+        if seed is not None:
+            await seed()
         cfg_data = {k: v for k, v in cfg_data.items() if not k.startswith("_")}
         geo_raw = await database.get_setting("firewall_geo", "")
         try:
             geo = json.loads(geo_raw) if geo_raw else {}
         except ValueError:
             geo = {}
+        # Sign-in posture for the internet-access confirmation dialog:
+        # HTTPS / 2FA / passkeys must tell the same story as the switch.
+        try:
+            passkey_count = len(json.loads(
+                await database.get_setting("passkeys", "") or "[]"))
+        except (ValueError, TypeError):
+            passkey_count = 0
+        wan_on = bool(cfg_data.get("wan_confirmed"))
         return {
             "available": firewall.available,
             "enabled": bool(cfg_data.get("enabled", True)),
@@ -2094,6 +2260,13 @@ def create_app(
             "warnings": firewall.load_warnings,
             "log": firewall.recent_log(100),
             "geo": geo if isinstance(geo, dict) else {},
+            "posture": {
+                "wan_confirmed": wan_on,
+                "https_on": _https_on(),
+                "wan_http": _audit.wan_http_warning(wan_on, _https_on()),
+                "totp_enabled": await _totp_enabled(),
+                "passkeys": passkey_count,
+            },
         }
 
     @app.post("/api/firewall", dependencies=[Depends(_require_auth)])
@@ -2106,7 +2279,20 @@ def create_app(
             raise HTTPException(404, "firewall disabled in config")
         current = dict(await firewall.load_config())
         incoming = body.model_dump(exclude_none=True)
+        # Transient gate answers: consumed here, never stored in the config.
+        wan_confirm = bool(incoming.pop("wan_confirm", False))
+        wan_http_override = bool(incoming.pop("wan_http_override", False))
+        was_wan_on = bool(current.get("wan_confirmed"))
         current.update(incoming)
+        # Turning internet access to the dashboard ON is gated (explicit
+        # confirmation; plain HTTP additionally needs the explicit
+        # override). Already-on re-applies and turning it off are never
+        # gated — an existing admin cannot be locked out by this check.
+        gate = _audit.wan_enable_gate(
+            was_wan_on, bool(current.get("wan_confirmed")), _https_on(),
+            wan_confirm, wan_http_override)
+        if gate is not None:
+            raise HTTPException(409, {"code": gate})
         if firewall.topology != "wan":
             if current.get("port_forwards") or current.get("dmz"):
                 raise HTTPException(
@@ -2125,6 +2311,14 @@ def create_app(
                                           "field": result.get("field", ""),
                                           "value": result.get("value", "")})
             raise HTTPException(500, result.get("error", "firewall apply failed"))
+        if bool(current.get("wan_confirmed")) != was_wan_on:
+            await database.add_event(
+                "Dashboard internet access turned "
+                + ("on" if current.get("wan_confirmed") else "off")
+                + (" (plain HTTP override confirmed)"
+                   if current.get("wan_confirmed") and not _https_on()
+                   else ""),
+                "warn" if current.get("wan_confirmed") else "info")
         return result
 
     @app.post("/api/firewall/revert", dependencies=[Depends(_require_auth)])
@@ -2179,9 +2373,34 @@ def create_app(
         """Recent Firewall log entries (ban/drop/config events)."""
         if firewall is None:
             return {"log": [], "counters": [], "bans": []}
+        seed = getattr(firewall, "seed_log_from_db", None)
+        if seed is not None:
+            await seed()
         return {"log": firewall.recent_log(200),
                 "counters": firewall.status().get("counters", []),
                 "bans": firewall.list_bans()}
+
+    @app.get("/api/audit", dependencies=[Depends(_require_auth)])
+    async def audit_log(limit: int = 200,
+                        category: str = "all") -> dict[str, Any]:
+        """Unified audit activity: sign-ins (success/failure/lockout),
+        firewall bans/applies and security-setting changes in ONE
+        newest-first list, merged from the DB events table and the
+        firewall ring (deduplicated). Retention is the existing events
+        pruning — this view adds no new store."""
+        if category not in ("all",) + _audit.CATEGORIES:
+            raise HTTPException(400, "unknown audit category")
+        limit = max(1, min(int(limit or 200), 500))
+        ring = []
+        if firewall is not None:
+            seed = getattr(firewall, "seed_log_from_db", None)
+            if seed is not None:
+                await seed()
+            ring = firewall.recent_log(200)
+        entries = _audit.merge_audit(
+            await database.list_events(500), ring,
+            limit=limit, category=category)
+        return {"entries": entries, "category": category}
 
     # -- HTTPS enforcement (one-click TLS setup) ----------------------------
 
@@ -2292,6 +2511,7 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             log.warning("could not schedule restart: %s", exc)
 
+        await database.add_event("HTTPS enforced from the dashboard", "info")
         log.info("HTTPS enforced: cert=%s key=%s", cert_path, key_path)
         return {"ok": True,
                 "cert": str(cert_path),
@@ -2359,6 +2579,8 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             log.warning("could not schedule restart: %s", exc)
 
+        await database.add_event(
+            "HTTPS removed from the dashboard (plain HTTP)", "warn")
         log.info("HTTPS removed: deleted %s", deleted)
         return {"ok": True,
                 "deleted": deleted,
@@ -2413,6 +2635,111 @@ def create_app(
                                            database.path, body.keep_users)
         except RuntimeError as exc:
             raise HTTPException(500, f"could not reset: {exc}")
+
+    # -- config + data backups (System > Backup, quota/backup.py) -----------
+    # Archives contain secrets (admin password hash, PPPoE login, config),
+    # so every route here is admin-authenticated, exports included.
+    def _backup() -> Any:
+        nonlocal backup_manager
+        if backup_manager is None:
+            from quota.backup import BackupManager
+            backup_manager = BackupManager(database)
+        return backup_manager
+
+    @app.get("/api/backup", dependencies=[Depends(_require_auth)])
+    async def backup_status() -> dict[str, Any]:
+        return await _backup().status()
+
+    @app.post("/api/backup/settings", dependencies=[Depends(_require_auth)])
+    async def backup_settings(body: BackupSettings) -> dict[str, Any]:
+        return await _backup().save_settings(
+            enabled=body.enabled, interval_hours=body.interval_hours,
+            keep=body.keep)
+
+    @app.post("/api/backup/run", dependencies=[Depends(_require_auth)])
+    async def backup_run() -> dict[str, Any]:
+        from quota.backup import BackupError
+        try:
+            made = await _backup().create_now("manual")
+        except BackupError as exc:
+            raise HTTPException(500, str(exc)) from exc
+        await database.add_event("Manual backup created", "info")
+        made.pop("path", None)
+        return {**made, **await _backup().status()}
+
+    @app.post("/api/backup/export", dependencies=[Depends(_require_auth)])
+    async def backup_export() -> FileResponse:
+        """Download a fresh backup archive. It contains secrets — the UI
+        warns before calling this, and the route needs the admin session."""
+        from quota.backup import BackupError
+        try:
+            made = await _backup().create_now("export")
+        except BackupError as exc:
+            raise HTTPException(500, str(exc)) from exc
+        await database.add_event("Backup exported (downloaded)", "warn")
+        return FileResponse(made["path"], media_type="application/gzip",
+                            filename=made["name"])
+
+    @app.get("/api/backup/download/{name}",
+             dependencies=[Depends(_require_auth)])
+    async def backup_download(name: str) -> FileResponse:
+        from quota.backup import BackupError
+        try:
+            path = _backup().resolve(name)
+        except BackupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        await database.add_event("Backup downloaded", "warn")
+        return FileResponse(str(path), media_type="application/gzip",
+                            filename=path.name)
+
+    @app.post("/api/backup/restore/{name}",
+              dependencies=[Depends(_require_auth)])
+    async def backup_restore_listed(name: str,
+                                    body: BackupRestore) -> dict[str, Any]:
+        from quota.backup import BackupError
+        try:
+            path = _backup().resolve(name)
+            result = await _backup().schedule_restore(path)
+        except BackupError as exc:
+            code = 404 if str(exc) == "unknown backup" else 400
+            raise HTTPException(code, str(exc)) from exc
+        await database.add_event(
+            "Backup restore requested; the gateway will restart", "warn")
+        return result
+
+    @app.post("/api/backup/restore", dependencies=[Depends(_require_auth)])
+    async def backup_restore_upload(request: Request) -> dict[str, Any]:
+        """Restore from an uploaded archive (raw ``.tar.gz`` body, streamed
+        to disk with a size cap). The ``X-Netrex-Confirm: RESTORE`` header
+        is the explicit owner confirmation; the archive is fully validated
+        before anything is scheduled, and the restore process snapshots
+        the current state before replacing it."""
+        from quota.backup import MAX_ARCHIVE, BackupError
+        if request.headers.get("x-netrex-confirm") != "RESTORE":
+            raise HTTPException(400, "restore not confirmed")
+        mgr = _backup()
+        mgr.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp_name = tempfile.mkstemp(prefix=".upload-", dir=str(mgr.folder))
+        tmp = Path(tmp_name)
+        try:
+            total = 0
+            with os.fdopen(fd, "wb") as fh:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > MAX_ARCHIVE:
+                        raise HTTPException(413, "backup file is too large")
+                    fh.write(chunk)
+            os.chmod(tmp, 0o600)
+            try:
+                result = await mgr.schedule_restore(tmp)
+            except BackupError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        finally:
+            tmp.unlink(missing_ok=True)
+        await database.add_event(
+            "Backup restore requested from an uploaded file; "
+            "the gateway will restart", "warn")
+        return result
 
     # -- disks shared on the network (SMB) -----------------------------------
     async def _disk_share_list() -> list[dict[str, Any]]:
@@ -2565,7 +2892,72 @@ def create_app(
         PPPoE re-dial and ``minutes`` is its interval (clamped to a 5-minute
         floor — every renewal drops internet briefly). Returns the stored
         config (``{enabled, minutes, last}``)."""
-        return await service.set_wan_renew_config(body.enabled, body.minutes)
+        result = await service.set_wan_renew_config(body.enabled, body.minutes)
+        # The WAN tab reads its toggle and interval out of the maintenance
+        # snapshot, which is rebuilt only every 15 s. Saving therefore looked
+        # undone: the control reloaded the pre-save values and snapped back
+        # (reported on 0.6.7 — "turn it on, save, and it is off again").
+        # Push the saved schedule into the live snapshot so the next read is
+        # already correct; the tick keeps it right from then on.
+        status = getattr(holder.get(), "wan_status", None)
+        if isinstance(status, dict) and status and (
+                status.get("topology") == "wan"
+                or status.get("configured") == "wan"):
+            status["renew_enabled"] = bool(result.get("enabled"))
+            status["renew_minutes"] = int(result.get("minutes") or 15)
+            status["renew_last"] = result.get("last") or ""
+        return result
+
+    def _publish_wan_status(**fields: Any) -> None:
+        """Write WAN-tab fields into the live snapshot right away.
+
+        The tab reads the mode, the schedule and the line state out of the
+        maintenance snapshot, which is rebuilt only every 15 s. A save that
+        only touched the database therefore reloaded the PRE-save values and
+        the control snapped back (the 0.6.7 auto-renew report). The same fix
+        applies to the mode switch: a successful apply that is not published
+        here comes back as the old mode until the next tick.
+        """
+        status = getattr(holder.get(), "wan_status", None)
+        if isinstance(status, dict) and status:
+            status.update(fields)
+
+    def _publish_ip_reputation(payload: dict[str, Any]) -> None:
+        """Make a just-saved switch visible without waiting for the next tick.
+
+        Same reason as the renew schedule above: the WAN tab reads this from
+        the maintenance snapshot.
+        """
+        status = getattr(holder.get(), "wan_status", None)
+        if isinstance(status, dict) and status and (
+                status.get("topology") == "wan"
+                or status.get("configured") == "wan"):
+            status["ip_reputation"] = dict(payload)
+
+    @app.post("/api/wan/ip-reputation", dependencies=[Depends(_require_auth)])
+    async def set_ip_reputation(body: IpReputationConfig) -> dict[str, Any]:
+        """Arm/disarm "avoid IP reputation": when on, a renewal keeps
+        re-dialling until the line lands on an address this box has never
+        held. The hunt is capped (each dial drops the internet), and at the
+        cap the working connection is kept rather than left offline."""
+        result = await service.set_ip_reputation_config(bool(body.enabled))
+        _publish_ip_reputation({**result, "attempts": 0, "last_ip": "",
+                                "fresh": False, "searching": False,
+                                "gave_up": False})
+        return result
+
+    @app.post("/api/wan/ip-reputation/clear",
+             dependencies=[Depends(_require_auth)])
+    async def clear_ip_reputation() -> dict[str, Any]:
+        """Wipe the stored addresses ("Clear stored base") so the comparison
+        starts from zero again — the escape hatch when a long history has made
+        the hunt slow."""
+        cleared = await service.clear_wan_ip_history()
+        rep = await service.get_ip_reputation_config()
+        _publish_ip_reputation({**rep, "attempts": 0, "last_ip": "",
+                                "fresh": False, "searching": False,
+                                "gave_up": False})
+        return {"cleared": cleared, **rep}
 
     async def _is_wan_firewall_exposed() -> bool:
         if firewall is None:
@@ -2949,6 +3341,29 @@ def create_app(
             raise HTTPException(400, "this device's IPv4 address is unknown yet - wait for the next scan") from None
         return mac, ip
 
+    def _forget_rogue(mac: str) -> None:
+        """Drop a host from the unmanaged list the moment it is adopted.
+
+        That list is rebuilt by the 60 s LAN scan (and re-published from the
+        gateway's cache on every 15 s tick), so a freshly adopted host stayed
+        on the People card with its "Manage" button — and clicking it again
+        answered 409 "this device is already managed" right after the action
+        had worked. Both the live snapshot and the gateway's cache are cleared
+        here; the scan would otherwise put it back until it next runs.
+        """
+        mac_l = (mac or "").strip().lower()
+        if not mac_l:
+            return
+        if rogue_forget is not None:
+            try:
+                rogue_forget(mac_l)
+            except Exception:  # noqa: BLE001 — cosmetic, never fail the adopt
+                log.exception("could not drop the adopted host from the scan cache")
+        live = holder.get()
+        rogue = getattr(live, "rogue", None)
+        if isinstance(rogue, list):
+            rogue[:] = [r for r in rogue if (getattr(r, "mac", "") or "").lower() != mac_l]
+
     @app.post("/api/rogue/adopt", status_code=201, dependencies=[Depends(_require_auth)])
     async def adopt_rogue(body: RogueAction) -> dict[str, Any]:
         """Turn an unmanaged static-IP host into a managed device.
@@ -2968,6 +3383,7 @@ def create_app(
             f"Unmanaged device adopted: {body.name.strip() or mac} ({ip}) - "
             f"quota unassigned (0 GB, awaiting admin)", "info", dev.id)
         _schedule_shaping_sync()
+        _forget_rogue(mac)
         return {"id": dev.id, "mac": dev.mac, "user_id": dev.user_id, "ip": ip}
 
     @app.post("/api/rogue/allow", dependencies=[Depends(_require_auth)])
@@ -3009,7 +3425,8 @@ def create_app(
             limit_down_mbps=body.limit_down_mbps or 0.0,
             limit_up_mbps=body.limit_up_mbps or 0.0,
             exempt_quota=bool(body.exempt_quota or False),
-            vpn_bypass=bool(body.vpn_bypass or False))
+            vpn_bypass=bool(body.vpn_bypass or False),
+            shaping_priority=body.shaping_priority or "normal")
         await service.recompute_allowances()
         await database.add_event(
             f"User added: {body.name or 'unnamed'}", "info", user_id=user.id)
@@ -3028,7 +3445,7 @@ def create_app(
                     "limit_down_mbps", "limit_up_mbps", "history_days",
                     "exempt_quota", "vpn_bypass", "guest",
                     "daily_mode", "daily_gb", "daily_carry", "daily_split",
-                    "daily_heavy", "daily_self_edit"):
+                    "daily_heavy", "daily_self_edit", "shaping_priority"):
             value = getattr(body, key)
             if value is not None:
                 fields[key] = value
@@ -3172,11 +3589,67 @@ def create_app(
     @app.get("/api/dns/rules", dependencies=[Depends(_require_auth)])
     async def list_dns_rules(scope: Optional[str] = None,
                              scope_id: Optional[int] = None,
-                             include_presets: bool = False) -> list[dict[str, Any]]:
-        rules = await database.list_domain_rules(scope, scope_id)
-        if not include_presets:
-            rules = [r for r in rules if not (r.source and r.source.startswith("preset:"))]
-        return [_rule_view(r) for r in rules]
+                             include_presets: bool = False,
+                             include_imports: bool = False,
+                             source: Optional[str] = None,
+                             action: Optional[str] = None,
+                             q: str = "", limit: int = 50,
+                             offset: int = 0) -> dict[str, Any]:
+        """One server-side page of individual rules, plus the import
+        groups. Preset and bulk-import rows are hidden from the individual
+        list by default (managed as groups / preset cards); ``source``
+        drills into one group, and a non-empty ``q`` searches imported
+        rows too — finding whether a domain is covered somewhere is the
+        point of searching. ``limit`` is clamped to 1..200."""
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        rules, total = await database.search_domain_rules(
+            q=q, limit=limit, offset=offset, scope=scope, scope_id=scope_id,
+            include_presets=include_presets,
+            include_imports=include_imports or bool(q.strip()),
+            source=source, action=action)
+        groups = await database.list_import_groups(scope, scope_id)
+        return {
+            "rules": [_rule_view(r) for r in rules],
+            "total": total, "limit": limit, "offset": offset,
+            "groups": groups,
+        }
+
+    def _require_import_group(body: DnsRuleGroup) -> None:
+        if body.source != "import" and not body.source.startswith("import:"):
+            raise HTTPException(
+                400, "only an imported list can be changed as a group")
+
+    @app.patch("/api/dns/rules/group", dependencies=[Depends(_require_auth)])
+    async def toggle_dns_rule_group(body: DnsRuleGroupUpdate) -> dict[str, Any]:
+        """Enable/disable a whole imported list at once. The rows stay
+        stored exactly as imported; only their enabled flag flips."""
+        _require_import_group(body)
+        count = await database.set_domain_rules_enabled_by_group(
+            body.source, body.scope, body.scope_id, body.action, body.enabled)
+        if not count:
+            raise HTTPException(404, "imported list not found")
+        await database.add_event(
+            f"Imported domain list {'enabled' if body.enabled else 'disabled'}"
+            f" ({count} rule(s), {body.action}, {body.scope})", "info")
+        _schedule_dns_apply()
+        return {"source": body.source, "enabled": body.enabled, "count": count}
+
+    @app.post("/api/dns/rules/group/delete",
+              dependencies=[Depends(_require_auth)])
+    async def delete_dns_rule_group(body: DnsRuleGroup) -> dict[str, Any]:
+        """Delete a whole imported list at once (explicit user action —
+        nothing is ever removed automatically)."""
+        _require_import_group(body)
+        removed = await database.delete_domain_rules_by_group(
+            body.source, body.scope, body.scope_id, body.action)
+        if not removed:
+            raise HTTPException(404, "imported list not found")
+        await database.add_event(
+            f"Imported domain list deleted ({removed} rule(s), "
+            f"{body.action}, {body.scope})", "info")
+        _schedule_dns_apply()
+        return {"source": body.source, "deleted": removed}
 
     @app.post("/api/dns/rules", status_code=201, dependencies=[Depends(_require_auth)])
     async def create_dns_rule(body: DomainRuleCreate) -> dict[str, Any]:
@@ -3262,16 +3735,28 @@ def create_app(
         # very large paste (tens of thousands of lines) is still enough work
         # to be worth moving off the event loop, same reasoning as the
         # preset-enable path below.
-        domains, skipped = await asyncio.to_thread(
+        domains, rejected = await asyncio.to_thread(
             _normalize_domains, raw_domains)
+        # One source id per import, so the list can show (and toggle or
+        # delete) this import as a single group instead of thousands of
+        # individual rows.
+        source = f"import:{uuid.uuid4().hex[:12]}"
         created = await database.create_domain_rules_bulk(
             body.scope, body.action, domains, scope_id=body.scope_id,
-            source="import")
+            source=source)
+        rejected_ip = sum(1 for r in rejected if r["reason"] == "ip")
         await database.add_event(
-            f"Imported {created} domain rule(s) ({body.action}, {skipped} skipped)",
+            f"Imported {created} domain rule(s) ({body.action}, "
+            f"{len(rejected)} rejected, {rejected_ip} IP address(es))",
             "info")
         _schedule_dns_apply()
-        return {"created": created, "skipped": skipped}
+        return {
+            "created": created, "accepted": len(domains),
+            "skipped": len(rejected), "rejected": len(rejected),
+            "rejected_ip": rejected_ip,
+            "rejected_examples": rejected[:10],
+            "source": source,
+        }
 
     @app.get("/api/dns/presets", dependencies=[Depends(_require_auth)])
     async def list_dns_presets() -> list[dict[str, Any]]:
@@ -3306,7 +3791,7 @@ def create_app(
         # Normalization of a 100k+ domain list (ads-tracking) is real CPU
         # work — off the event loop too, so a large preset never stalls the
         # WS push or another request while it enables.
-        domains, _skipped = await asyncio.to_thread(_normalize_domains, raw_domains)
+        domains, _rejected = await asyncio.to_thread(_normalize_domains, raw_domains)
 
         # Scope-change leak fix: if this preset was already enabled at a
         # DIFFERENT scope, its old rules are orphaned unless purged here —
@@ -3377,12 +3862,19 @@ def create_app(
 
     async def _schedules_payload() -> dict[str, Any]:
         now = service._now()
+        clock_payload = _clock_payload()
         return {
             "schedules": await service.schedule_overview(now),
             "sites": await service.schedule_sites(),
             "now": now.isoformat(),
             "now_ts": now.timestamp(),
             "utc_offset_min": int((now.utcoffset() or _dt.timedelta()).total_seconds() // 60),
+            # Schedules execute in gateway time; name that timezone (and the
+            # clock verdict) so the page can show it and convert windows to
+            # the browser's timezone as a secondary line. Stored windows are
+            # returned exactly as configured - never reinterpreted.
+            "timezone": clock_payload["timezone"],
+            "clock": clock_payload,
         }
 
     @app.get("/api/schedules", dependencies=[Depends(_require_auth)])
@@ -3446,6 +3938,18 @@ def create_app(
                 log.exception("schedules: applying allowed sites failed")
         return await _schedules_payload()
 
+    @app.post("/api/clock/client-time", dependencies=[Depends(_require_auth)])
+    async def clock_client_time(body: ClockClientTime) -> dict[str, Any]:
+        """Browser-clock reference for skew detection (epoch seconds).
+
+        Accepted only while no fresh NTP/HTTP verdict exists, so a wrong
+        browser clock can never overrule a trusted reference; the reply
+        carries the current verdict either way.
+        """
+        accepted = await asyncio.to_thread(
+            clock.record_browser_time, body.client_ts)
+        return {"accepted": accepted, "clock": _clock_payload()}
+
     @app.get("/api/logs", dependencies=[Depends(_require_auth)])
     async def logs(limit: int = 300) -> dict[str, Any]:
         """Tail of the gateway log file (newest first) for the Admin-page
@@ -3462,6 +3966,7 @@ def create_app(
         gen_extra = sum(p.remaining_gb for p in packs if p.target_type == "all" and p.expires_at > now_ts)
         effective_total = round(b.total_gb + gen_extra, 3)
         return {
+            "unit": service.unit,
             "total_gb": effective_total,
             "base_total_gb": b.total_gb,
             "reset_day": b.reset_day,
@@ -3506,6 +4011,27 @@ def create_app(
                 "Bundle ownership returned to config.yaml (applies on next "
                 "restart)", "warn")
             return {"bundle_source": "config", "note": "re-applies on restart"}
+        if body.unit is not None:
+            if body.unit not in ("gib", "gb"):
+                raise HTTPException(400, "unit must be 'gib' or 'gb'")
+            # The stored numbers are in the OLD unit: convert them, so the
+            # switch relabels everyone's allowance instead of changing it.
+            old_unit = service.unit
+            if body.unit != old_unit:
+                await database.scale_quota_numbers(
+                    unit_bytes(old_unit) / unit_bytes(body.unit))
+            await database.set_setting("quota_unit", body.unit)
+            service.set_unit(body.unit)
+            await service.recompute_allowances()
+            await database.add_event(
+                f"Quota unit set to {body.unit.upper()}"
+                + (" (stored quota numbers converted)" if body.unit != old_unit
+                   else ""), "warn")
+            if body.total_gb is None and body.add_gb is None:
+                b = await database.get_bundle()
+                return {"unit": service.unit, "total_gb": b.total_gb,
+                        "reset_day": b.reset_day,
+                        "period_type": b.period_type}
         if body.add_gb is not None:
             # ISP re-charge: add to the current bundle, never roll the period.
             # (add_gb keeps the dashboard as bundle owner, like a plain edit.)
@@ -3746,6 +4272,35 @@ def create_app(
             warns = list(res.get("warnings") or [])
         return await _dns_mode_payload(err, warns)
 
+    # -- Dynamic DHCP pool range (issue #156) ---------------------------------
+
+    def _dhcp_defaults() -> dict:
+        return dhcp_defaults or {"gateway_ip": "192.168.1.2",
+                                 "subnet": "255.255.255.0",
+                                 "pool_start": "192.168.1.100",
+                                 "pool_end": "192.168.1.200"}
+
+    async def _dhcp_pool_payload(error: str = "") -> dict[str, Any]:
+        cfg = await service.get_dhcp_pool_config(_dhcp_defaults())
+        return {**cfg, "gateway_ip": _dhcp_defaults()["gateway_ip"],
+                "subnet": _dhcp_defaults()["subnet"], "error": error}
+
+    @app.get("/api/network/dhcp-pool", dependencies=[Depends(_require_auth)])
+    async def get_dhcp_pool() -> dict[str, Any]:
+        return await _dhcp_pool_payload()
+
+    @app.post("/api/network/dhcp-pool", dependencies=[Depends(_require_auth)])
+    async def set_dhcp_pool(body: DhcpPoolUpdate) -> dict[str, Any]:
+        try:
+            await service.set_dhcp_pool_config(body.model_dump(), _dhcp_defaults())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        err = ""
+        if dhcp_pool_sync is not None:
+            res = await dhcp_pool_sync()
+            err = "" if res.get("ok") else str(res.get("error") or "apply failed")
+        return await _dhcp_pool_payload(err)
+
     # -- New-device webhook alert (issue #132) ----------------------------------
     # The URL is returned to the authenticated admin (it is their setting to
     # edit) but never logged anywhere — see quota/alerts.py.
@@ -3771,7 +4326,58 @@ def create_app(
             raise HTTPException(502, error or "delivery failed")
         return {"ok": True}
 
+    # -- Device identity -----------------------------------------------------
+    # Learned names (DHCP hostname / mDNS), merge suggestions for rows that
+    # look like one physical device, the admin-confirmed merge itself, and
+    # offline archiving. Merging is never automatic.
+
+    @app.get("/api/identity/settings", dependencies=[Depends(_require_auth)])
+    async def get_identity_settings() -> dict[str, Any]:
+        return await service.identity_settings()
+
+    @app.post("/api/identity/settings", dependencies=[Depends(_require_auth)])
+    async def set_identity_settings(
+            body: IdentitySettingsUpdate) -> dict[str, Any]:
+        try:
+            return await service.set_identity_settings(body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/identity/suggestions",
+             dependencies=[Depends(_require_auth)])
+    async def identity_suggestions() -> dict[str, Any]:
+        return {"suggestions": await service.merge_suggestions()}
+
+    @app.post("/api/devices/{device_id}/merge",
+              dependencies=[Depends(_require_auth)])
+    async def merge_device(device_id: int,
+                           body: DeviceMergeRequest) -> dict[str, Any]:
+        try:
+            result = await service.merge_devices(device_id, body.duplicate_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return {"ok": True, **result}
+
+    @app.post("/api/devices/{device_id}/archive",
+              dependencies=[Depends(_require_auth)])
+    async def archive_device(device_id: int,
+                             body: DeviceArchiveRequest) -> dict[str, Any]:
+        dev = await database.get_device(device_id=device_id)
+        if dev is None:
+            raise HTTPException(404, "Device not found")
+        if dev.mac == GATEWAY_MAC:
+            raise HTTPException(400, "the gateway device cannot be archived")
+        await database.update_device(
+            device_id, archived=1 if body.archived else 0)
+        return {"ok": True, "archived": body.archived}
+
     # -- Guest vouchers --------------------------------------------------------
+
+    def _voucher_ref(code: str) -> str:
+        """Opaque handle for one voucher: a hash of its code. Lets the UI ask
+        to reveal a masked code without the list payload carrying the code
+        itself. Codes are high-entropy, so the hash reveals nothing."""
+        return hashlib.sha256(code.strip().upper().encode()).hexdigest()
 
     def _guest_voucher_payload(voucher: _db.GuestVoucher) -> dict[str, Any]:
         if voucher.revoked_at is not None:
@@ -3782,8 +4388,19 @@ def create_app(
             status = "expired"
         else:
             status = "unused"
+        # An unused voucher is shown in full: the admin created it to hand
+        # out, and hiding it would only force a reveal click every time.
+        # Once it is used, expired or revoked the full code is a spent
+        # secret with no handing-out value, so the list masks it (last
+        # group only, enough to tell rows apart) and the full code comes
+        # back only through the explicit, event-logged reveal below.
+        masked = status != "unused"
+        tail = voucher.code.rsplit("-", 1)[-1][-4:]
         return {
-            "code": voucher.code,
+            "code": f"\u2022\u2022\u2022\u2022-\u2022\u2022\u2022\u2022-"
+                    f"\u2022\u2022\u2022\u2022-{tail}" if masked else voucher.code,
+            "code_masked": masked,
+            "ref": _voucher_ref(voucher.code),
             "quota_gb": voucher.quota_gb,
             "created_at": voucher.created_at,
             "expires_at": voucher.expires_at,
@@ -3810,6 +4427,24 @@ def create_app(
     async def list_guest_vouchers() -> dict[str, Any]:
         vouchers = await database.list_guest_vouchers(active_only=False)
         return {"vouchers": [_guest_voucher_payload(v) for v in vouchers]}
+
+    @app.post("/api/guest/vouchers/reveal",
+              dependencies=[Depends(_require_auth)])
+    async def reveal_guest_voucher(body: GuestVoucherReveal) -> dict[str, Any]:
+        """Return one voucher's full code on explicit admin request.
+
+        The list masks non-unused codes; this is the deliberate way back to
+        the full code (e.g. to check what a guest was given). Every reveal
+        is written to the event log — without the code itself in the log.
+        """
+        for voucher in await database.list_guest_vouchers(active_only=False):
+            if hmac.compare_digest(_voucher_ref(voucher.code), body.ref):
+                payload = _guest_voucher_payload(voucher)
+                await database.add_event(
+                    f"Guest voucher code revealed ({payload['status']})",
+                    "warn")
+                return {"code": voucher.code, "status": payload["status"]}
+        raise HTTPException(404, "Guest voucher not found")
 
     @app.post("/api/guest/vouchers/{code}/revoke",
               dependencies=[Depends(_require_auth)])
@@ -4000,7 +4635,12 @@ def create_app(
             mac = dev.mac
         user = await database.get_user(dev.user_id) if dev and dev.user_id else None
 
-        is_guest = bool((user and user.guest) or (dev and dev.guest))
+        # Guests are a property of the PERSON, not the device row (``Device``
+        # has no ``guest`` field). Reading it off the device raised
+        # AttributeError -> a 500 for every client that resolves to a known
+        # device, which is every device on a real box: the portal could not
+        # tell anyone whether they were waiting for approval.
+        is_guest = bool(user and user.guest)
         is_blocked = bool(
             (snapshot and host in snapshot.pending_guests) or
             (dev and dev.block_state != _db.BLOCK_OK) or
@@ -4228,26 +4868,52 @@ def create_app(
         # a plain probe object (tests) is still accepted.
         return ipv6_probe() if callable(ipv6_probe) and not hasattr(ipv6_probe, "get_status") else ipv6_probe
 
-    @app.get("/api/network/ipv6/status", dependencies=[Depends(_require_auth)])
-    async def get_ipv6_status() -> dict[str, Any]:
+    def _ipv6_status_payload() -> dict[str, Any]:
         _p6 = _ipv6_probe()
         if _p6 is not None and hasattr(_p6, "get_status"):
             st = dict(_p6.get_status())
-            direct = ipv6_direct_getter() if ipv6_direct_getter else []
-            st["direct_device_macs"] = direct
-            st["direct_devices"] = len(direct)
-            return st
-        return {
-            "lan_ipv6_enabled": True,
-            "lan_prefix": "fd00:da7a:2::/64",
-            "lan_gateway": "fd00:da7a:2::1",
-            "lan_mode": "SLAAC + DHCPv6 (RFC 4862)",
-            "wan_ipv6_active": False,
-            "wan_ipv6_address": "",
-            "last_probe_time": 0.0,
-            "last_probe_status": "not_initialized",
-            "last_probe_details": "IPv6 probe not initialized",
-        }
+        else:
+            # No probe: either the admin turned local IPv6 off (the probe
+            # only runs while it is on) or it has not started yet. Report
+            # the configured state truthfully instead of claiming enabled.
+            state = ipv6_state_getter() if ipv6_state_getter else {}
+            enabled = bool(state.get("enabled", True))
+            st = {
+                "lan_ipv6_enabled": enabled,
+                "ipv6_mode": "checking" if enabled else "off",
+                "lan_prefix": state.get("prefix") or "fd00:da7a:2::/64",
+                "lan_gateway": state.get("gateway") or "fd00:da7a:2::1",
+                "lan_mode": "SLAAC + DHCPv6 (RFC 4862)",
+                "wan_ipv6_active": False,
+                "wan_ipv6_address": "",
+                "last_probe_time": 0.0,
+                "last_probe_status": "not_initialized" if enabled else "disabled",
+                "last_probe_details": ("IPv6 probe not initialized" if enabled
+                                       else "Local IPv6 is turned off"),
+            }
+        direct = ipv6_direct_getter() if ipv6_direct_getter else []
+        st["direct_device_macs"] = direct
+        st["direct_devices"] = len(direct)
+        return st
+
+    @app.get("/api/network/ipv6/status", dependencies=[Depends(_require_auth)])
+    async def get_ipv6_status() -> dict[str, Any]:
+        return _ipv6_status_payload()
+
+    @app.post("/api/network/ipv6/toggle", dependencies=[Depends(_require_auth)])
+    async def toggle_ipv6(body: Ipv6ToggleRequest) -> dict[str, Any]:
+        """Turn the local IPv6 (ULA) broadcast on/off and apply it now.
+
+        The gateway persists ``dhcp.ipv6_enable`` and reconciles dnsmasq,
+        sysctl, NAT and the probe; IPv4 DHCP/DNS/gateway are untouched."""
+        if ipv6_apply is None:
+            raise HTTPException(503, "IPv6 toggle unavailable")
+        await ipv6_apply(body.enabled)
+        await database.add_event(
+            "Local IPv6 (ULA) broadcast turned "
+            + ("on" if body.enabled else "off") + " from the dashboard",
+            "info")
+        return _ipv6_status_payload()
 
     @app.post("/api/network/ipv6/probe", dependencies=[Depends(_require_auth)])
     async def trigger_ipv6_probe() -> dict[str, Any]:
@@ -4498,22 +5164,46 @@ def create_app(
         rules = await database.get_vpn_routing_rules()
         rule_map = {f"{r.target_type}:{r.target_id}": r.route_vpn for r in rules}
 
+        # The gateway box is not a person/device for routing display: its
+        # own traffic is never VPN-share routed, so it is excluded here
+        # (it stays in the dashboard/topology payload and in accounting).
+        # Names stay raw ("" when unassigned) — the UI localizes the
+        # "Unknown person/device · MAC" label instead of a raw "User #id".
+        hostnames = {}
+        for _mac, _rows in _db.static_leases_by_mac(
+                await database.list_static_leases()).items():
+            _host = next((r["hostname"] for r in _rows
+                          if r.get("hostname")), "")
+            if _host:
+                hostnames[_mac] = _host
+        macs_by_user: dict[int, list[str]] = {}
+        for d in devices:
+            if d.user_id is not None and not is_gateway_mac(d.mac):
+                macs_by_user.setdefault(d.user_id, []).append(d.mac)
+
         users_list = []
         for u in users:
+            if u.protected:
+                continue
             route_vpn = rule_map.get(f"user:{u.id}", not u.vpn_bypass)
             users_list.append({
                 "id": u.id,
-                "name": u.name or f"User #{u.id}",
+                "name": u.name or "",
+                "device_macs": macs_by_user.get(u.id, []),
                 "route_vpn": route_vpn,
                 "route_vpn_effective": route_vpn and connected and share_enabled,
             })
 
         devices_list = []
         for d in devices:
+            if is_gateway_mac(d.mac):
+                continue
             route_vpn = rule_map.get(f"device:{d.id}", not d.vpn_bypass)
             devices_list.append({
                 "id": d.id,
-                "name": d.name or d.mac,
+                "name": d.name or "",
+                "hostname": hostnames.get(d.mac.lower().strip(), ""),
+                "vendor": vendor_for(d.mac),
                 "mac": d.mac,
                 "user_id": d.user_id,
                 "route_vpn": route_vpn,
@@ -4574,13 +5264,13 @@ def create_app(
     async def set_updates(body: UpdateSettings) -> dict[str, Any]:
         """Toggle the 24 h check and/or auto-install. A partial save leaves the
         other setting untouched. Turning the check ON clears a stale last-error
-        so the card starts clean."""
+        so the card starts clean; turning auto-install ON re-evaluates a known
+        pending update at once."""
         u = _updater_or_404()
         if body.enabled is not None:
             await u.set_enabled(body.enabled)
         if body.auto_install is not None:
-            await database.set_setting("updates_auto_install",
-                                       "1" if body.auto_install else "")
+            await u.set_auto_install(body.auto_install)
         return await u.state()
 
     @app.post("/api/updates/check", dependencies=[Depends(_require_auth)])
@@ -4639,6 +5329,10 @@ def create_app(
                                        str(body.lockout_seconds))
         cur = await _login_settings()
         login_limiter.configure(cur["lockout_attempts"], cur["lockout_seconds"])
+        await database.add_event(
+            f"Login protection settings changed: lock after "
+            f"{cur['lockout_attempts']} failed attempts for "
+            f"{cur['lockout_seconds']} seconds", "info")
         return cur
 
     def _secure_cookies() -> bool:
@@ -4682,16 +5376,14 @@ def create_app(
             # PBKDF2 work spent on a throttled guess) — and the rejection
             # itself escalates the next Retry-After (1s, 2s, 4s, ...), so a
             # hammering client climbs the ladder fast.
-            login_limiter.fail(ip_key)
-            login_limiter.fail(acct_key)
+            await _fail_login(database, login_limiter, ip_key, acct_key,
+                              host, record_attempt=False)
             raise HTTPException(429, "too many failed logins — try again later",
                                 headers={"Retry-After": f"{int(retry) + 1}"})
         stored = await database.get_setting("admin_password") or _DUMMY_HASH
         valid, needs_rehash = await asyncio.to_thread(_verify_password, body.password, stored)
         if not valid:
-            login_limiter.fail(ip_key)
-            login_limiter.fail(acct_key)
-            await _record_failed_login(database, host)
+            await _fail_login(database, login_limiter, ip_key, acct_key, host)
             # Brute-force -> kernel ban: past the configured failure threshold
             # the source IP is cut at the kernel for the ban window, not just
             # throttled (the app limiter already 429s; the firewall ban is the
@@ -4739,12 +5431,11 @@ def create_app(
             secret = await database.get_setting("totp_secret", "")
             if not _totp.verify_code(secret, code):
                 log.warning("login rejected: password OK but 2FA code wrong from %s", host)
-                login_limiter.fail(ip_key)
-                login_limiter.fail(acct_key)
-                await _record_failed_login(database, host)
+                await _fail_login(database, login_limiter, ip_key, acct_key, host)
                 raise HTTPException(401, "invalid credentials")
             login_limiter.success(ip_key)
             login_limiter.success(acct_key)
+        await database.add_event(f"Successful login from {host}", "info")
         await _issue_session(response, request)
         return {"ok": True}
 
@@ -4881,13 +5572,13 @@ def create_app(
         if retry > 0:
             raise HTTPException(429, "too many failed logins — try again later", headers={"Retry-After": f"{int(retry) + 1}"})
         if await passkeys.authenticate(body.token, body.credential) is None:
-            login_limiter.fail(ip_key)
-            login_limiter.fail(acct_key)
-            await _record_failed_login(database, host)
+            await _fail_login(database, login_limiter, ip_key, acct_key, host)
             log.warning("passkey sign-in rejected from %s", host)
             raise HTTPException(401, "invalid credentials")
         login_limiter.success(ip_key)
         login_limiter.success(acct_key)
+        await database.add_event(
+            f"Successful passkey sign-in from {host}", "info")
         await _issue_session(response, request)
         return {"ok": True}
 
@@ -5142,6 +5833,10 @@ def create_app(
         disk_restore_task = asyncio.get_running_loop().create_task(_restore_disk_shares())
         disk_heal_task = asyncio.get_running_loop().create_task(_disk_heal_loop())
         waf_expiry_task = asyncio.create_task(_expire_waf_state())
+        # Startup + hourly gateway-clock check (only the run.py-wired
+        # monitor contacts NTP/HTTP; the browser-only fallback has no loop).
+        clock_task = (asyncio.get_running_loop().create_task(clock.run_forever())
+                      if clock_monitor is not None else None)
         try:
             yield
         finally:
@@ -5151,6 +5846,8 @@ def create_app(
             disk_restore_task.cancel()
             disk_heal_task.cancel()
             waf_expiry_task.cancel()
+            if clock_task is not None:
+                clock_task.cancel()
             await asyncio.gather(waf_expiry_task, return_exceptions=True)
             try:
                 await push_task
@@ -5289,7 +5986,17 @@ def create_app(
             return None
 
         # -- cheap whole-request caps (before touching the body) --------------
+        # The backup-restore upload is a binary archive streamed to disk by
+        # its (admin-authenticated) handler with its own 1 GB cap; buffering
+        # it here for signature inspection would blow up memory and the
+        # generic 1 MB cap would make restore impossible from off-LAN.
+        # Header caps and path/query signatures still apply.
+        is_restore_upload = (request.method == "POST"
+                             and request.url.path == "/api/backup/restore")
         max_body_bytes = getattr(cfg, "max_body_bytes", 1_048_576)
+        if is_restore_upload:
+            from quota.backup import MAX_ARCHIVE
+            max_body_bytes = MAX_ARCHIVE
         cl = request.headers.get("content-length", "")
         if cl.isascii() and cl.isdecimal():
             # Compare decimal strings so even a long header needs no bigint.
@@ -5308,7 +6015,8 @@ def create_app(
 
         # -- signatures over path / query / body ------------------------------
         body_text = ""
-        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") \
+                and not is_restore_upload:
             body_text = await body.inspect(max_body_bytes)
             if body_text is None:
                 return await _waf_block(request, host, waf_mode,

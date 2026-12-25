@@ -66,10 +66,13 @@ class FakeTc:
 
 def entry(ip: str, device_id: int, user_id: int, down: float = 0.0,
           up: float = 0.0, user_down: float = 0.0,
-          user_up: float = 0.0) -> dict:
+          user_up: float = 0.0, user_priority: str | None = None) -> dict:
     """One rate_map entry (the shape run.py feeds update_state)."""
-    return {"ip": ip, "device_id": device_id, "user_id": user_id,
-            "down": down, "up": up, "user_down": user_down, "user_up": user_up}
+    e = {"ip": ip, "device_id": device_id, "user_id": user_id,
+         "down": down, "up": up, "user_down": user_down, "user_up": user_up}
+    if user_priority is not None:
+        e["user_priority"] = user_priority
+    return e
 
 
 # ---------------------------------------------------------------------------
@@ -1169,3 +1172,136 @@ def test_shaping_off_does_not_retear_down_every_tick():
     fake.calls.clear()
     shaper.update_state([entry("192.168.2.100", 1, 1)], False, 100.0, 20.0)
     assert fake.count("tc", "qdisc", "del") == 0
+
+
+# ---------------------------------------------------------------------------
+# per-person priority classes (high / normal / low)
+# ---------------------------------------------------------------------------
+
+def _class_cmd(fake, dev, classid):
+    """The tc class-add argv for one classid on one device, or None."""
+    for argv in fake.calls:
+        if (argv[:6] == ["tc", "class", "add", "dev", dev, "parent"]
+                and "classid" in argv
+                and argv[argv.index("classid") + 1] == classid):
+            return argv
+    return None
+
+
+def _rate_ceil_prio(argv):
+    def val(key):
+        return argv[argv.index(key) + 1] if key in argv else None
+    return val("rate"), val("ceil"), val("prio")
+
+
+def _priority_entries(**over):
+    """Three people, one device each, on a 90/30 line. Caps: high person
+    capped at 20 down, normal uncapped, low capped at 60 down."""
+    base = [
+        entry("192.168.2.101", 1, 1, user_down=20, user_up=10,
+              user_priority="high"),
+        entry("192.168.2.102", 2, 2, user_priority="normal"),
+        entry("192.168.2.103", 3, 3, user_down=60, user_up=30,
+              user_priority="low"),
+    ]
+    for e in base:
+        e.update(over.get(str(e["user_id"]), {}))
+    return base
+
+
+def test_all_normal_priority_is_identical_to_no_priority():
+    """Zero behavior change: explicit 'normal' everywhere (and an unknown
+    value, normalized to normal) emits exactly the pre-priority commands,
+    in plain and in fair-sharing mode."""
+    for fair in (False, True):
+        runs = []
+        for prio in (None, "normal", "bogus"):
+            fake = FakeTc()
+            shaper = TcShaper(make_cfg(), run_command=fake)
+            shaper.start()
+            fake.calls.clear()
+            shaper.update_state(
+                [entry("192.168.2.101", 1, 1, down=10, user_down=20,
+                       user_priority=prio),
+                 entry("192.168.2.102", 2, 2, user_priority=prio)],
+                True, 90.0, 30.0, fair_sharing=fair)
+            runs.append(fake.calls)
+        assert runs[0] == runs[1] == runs[2]
+        assert not any("prio" in a and a[1] == "class" for a in runs[1])
+
+
+def test_priority_mix_rates_prio_and_caps():
+    fake = FakeTc()
+    shaper = TcShaper(make_cfg(), run_command=fake)
+    shaper.start()
+    shaper.update_state(_priority_entries(), True, 90.0, 30.0)
+    # Download: high rate == ceil == its 20 cap (priority never raises it),
+    # prio 1. Normal: fair guarantee 90/3 devices = 30, ceil = line, prio 3
+    # (its uncapped device gets a leaf inside the ordering). Low: floor
+    # guarantee only, ceil still its 60 cap, prio 5 (surplus last).
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x301")) == ("20mbit", "20mbit", "1")
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x302")) == ("30mbit", "90mbit", "3")
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x303")) == ("0.256mbit", "60mbit", "5")
+    # Device leaves mirror the shape; device ceil is min(device, person).
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x8001"))[:2] == ("20mbit", "20mbit")
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x8002"))[:2] == ("30mbit", "90mbit")
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x8003"))[:2] == ("0.256mbit", "60mbit")
+    # Upload tree (ifb0, 30 total): same ordering, caps still bind.
+    assert _rate_ceil_prio(_class_cmd(fake, "ifb0", "1:0x301")) == ("10mbit", "10mbit", "1")
+    assert _rate_ceil_prio(_class_cmd(fake, "ifb0", "1:0x302")) == ("10mbit", "30mbit", "3")
+    assert _rate_ceil_prio(_class_cmd(fake, "ifb0", "1:0x303")) == ("0.256mbit", "30mbit", "5")
+
+
+def test_priority_device_cap_binds_below_person_cap():
+    """A tighter per-device cap still binds for a high person, and a low
+    person with a tiny cap keeps rate <= ceil."""
+    fake = FakeTc()
+    shaper = TcShaper(make_cfg(), run_command=fake)
+    shaper.start()
+    shaper.update_state(
+        _priority_entries(**{"1": {"down": 5}, "3": {"user_down": 0.1}}),
+        True, 90.0, 30.0)
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x8001"))[:2] == ("5mbit", "5mbit")
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x303"))[:2] == ("0.1mbit", "0.1mbit")
+
+
+def test_uncapped_low_person_gets_leaf_not_default_class():
+    """An uncapped low person must not escape via the default class."""
+    fake = FakeTc()
+    shaper = TcShaper(make_cfg(), run_command=fake)
+    shaper.start()
+    shaper.update_state(
+        [entry("192.168.2.101", 1, 1, user_priority="low"),
+         entry("192.168.2.102", 2, 2, user_priority="normal")],
+        True, 90.0, 30.0)
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x301")) == ("0.256mbit", "90mbit", "5")
+    assert fake.has("tc", "filter", "add", "dev", "eth0", "parent", "1:",
+                    "protocol", "ip", "prio", "2", "u32", "match", "ip",
+                    "dst", "192.168.2.101", "flowid", "1:0x8001")
+
+
+def test_priority_in_fair_sharing_mode_keeps_normal_guarantee():
+    """VPN fair-sharing + priority: normal keeps its fair guarantee, high
+    is served up to its cap first, low drops to the floor; ceils unchanged."""
+    fake = FakeTc()
+    shaper = TcShaper(make_cfg(), run_command=fake)
+    shaper.start()
+    shaper.update_state(_priority_entries(), True, 90.0, 30.0,
+                        fair_sharing=True)
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x301")) == ("20mbit", "20mbit", "1")
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x302")) == ("30mbit", "90mbit", "3")
+    assert _rate_ceil_prio(_class_cmd(fake, "eth0", "1:0x303")) == ("0.256mbit", "60mbit", "5")
+
+
+def test_priority_change_rebuilds_tree():
+    """The state signature covers priority: flipping one person rebuilds."""
+    fake = FakeTc()
+    shaper = TcShaper(make_cfg(), run_command=fake)
+    shaper.start()
+    shaper.update_state(_priority_entries(), True, 90.0, 30.0)
+    fake.calls.clear()
+    shaper.update_state(_priority_entries(), True, 90.0, 30.0)
+    assert fake.calls == []  # unchanged: signature gate, kernel untouched
+    flipped = _priority_entries(**{"3": {"user_priority": "normal"}})
+    shaper.update_state(flipped, True, 90.0, 30.0)
+    assert _class_cmd(fake, "eth0", "1:0x303") is not None

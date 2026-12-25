@@ -1,10 +1,12 @@
-"""Tests for the DNS rules pagination (Security -> DNS & ad blocking).
+"""Tests for the DNS rules list paging (Security -> DNS & ad blocking).
 
-The rules list is paginated client-side, 50 rows per page, in
-``web/js/pages/securityDns.js`` using the pure helper in
-``web/js/core/pager.js``. These tests run the node helper tests and assert
-statically that the rules rows are sliced (no bare ``dns.rules.map``) and
-that the pager strings exist in both i18n files.
+The rules list is searched and paged on the SERVER (``q``/``limit``/
+``offset`` on ``GET /api/dns/rules``) — the tab must never fetch every row
+and slice client-side, because one imported blocklist can be tens of
+thousands of rows. These tests assert statically that the tab asks the
+server for one page and that the search/group strings exist in both i18n
+files. The pager helper's own node tests still run: the helper stays for
+other lists even though this tab no longer slices with it.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ UI = ROOT / "web"
 PAGER_TEST = UI / "js" / "core" / "pager.test.mjs"
 SECURITY_DNS = UI / "js" / "pages" / "securityDns.js"
 
-PAGE_KEYS = ("dns.page.prev", "dns.page.next", "dns.page.of")
+PAGE_KEYS = ("dns.page.prev", "dns.page.next", "dns.page.of",
+             "dns.search", "dns.group.imported", "dns.import.ip")
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
@@ -35,11 +38,12 @@ def test_pager_node_tests_pass():
     assert res.returncode == 0, res.stdout + res.stderr
 
 
-def test_rules_list_is_sliced_not_rendered_whole():
+def test_rules_list_is_paged_on_the_server_not_fetched_whole():
     src = SECURITY_DNS.read_text(encoding="utf-8")
-    assert "dns.rules.map(" not in src, "rules list is rendered without paging"
-    assert "pageSlice(" in src
-    assert "pageCount(" in src
+    assert "pageSlice(" not in src, "rules list is sliced client-side again"
+    assert 'api.get("/api/dns/rules")' not in src, "rules fetched unpaged"
+    assert "limit" in src and "offset" in src and '"q"' in src
+    assert "/api/dns/rules/group" in src
 
 
 def test_pager_i18n_keys_exist_in_both_languages():

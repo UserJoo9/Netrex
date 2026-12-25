@@ -76,7 +76,7 @@ def _link(root: Path, name: str, ifindex: int, *, carrier: int,
     (path / "operstate").write_text(f"{state}\n", encoding="ascii")
 
 
-def test_nic_move_reconciles_config_dnsmasq_and_shaper(tmp_path, monkeypatch):
+def _make_gateway(tmp_path, monkeypatch, ensure_infrastructure):
     sysfs = tmp_path / "sys-class-net"
     sysfs.mkdir()
     _link(sysfs, "eno1", 2, carrier=0, state="down")
@@ -95,19 +95,12 @@ def test_nic_move_reconciles_config_dnsmasq_and_shaper(tmp_path, monkeypatch):
 
     infra_calls = []
 
-    def ensure_infrastructure(**kwargs):
+    def ensure(**kwargs):
         infra_calls.append(kwargs["lan_selection"])
-        change = reconcile_dnsmasq(
-            kwargs["lan_selection"], replacement=None, ipv6_fragment=None,
-            expect_ipv6=False, force_restart=False,
-            paths=host.paths, run=host,
-        )
-        return change.binding.healthy
+        return ensure_infrastructure(host, **kwargs)
 
     monkeypatch.setattr(
-        "quota.startup_health.ensure_network_infrastructure",
-        ensure_infrastructure,
-    )
+        "quota.startup_health.ensure_network_infrastructure", ensure)
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump({
@@ -143,6 +136,21 @@ def test_nic_move_reconciles_config_dnsmasq_and_shaper(tmp_path, monkeypatch):
     gateway._lan_lock = asyncio.Lock()
     gateway._shaping_lock = asyncio.Lock()
     gateway.shaper = FakeShaper()
+    return gateway, host, config_path, selection_calls, infra_calls
+
+
+def _ensure_ok(host, **kwargs):
+    change = reconcile_dnsmasq(
+        kwargs["lan_selection"], replacement=None, ipv6_fragment=None,
+        expect_ipv6=False, force_restart=False,
+        paths=host.paths, run=host,
+    )
+    return change.binding.healthy
+
+
+def test_nic_move_reconciles_config_dnsmasq_and_shaper(tmp_path, monkeypatch):
+    gateway, host, config_path, selection_calls, infra_calls = _make_gateway(
+        tmp_path, monkeypatch, _ensure_ok)
 
     status = asyncio.run(gateway._reconcile_lan_bindings("manual"))
 
@@ -158,3 +166,65 @@ def test_nic_move_reconciles_config_dnsmasq_and_shaper(tmp_path, monkeypatch):
     assert persisted["dhcp"]["interface"] == expected
     assert status["state"] == "healthy"
     assert status["active"] == status["dhcp_v4"] == status["shaper"] == expected
+
+
+    # the manual repair says what it changed, on the card (not only a toast)
+    repair = status["last_repair"]
+    assert repair["ok"] is True
+    assert repair["attempted"] == ["detect-lan", "verify-dhcp", "verify-shaper"]
+    changed = {(c["field"], c["from"], c["to"]) for c in repair["changed"]}
+    assert ("configured", "eno1", expected) in changed
+    assert ("dhcp_v4", "eno1", expected) in changed
+    assert ("shaper", "eno1", expected) in changed
+    assert status["reason"] == "" and status["reason_code"] == ""
+
+
+def test_manual_repair_failure_reason_names_both_cards(tmp_path, monkeypatch):
+    """DHCP stays on the old card after the restart: the status must say
+    which card it is on, which card it should be on, what was tried and
+    what to do — not just repeat the probe evidence."""
+    def ensure_stuck(host, **kwargs):
+        # dnsmasq restarts but its socket never moves off eno1
+        real_call = host.__class__.__call__
+
+        def stuck(argv):
+            if argv == ["systemctl", "restart", "dnsmasq"]:
+                host.calls.append(argv)
+                return 0, ""
+            return real_call(host, argv)
+
+        try:
+            change = reconcile_dnsmasq(
+                kwargs["lan_selection"], replacement=None, ipv6_fragment=None,
+                expect_ipv6=False, force_restart=False,
+                paths=host.paths, run=stuck,
+            )
+            return change.binding.healthy
+        except Exception as exc:  # mirrors ensure_network_infrastructure
+            kwargs["problems"].append(
+                f"DHCP server (dnsmasq) could not be bound to "
+                f"{kwargs['lan_selection'].name}: {exc}")
+            return False
+
+    gateway, host, _config, _sel, _infra = _make_gateway(
+        tmp_path, monkeypatch, ensure_stuck)
+    # the live socket probe in run.py uses the same fake host
+    real_call = host.__class__.__call__
+    monkeypatch.setattr(
+        gateway_module, "_default_run_command",
+        lambda argv: (0, "") if argv == ["systemctl", "restart", "dnsmasq"]
+        else real_call(host, argv))
+
+    status = asyncio.run(gateway._reconcile_lan_bindings("manual"))
+
+    assert status["state"] == "degraded"
+    assert status["active"] == "enp10s0f1"
+    assert status["dhcp_v4"] == "eno1"
+    assert status["reason_code"] == "dhcp-mismatch"
+    assert "listening on eno1" in status["reason"]
+    assert "LAN card is enp10s0f1" in status["reason"]
+    assert "press repair again" in status["reason"]
+    assert status["reason"] != "interface-scoped DHCP sockets"
+    repair = status["last_repair"]
+    assert repair["ok"] is False
+    assert "verify-dhcp" in repair["attempted"]

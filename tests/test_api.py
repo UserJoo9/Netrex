@@ -2735,6 +2735,11 @@ def test_updates_round_trip(tmp_path, signed_release):
             assert r.status_code == 200, r.text
             assert r.json()["ok"] is False
             assert not installed
+            # the failed attempt is visible on the Updates tab, with a reason
+            attempt = c.get("/api/updates").json()["last_attempt"]
+            assert attempt["result"] == "failure"
+            assert attempt["version"] == "0.3.1"
+            assert attempt["reason"]
 
             signed_release["SHA256SUMS.sig"] = signature
             r = c.post("/api/updates/install")
@@ -2744,6 +2749,7 @@ def test_updates_round_trip(tmp_path, signed_release):
             st = c.get("/api/updates").json()
             assert st["available"] is False  # latest cleared after install
             assert st["last_install"]
+            assert st["last_attempt"]["result"] == "success"
     finally:
         _get_loop().run_until_complete(database.close())
 
@@ -2775,7 +2781,7 @@ def test_porn_preset_enable_disable(client):
     # Verify GET /api/dns/rules excludes preset rules by default
     r_rules = c.get("/api/dns/rules")
     assert r_rules.status_code == 200
-    assert r_rules.json() == []
+    assert r_rules.json()["rules"] == [] and r_rules.json()["total"] == 0
 
     # Disable porn preset
     r = c.post("/api/dns/presets/porn/disable", json={"scope": "global"})
@@ -3133,6 +3139,50 @@ def test_ipv6_probe_can_be_supplied_late_through_a_getter(tmp_path):
         assert c.post("/api/network/ipv6/probe").json()["last_probe_status"] == "isp_no_ipv6"
         assert c.get("/api/network/ipv6/status").json()["last_probe_status"] == "isp_no_ipv6"
     _get_loop().run_until_complete(database.close())
+
+
+def test_ipv6_toggle_endpoint_and_truthful_off_status(tmp_path):
+    """The ULA toggle applies through the gateway callback, and with local
+    IPv6 off (no probe running) the status says so instead of the old
+    hardcoded lan_ipv6_enabled=True."""
+    state = {"enabled": False, "prefix": "fd00:da7a:2::/64",
+             "gateway": "fd00:da7a:2::1"}
+    applied = []
+
+    async def fake_apply(enabled):
+        applied.append(enabled)
+        state["enabled"] = enabled
+
+    database = _db.Database(tmp_path / "ipv6-toggle.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder,
+                     ipv6_probe=lambda: None,
+                     ipv6_state_getter=lambda: dict(state),
+                     ipv6_apply=fake_apply)
+    with TestClient(app) as c:
+        _login(c)
+        st = c.get("/api/network/ipv6/status").json()
+        assert st["lan_ipv6_enabled"] is False and st["ipv6_mode"] == "off"
+        assert st["last_probe_status"] == "disabled"
+        st = c.post("/api/network/ipv6/toggle", json={"enabled": True}).json()
+        assert applied == [True]
+        assert st["lan_ipv6_enabled"] is True and st["ipv6_mode"] == "checking"
+        st = c.post("/api/network/ipv6/toggle", json={"enabled": False}).json()
+        assert applied == [True, False] and st["ipv6_mode"] == "off"
+    _get_loop().run_until_complete(database.close())
+
+    # Without a gateway callback the toggle is unavailable, not a fake success.
+    database2 = _db.Database(tmp_path / "ipv6-toggle2.db")
+    _get_loop().run_until_complete(database2.connect())
+    app2 = create_app(database2, QuotaService(database2, timezone="Africa/Cairo"),
+                      SnapshotHolder())
+    with TestClient(app2) as c:
+        _login(c)
+        assert c.post("/api/network/ipv6/toggle",
+                      json={"enabled": False}).status_code == 503
+    _get_loop().run_until_complete(database2.close())
 
 
 
@@ -3890,3 +3940,218 @@ def test_dashboard_vpn_route_tags(client):
     assert all(d["vpn_route"] == "" for d in devs if d["gateway"])
     c.post("/api/network", json={"vpn_share": False})
     assert set(routes()[0].values()) == {""}
+
+
+def test_user_shaping_priority_round_trip_and_validation(client):
+    c, db, _ = client
+    _login(c)
+    # Default is normal when not sent at create.
+    uid = c.post("/api/users", json={"name": "Prio"}).json()["id"]
+    u = next(x for x in c.get("/api/users").json() if x["id"] == uid)
+    assert u["shaping_priority"] == "normal"
+    # Create with a priority, then patch it; caps are untouched by it.
+    uid2 = c.post("/api/users", json={
+        "name": "Prio2", "shaping_priority": "high",
+        "limit_down_mbps": 20}).json()["id"]
+    u = next(x for x in c.get("/api/users").json() if x["id"] == uid2)
+    assert u["shaping_priority"] == "high"
+    assert u["limit_down_mbps"] == 20.0
+    assert c.patch(f"/api/users/{uid2}",
+                   json={"shaping_priority": "low"}).status_code == 200
+    u = next(x for x in c.get("/api/users").json() if x["id"] == uid2)
+    assert u["shaping_priority"] == "low"
+    assert u["limit_down_mbps"] == 20.0
+    # Invalid values are rejected on create and patch, and change nothing.
+    assert c.post("/api/users", json={
+        "name": "Bad", "shaping_priority": "urgent"}).status_code == 422
+    assert c.patch(f"/api/users/{uid2}",
+                   json={"shaping_priority": "urgent"}).status_code == 422
+    u = next(x for x in c.get("/api/users").json() if x["id"] == uid2)
+    assert u["shaping_priority"] == "low"
+
+
+def test_wan_renew_save_is_visible_immediately(tmp_path):
+    """Reported on 0.6.7: turning the automatic-renewal toggle on and pressing
+    Save showed it off again, and changing the interval from 15 to 5 saved but
+    came back 15. The save was stored, but the WAN tab reads its values from
+    the maintenance snapshot, which is rebuilt only every 15 s — so the reload
+    right after saving re-read the pre-save values. Saving must publish the new
+    schedule into the live snapshot."""
+    database = _db.Database(tmp_path / "wan-renew-live.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    base = {"topology": "wan", "configured": "wan", "source": "dashboard",
+            "ppp0": "up", "ppp_ip": "1.2.3.4", "ppp_peer": "",
+            "renew_enabled": False, "renew_minutes": 15, "renew_last": ""}
+    holder.swap(EngineSnapshot(wan_status=base))
+    app = create_app(database, service, holder)
+    with TestClient(app) as c:
+        c.post("/api/login", json={"password": "admin"})
+        assert c.get("/api/wan").json()["renew_enabled"] is False
+
+        # the exact two reports: toggle on, and 15 -> 5
+        r = c.post("/api/wan/renew-config", json={"enabled": True, "minutes": 5})
+        assert r.status_code == 200, r.text
+        live = c.get("/api/wan").json()
+        assert live["renew_enabled"] is True, "the toggle must stay on after saving"
+        assert live["renew_minutes"] == 5, "the saved interval must survive the reload"
+        # the dashboard payload the UI reloads reads the same snapshot
+        assert c.get("/api/dashboard").json()["wan"]["renew_minutes"] == 5
+
+        # and turning it back off is visible just as fast
+        c.post("/api/wan/renew-config", json={"enabled": False, "minutes": 30})
+        live = c.get("/api/wan").json()
+        assert live["renew_enabled"] is False and live["renew_minutes"] == 30
+    _get_loop().run_until_complete(database.close())
+
+
+def test_wan_apply_is_visible_immediately(tmp_path):
+    """The mode switch must not snap back after a successful apply.
+
+    REGRESSION (0.6.7 class): POST /api/wan wrote the preference and returned
+    the new ``configured`` value, but the WAN tab reads the mode from the
+    maintenance snapshot, which is rebuilt only every 15 s. The page reloads
+    /api/wan right after the apply, so it read the PRE-apply snapshot and the
+    switch flipped back to the old mode until the next tick.
+    """
+    database = _db.Database(tmp_path / "wan-apply.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    holder.swap(EngineSnapshot(wan_status={
+        "topology": "lan", "configured": "lan", "source": "config",
+        "pending": None, "ppp0": "n/a", "ppp_ip": "", "ppp_peer": "",
+    }))
+    app = create_app(database, service, holder)
+    with TestClient(app) as c:
+        _login_wan(c)   # the WAN gate refuses a factory-default password
+        r = c.post("/api/wan", json={"topology": "wan"})
+        assert r.status_code == 200, r.text
+        assert r.json()["configured"] == "wan"
+
+        live = c.get("/api/wan").json()
+        assert live["configured"] == "wan", "the switch must stay on after applying"
+        assert live["pending"] == "wan"
+        assert live["source"] == "dashboard"
+        # the WS-pushed copy of the same status agrees
+        assert c.get("/api/dashboard").json()["wan"]["configured"] == "wan"
+        # the effective mode is still the old one: it changes on the restart
+        assert live["topology"] == "lan"
+
+        # and going back to LAN is visible just the same
+        assert c.post("/api/wan", json={"topology": "lan"}).status_code == 200
+        assert c.get("/api/wan").json()["configured"] == "lan"
+    _get_loop().run_until_complete(database.close())
+
+
+def test_adopted_rogue_leaves_the_live_list(tmp_path):
+    """Adopting an unmanaged host must remove it from the list at once.
+
+    REGRESSION: the list is rebuilt by the 60 s LAN scan and re-published from
+    the gateway cache on every 15 s tick, so a just-adopted host stayed on the
+    People card with its "Manage" button — and that second click answered 409
+    "this device is already managed" right after the first click had worked.
+    """
+    database = _db.Database(tmp_path / "rogue.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    rogue = RogueHost(ip="192.168.1.77", mac="de:ad:be:ef:00:01", vendor="X")
+    holder.swap(EngineSnapshot(
+        rogue=[rogue],
+        wan_status={"topology": "lan", "configured": "lan", "source": "config"}))
+    forgotten = []
+    app = create_app(database, service, holder,
+                     rogue_forget=forgotten.append)
+    with TestClient(app) as c:
+        _login(c)
+        before = c.get("/api/dashboard").json()["rogue"]
+        assert [r["mac"] for r in before] == ["de:ad:be:ef:00:01"]
+
+        r = c.post("/api/rogue/adopt",
+                   json={"mac": "de:ad:be:ef:00:01", "ip": "192.168.1.77",
+                         "name": "adopted"})
+        assert r.status_code == 201, r.text
+
+        assert c.get("/api/dashboard").json()["rogue"] == [], \
+            "the adopted host must not stay listed as unmanaged"
+        assert "de:ad:be:ef:00:01" in [d["mac"] for d in c.get("/api/devices").json()]
+        assert forgotten == ["de:ad:be:ef:00:01"], \
+            "the scan cache must be cleared too, or the next tick puts it back"
+    _get_loop().run_until_complete(database.close())
+
+
+def test_guest_status_does_not_crash_for_a_known_device(tmp_path):
+    """The portal status must answer for a device that HAS a lease.
+
+    REGRESSION: the route read ``guest`` off the Device row, which has no such
+    field (guests are people), so every request from a known device raised
+    AttributeError and returned 500 — the captive portal could not tell anyone
+    whether they were waiting for approval, on any real box. Found by the
+    coverage sweep as soon as a device was resolvable from the client address.
+    """
+    import sqlite3
+    database = _db.Database(tmp_path / "gueststatus.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder)
+    with TestClient(app, client=("192.168.2.44", 51234)) as c:
+        _login(c)
+        r = c.post("/api/devices", json={"mac": "aa:bb:cc:00:55:01",
+                                         "name": "Portal probe",
+                                         "quota_mode": "fixed", "fixed_gb": 5})
+        assert r.status_code == 201, r.text
+        user_id = r.json()["user_id"]
+        # the lease is what the portal resolves a person by (dnsmasq owns this
+        # table in production; here the test writes it the same shape)
+        conn = sqlite3.connect(tmp_path / "gueststatus.db")
+        conn.execute("INSERT INTO leases (mac, ip, lease_start, lease_end) "
+                     "VALUES (?,?,?,?)",
+                     ("aa:bb:cc:00:55:01", "192.168.2.44", time.time(),
+                      time.time() + 3600))
+        conn.commit()
+        conn.close()
+        # a NORMAL household device: this is the case that crashed, because
+        # the short-circuit only reached ``dev.guest`` when the person was not
+        # a guest — i.e. for every ordinary device on the box
+        r = c.get("/api/guest/status")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["ip"] == "192.168.2.44"
+        assert body["mac"] == "aa:bb:cc:00:55:01", body
+        assert body["is_guest"] is False
+        assert body["status"] in ("approved", "pending", "blocked", "ok")
+    _get_loop().run_until_complete(database.close())
+
+
+def test_milestone_notify_rejects_an_unknown_milestone(tmp_path):
+    """An unknown milestone is a 400, never a 500.
+
+    REGRESSION: the service validates the milestone and raises ValueError; the
+    route did not catch it, so a bad value surfaced as an internal error.
+    """
+    database = _db.Database(tmp_path / "milestone.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder)
+
+    async def _seed():
+        dev = await database.upsert_device("aa:bb:cc:00:55:02", "Milestone probe",
+                                           _db.QUOTA_FIXED, 5.0)
+        await database.upsert_lease(dev.mac, "192.168.2.45", 24)
+        return dev
+
+    dev = _get_loop().run_until_complete(_seed())
+    with TestClient(app, client=("192.168.2.45", 51235)) as c:
+        r = c.post("/api/milestone/notify",
+                   json={"user_id": dev.user_id, "milestone": 90})
+        assert r.status_code == 400, r.text
+        assert "milestone" in r.json()["detail"]
+        # a real milestone still works
+        r = c.post("/api/milestone/notify",
+                   json={"user_id": dev.user_id, "milestone": 75})
+        assert r.status_code == 200, r.text
+    _get_loop().run_until_complete(database.close())

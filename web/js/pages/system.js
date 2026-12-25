@@ -2,7 +2,7 @@ import { h, icon } from "../core/dom.js";
 import { t } from "../core/i18n.js";
 import { getPrefs, setPref, ACCENTS, TONES, PARTICLES, effTheme } from "../core/prefs.js";
 import { chip } from "../components/ui.js";
-import { accountTab, updatesTab, logsTab, powerTab } from "./systemTabs.js";
+import { accountTab, updatesTab, backupTab, logsTab, powerTab } from "./systemTabs.js";
 
 let tab = "appearance";
 export const showSystemTab = (k) => { tab = k; };
@@ -12,7 +12,17 @@ function appearance(ctx) {
   const opts = (key, list, withPv) => h("div", { class: "opts" }, list.map(([v, label, desc, pv]) =>
     h("button", { type: "button", class: "opt" + (p[key] === v ? " on" : ""), "aria-pressed": String(p[key] === v), onclick: () => { setPref(key, v); ctx.rerender(true); } },
       pv ? h("span", { class: "pv " + pv }) : null, h("span", {}, h("b", {}, label), desc ? h("span", {}, desc) : null))));
+  const preset = (label, desc, particles, fx) => {
+    const on = p.particles === particles && p.fx === fx;
+    return h("button", { type: "button", class: "opt" + (on ? " on" : ""), "aria-pressed": String(on),
+      onclick: () => { setPref("particles", particles); setPref("fx", fx); ctx.rerender(true); } },
+      h("span", {}, h("b", {}, label), h("span", {}, desc)));
+  };
   return h("div", { class: "grid" },
+      h("section", { class: "card c12" }, h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("sys.preset")), h("span", { class: "sub" }, t("sys.preset.d")))),
+        h("div", { class: "opts" },
+          preset(t("sys.preset.fast"), t("sys.preset.fast.d"), "off", "off"),
+          preset(t("sys.preset.rich"), t("sys.preset.rich.d"), "mesh", "rich"))),
       h("section", { class: "card c6" }, h("header", { class: "card-h" }, h("h3", {}, t("sys.mode"))),
         opts("theme", [["dark", t("sys.theme.dark"), "", "dk"], ["light", t("sys.theme.light"), "", "lt"], ["auto", t("sys.theme.auto"), "", "au"]])),
       h("section", { class: "card c12" }, h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("sys.tone")), h("span", { class: "sub" }, t("sys.tone.d")))),
@@ -46,8 +56,8 @@ function appearance(ctx) {
 }
 
 export default function system(ctx) {
-  const tabs = ["appearance", "account", "updates", "logs", "power"];
+  const tabs = ["appearance", "account", "updates", "backup", "logs", "power"];
   return h("div", { class: "page" },
     h("div", { class: "tabs", role: "tablist" }, tabs.map((k) => h("button", { type: "button", role: "tab", class: tab === k ? "on" : "", "aria-selected": String(tab === k), onclick: () => { tab = k; ctx.touch(); } }, t("sys.tab." + k)))),
-    tab === "account" ? accountTab(ctx) : tab === "updates" ? updatesTab(ctx) : tab === "logs" ? logsTab(ctx) : tab === "power" ? powerTab(ctx) : appearance(ctx));
+    tab === "account" ? accountTab(ctx) : tab === "updates" ? updatesTab(ctx) : tab === "backup" ? backupTab(ctx) : tab === "logs" ? logsTab(ctx) : tab === "power" ? powerTab(ctx) : appearance(ctx));
 }

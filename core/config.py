@@ -66,13 +66,16 @@ class DhcpConfig:
     #: The box's static uplink IP + prefix on the router's LAN (e.g. 192.168.1.110/24).
     uplink_ip: str = ""
     lan_cidr: int = 24
-    #: IPv6 Dual-Stack settings
+    #: IPv6 Dual-Stack settings. ``ipv6_enable`` is the master switch for the
+    #: local ULA broadcast (SLAAC + DHCPv6); the dashboard's Internet page
+    #: toggles it and writes the choice back here. Default ON, as before.
+    #: (The old ``ipv6_enable_ra`` key never did anything and was removed;
+    #: the loader ignores unknown keys, so old config files still load.)
     ipv6_enable: bool = True
     ipv6_prefix: str = "fd00:da7a:2::/64"
     ipv6_gateway: str = "fd00:da7a:2::1"
     ipv6_pool_start: str = "::100"
     ipv6_pool_end: str = "::ffff"
-    ipv6_enable_ra: bool = True
     #: How often the ISP-IPv6 reachability probe runs (seconds). Short on
     #: purpose: it is one TCP connect, and the verdict opens/closes the IPv6
     #: WAN gate — a day-long gap would leave clients stalled on a dead route.
@@ -154,6 +157,11 @@ class EngineConfig:
 @dataclass
 class BundleConfig:
     total_gb: float = 140.0
+    #: Quota unit: "gib" (1024**3 bytes, historical default) or "gb"
+    #: (1000**3, how most ISPs count their bundle — issue #155). The
+    #: dashboard toggle stores DB setting "quota_unit", which wins over
+    #: this seed on restart. Stored quota numbers are in this unit.
+    unit: str = "gib"
     reset_day: int = 1  # 1-31, day-of-month the ISP bundle resets
     #: "renew_day" (reset on reset_day) or "end_of_month" (calendar month).
     period_type: str = "renew_day"
@@ -624,6 +632,29 @@ class MigrationConfig:
 
 
 @dataclass
+class BackupConfig:
+    """Scheduled config + data backups (quota/backup.py, System > Backup).
+
+    These are only the DEFAULTS: the dashboard toggle / cadence / retention
+    live in DB settings (``backup_enabled`` etc.) and win once saved, like
+    the update toggles. ``enabled: false`` here just means a fresh box does
+    not schedule backups until the admin turns them on in the dashboard;
+    manual backup / export / restore always work. Archives land in
+    ``<db dir>/backups/`` and are pruned to ``keep`` copies AND
+    ``max_total_mb`` in total (the newest copy is always kept), so they can
+    never fill the disk.
+    """
+
+    enabled: bool = True
+    #: Hours between scheduled backups (dashboard can change it).
+    interval_hours: int = 24
+    #: Dated archives to keep (dashboard can change it).
+    keep: int = 7
+    #: Total size cap for the backups folder, MB.
+    max_total_mb: int = 1024
+
+
+@dataclass
 class Config:
     db_path: str = "data/quota.db"
     log_file: str = "logs/quota.log"
@@ -642,6 +673,7 @@ class Config:
     firewall: FirewallConfig = field(default_factory=FirewallConfig)
     waf: WafConfig = field(default_factory=WafConfig)
     migration: MigrationConfig = field(default_factory=MigrationConfig)
+    backup: BackupConfig = field(default_factory=BackupConfig)
     timezone: str = ""  # empty => system local timezone
 
 

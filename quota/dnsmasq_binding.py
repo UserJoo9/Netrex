@@ -120,6 +120,58 @@ def probe_dhcp_binding(*, run: RunCommand, expect_ipv6: bool,
     return DhcpBinding(healthy, v4_iface, v6_iface if expect_ipv6 else "", evidence)
 
 
+def describe_binding_problem(binding: DhcpBinding, expected_interface: str,
+                             expect_ipv6: bool = False) -> tuple[str, str]:
+    """(reason_code, actionable message) for an unhealthy binding.
+
+    The probe's ``evidence`` says how health was judged ("interface-scoped
+    DHCP sockets"); shown to an admin as the failure reason it explains
+    nothing. This names the expected card vs the card DHCP is actually on,
+    what repair already tried, and what to do next. The code lets the
+    dashboard render the same explanation in the admin's language.
+    """
+    if binding.healthy:
+        return "", ""
+    expected = expected_interface or "the LAN card"
+    tried = (f"Repair already pointed DHCP/DNS at {expected}, checked the "
+             f"configuration and restarted it")
+    if binding.evidence == "dnsmasq is not active":
+        return "dhcp-down", (
+            f"The DHCP/DNS service (dnsmasq) is not running, so devices "
+            f"cannot get addresses from {expected}. {tried}, but the service "
+            f"did not stay up. Press repair again; if it stays down, check "
+            f"the service on the box (systemctl status dnsmasq) or restart "
+            f"the box.")
+    if binding.evidence == "dnsmasq DHCP socket ports are missing":
+        return "dhcp-socket-missing", (
+            f"The DHCP/DNS service is running but is not listening for DHCP "
+            f"requests on {expected}. {tried}, but no DHCP socket appeared. "
+            f"Another DHCP server may be holding the port, or the service "
+            f"failed to bind. Press repair again; if it stays, check the "
+            f"service on the box (systemctl status dnsmasq).")
+    actual = binding.ipv4_interface or binding.ipv6_interface
+    if actual and actual != expected_interface:
+        return "dhcp-mismatch", (
+            f"DHCP is listening on {actual}, but the LAN card is "
+            f"{expected}. {tried}, but it stayed on {actual}, so the "
+            f"previous settings were put back. Check that {expected} is "
+            f"the card wired to your devices (cable plugged in, link light "
+            f"on), then press repair again. If it still stays on {actual}, "
+            f"restart the box and repair once more.")
+    if expect_ipv6 and binding.ipv6_interface \
+            and binding.ipv6_interface != expected_interface:
+        return "dhcp-mismatch", (
+            f"DHCPv6 is listening on {binding.ipv6_interface}, but the LAN "
+            f"card is {expected}. {tried}, but it stayed on "
+            f"{binding.ipv6_interface}. Check that {expected} is the card "
+            f"wired to your devices, then press repair again.")
+    return "dhcp-unverified", (
+        f"Netrex could not confirm that DHCP is listening on {expected} "
+        f"(no card-scoped DHCP socket was visible). {tried}. Check that "
+        f"{expected} is the card wired to your devices, then press repair "
+        f"again; if it still cannot be confirmed, restart the box.")
+
+
 def _replace_interface(text: str, interface: str) -> str:
     lines = text.splitlines()
     output: list[str] = []
@@ -239,7 +291,9 @@ def reconcile_dnsmasq(selection: LanSelection, *, replacement: str | None,
         verified = probe_dhcp_binding(run=run, expect_ipv6=expect_ipv6,
                                       expected_interface=selection.name)
         if not verified.healthy:
-            raise DnsmasqError(f"dnsmasq binding verification failed: {verified.evidence}")
+            _code, message = describe_binding_problem(
+                verified, selection.name, expect_ipv6)
+            raise DnsmasqError(f"dnsmasq binding verification failed: {message}")
     except Exception as exc:
         restored = _restore(before)
         # Legacy backups may contain duplicate dnsmasq directives. Keep them

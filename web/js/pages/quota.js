@@ -5,15 +5,19 @@ import { bar, chip } from "../components/ui.js";
 import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
 import { dailyMasterCard, freeModeCard } from "../components/dailyPlan.js";
+import { deviceLabel, personLabel } from "../core/display.js";
+import { draftForUnit } from "../core/quotaDraft.js";
 
-let draft = null, topup = "", armedReset = false, armedDel = null, busy = false;
+let draft = null, draftUnit = "", topup = "", armedReset = false, armedDel = null, busy = false;
 const DAY = 86400;
 
 export default function quota(ctx) {
   const d = ctx.dashboard;
   if (!d) return h("div", { class: "page" }, h("div", { class: "skeleton", style: { height: "260px" } }));
   const b = d.bundle, users = d.users || [];
-  if (!draft) draft = { total_gb: b.base_total_gb ?? b.total_gb, reset_day: b.reset_day ?? 0, period_type: b.period_type === "end_of_month" ? "end_of_month" : "renew_day" };
+  // Kept while the person types; re-seeded when the payload's unit changed
+  // (see core/quotaDraft.js — a kept draft would save a pre-conversion number).
+  ({ draft, draftUnit } = draftForUnit(draft, draftUnit, b));
   const run = (fn, ok) => async () => {
     if (busy) return; busy = true;
     try { await fn(); toast(ok || t("q.saved")); await ctx.refresh(); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } finally { busy = false; ctx.touch(); }
@@ -23,6 +27,18 @@ export default function quota(ctx) {
   const reset = h("input", { class: "input", type: "number", min: "0", max: "31", step: "1", value: String(draft.reset_day), oninput: (e) => { draft.reset_day = parseInt(e.target.value || "0", 10); } });
   const ptype = h("select", { class: "select", onchange: (e) => { draft.period_type = e.target.value; } },
     ["renew_day", "end_of_month"].map((v) => h("option", { value: v, selected: draft.period_type === v }, t("q.period." + v))));
+  const unitSel = h("select", { class: "select", onchange: (e) => {
+    const next = e.target.value, prev = b.unit || "gib";
+    if (next === prev) return;
+    // The switch converts every stored quota, so it changes the numbers on
+    // screen for everyone: say that before applying it.
+    if (!window.confirm(t("q.unit.warn").replace("{unit}", t("q.unit." + next)))) {
+      e.target.value = prev;
+      return;
+    }
+    run(() => api.post("/api/bundle", { unit: next }))();
+  } },
+    ["gib", "gb"].map((v) => h("option", { value: v, selected: (b.unit || "gib") === v }, t("q.unit." + v))));
   const save = run(async () => {
     if (!(draft.total_gb > 0)) throw new Error(t("q.total"));
     await api.post("/api/bundle", { total_gb: draft.total_gb, reset_day: draft.reset_day, period_type: draft.period_type }); draft = null;
@@ -35,8 +51,8 @@ export default function quota(ctx) {
   };
 
   const packs = b.recharges || [];
-  const who = (p) => p.target_type === "user" ? (users.find((u) => u.id === p.target_id)?.name || "#" + p.target_id)
-    : p.target_type === "device" ? (users.flatMap((u) => u.devices || []).find((x) => x.id === p.target_id)?.name || "#" + p.target_id) : t("q.pack.all");
+  const who = (p) => p.target_type === "user" ? personLabel(users.find((u) => u.id === p.target_id))
+    : p.target_type === "device" ? deviceLabel(users.flatMap((u) => u.devices || []).find((x) => x.id === p.target_id)) : t("q.pack.all");
   const expiry = (p) => { const dl = Math.ceil((p.expires_at * 1000 - Date.now()) / 86400000); return dl > 0 ? `${num(dl, 0)} ${t("common.days")}` : "–"; };
   const delPack = (p) => h("button", { type: "button", class: "btn danger sm" + (armedDel === p.id ? " armed" : ""), "aria-label": t("q.pack.del"),
     onclick: async (ev) => {
@@ -53,7 +69,9 @@ export default function quota(ctx) {
     const tgtF = field(t("q.pack.who"), tgt); tgtF.hidden = true;
     const fill = () => {
       const v = tt.value; tgtF.hidden = v === "all";
-      const opts = v === "user" ? users.map((u) => [u.id, u.name]) : users.flatMap((u) => (u.devices || []).map((x) => [x.id, `${x.name || x.mac} · ${u.name}`]));
+      // Pack targets are people/household devices — never the gateway box.
+      const people = users.filter((u) => !u.protected);
+      const opts = v === "user" ? people.map((u) => [u.id, personLabel(u)]) : people.flatMap((u) => (u.devices || []).filter((x) => !x.gateway).map((x) => [x.id, `${deviceLabel(x)} · ${personLabel(u)}`]));
       tgt.replaceChildren(...opts.map(([id, n]) => h("option", { value: id }, n)));
     };
     tt.addEventListener("change", fill);
@@ -70,12 +88,19 @@ export default function quota(ctx) {
   }
 
   const pct = b.total_gb > 0 ? (b.used_gb / b.total_gb) * 100 : 0;
+  const counts = d.counts || {};
+  const fill = (str, o) => str.replace(/\{(\w+)\}/g, (_, k) => o[k]);
+  const allocatedLine = counts.allocated_gb != null ? h("p", { class: "sub", style: { "margin-top": "10px" } },
+    fill(t("q.allocated"), { x: num(counts.allocated_gb), y: num(counts.package_gb ?? b.total_gb) }),
+    counts.gateway_reserve_gb > 0 ? ` · ${fill(t("q.allocated.gateway"), { g: num(counts.gateway_reserve_gb) })}` : "",
+    counts.unallocated_gb < 0 ? h("span", { style: { display: "block" } }, t("q.allocated.over"))
+      : counts.unallocated_gb > 0 ? h("span", { style: { display: "block" } }, fill(t("q.allocated.left"), { z: num(counts.unallocated_gb) })) : null) : null;
   return h("div", { class: "page" }, h("div", { class: "grid" },
     h("section", { class: "card c7" },
       h("header", { class: "card-h" }, h("h3", {}, t("q.bundle")), chip("", b.days_left >= 0 ? `${t("ov.resets")} ${num(b.days_left, 0)} ${t("common.days")}` : t("ov.period.manual"))),
-      h("div", { class: "c-num", style: { "margin-bottom": "8px" } }, h("b", {}, `${num(b.used_gb)} ${t("common.gb")} ${t("ov.of")} ${num(b.total_gb)}`), h("span", {}, `${num(pct, 0)}%`)), bar(pct),
+      h("div", { class: "c-num", style: { "margin-bottom": "8px" } }, h("b", {}, `${num(b.used_gb)} ${t("common.gb")} ${t("ov.of")} ${num(b.total_gb)}`), h("span", {}, `${num(pct, 0)}%`)), bar(pct), allocatedLine,
       h("div", { class: "form-row", style: { "margin-top": "20px" } }, field(t("q.total"), total), field(t("q.reset"), reset)),
-      h("div", { style: { "margin-top": "12px" } }, field(t("q.period"), ptype)),
+      h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("q.period"), ptype), field(t("q.unit"), unitSel, t("q.unit.d"))),
       h("div", { class: "fa", style: { "margin-top": "18px" } }, h("button", { type: "button", class: "btn primary", onclick: save }, t("q.save")))),
     h("section", { class: "card c5" },
       h("header", { class: "card-h" }, h("h3", {}, t("q.topup"))), h("p", { class: "sub", style: { "margin-bottom": "12px" } }, t("q.topup.d")),

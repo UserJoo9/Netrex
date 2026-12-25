@@ -223,3 +223,53 @@ def test_failed_apply_keeps_legacy_backup_quarantined(tmp_path):
 
     assert not legacy.exists()
     assert len(list(fake.backups.glob("quota-gateway.conf.bak-old.*"))) == 1
+
+
+def test_binding_problem_names_expected_and_actual_card():
+    from quota.dnsmasq_binding import DhcpBinding, describe_binding_problem
+
+    binding = DhcpBinding(False, "eno1", "eno1",
+                          "interface-scoped DHCP sockets")
+    code, message = describe_binding_problem(binding, "enp10s0f1", True)
+    assert code == "dhcp-mismatch"
+    assert "listening on eno1" in message
+    assert "LAN card is enp10s0f1" in message
+    assert "Repair already pointed DHCP/DNS at enp10s0f1" in message
+    assert "press repair again" in message
+    # the old evidence string alone explained nothing; it must not be the reason
+    assert message != "interface-scoped DHCP sockets"
+
+
+def test_binding_problem_down_and_missing_socket_are_actionable():
+    from quota.dnsmasq_binding import DhcpBinding, describe_binding_problem
+
+    code, message = describe_binding_problem(
+        DhcpBinding(False, evidence="dnsmasq is not active"), "eno2")
+    assert code == "dhcp-down"
+    assert "not running" in message and "eno2" in message
+    assert "systemctl status dnsmasq" in message
+
+    code, message = describe_binding_problem(
+        DhcpBinding(False, evidence="dnsmasq DHCP socket ports are missing"),
+        "eno2")
+    assert code == "dhcp-socket-missing"
+    assert "not listening" in message and "eno2" in message
+
+    assert describe_binding_problem(
+        DhcpBinding(True, "eno2", "", "interface-scoped DHCP sockets"),
+        "eno2") == ("", "")
+
+
+def test_reconcile_verification_error_says_what_to_do(tmp_path):
+    fake = FakeDnsmasq(tmp_path, "eno1")
+    fake.bad_socket_after_restart = True     # DHCP stays on eno2 after restart
+    with pytest.raises(DnsmasqError) as caught:
+        reconcile_dnsmasq(
+            _selection(), replacement=None, ipv6_fragment=None,
+            expect_ipv6=True, force_restart=False, paths=fake.paths,
+            run=fake.run,
+        )
+    message = str(caught.value)
+    assert "listening on eno2" in message
+    assert "LAN card is enp10s0f1" in message
+    assert "press repair again" in message

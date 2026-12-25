@@ -1589,3 +1589,44 @@ def test_generated_config_hijacks_dns_after_sniff():
     assert "hijack-dns" in actions
     assert actions.index("sniff") < actions.index("hijack-dns")
     assert cfg["dns"]["final"] == "direct-dns"
+
+
+def test_vless_link_keeps_its_alpn_list():
+    """A link that asks for h2 only (or http/1.1 only) must carry that into the
+    TLS block: dropping it made the handshake fail against servers that require
+    a specific ALPN, with nothing in the log to explain it."""
+    from quota.vpn_parser import parse_vpn_link
+
+    name, proto, ob = parse_vpn_link(
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+        "?security=tls&type=tcp&sni=www.example.net&alpn=h2%2Chttp%2F1.1#t")
+    assert proto == "vless" and name == "t"
+    assert ob["tls"]["alpn"] == ["h2", "http/1.1"]
+    assert ob["tls"]["server_name"] == "www.example.net"
+
+    # no alpn in the link -> no alpn key (never an empty list)
+    _n, _p, ob2 = parse_vpn_link(
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+        "?security=tls&type=tcp&sni=www.example.net#t")
+    assert "alpn" not in ob2["tls"]
+
+
+def test_generated_config_has_no_deprecated_outbound_dns_rule():
+    """The bundled sing-box is 1.14, which REFUSES a config carrying the
+    ``outbound`` DNS rule item ("FATAL ... set ENABLE_DEPRECATED..."). The
+    config must be valid on a stock binary, with no environment variables:
+    that behaviour is expressed by domain_resolver + default_domain_resolver
+    now, so the rule itself must not come back."""
+    import json
+    from quota.vpn_parser import generate_sing_box_config, parse_vpn_link
+
+    _n, _p, ob = parse_vpn_link(
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+        "?security=tls&type=tcp&sni=example.com#t")
+    cfg = generate_sing_box_config(ob, mixed_port=2081)
+    rules = (cfg.get("dns") or {}).get("rules") or []
+    assert all("outbound" not in r for r in rules), rules
+    # what the rule provided is still expressed the supported way
+    assert (cfg.get("route") or {}).get("default_domain_resolver") == "direct-dns"
+    assert any(o.get("domain_resolver") == "direct-dns" for o in cfg["outbounds"])
+    json.dumps(cfg)  # still serialisable

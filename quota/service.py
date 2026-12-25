@@ -39,6 +39,7 @@ from typing import Any, Optional
 
 from core import timeutil
 from quota import daily_plan as _dp
+from quota import identity as _identity
 from quota import schedules as _sch
 from quota import db as _db
 from quota.guest_state import is_pending_guest
@@ -46,7 +47,25 @@ from quota.vendor import vendor_for
 
 log = logging.getLogger("quota.service")
 
-GB = 1024 ** 3
+#: Quota unit sizes. "gib" (1024**3, the historical behaviour and the
+#: default) vs "gb" (1000**3, how most ISPs count their bundle — issue
+#: #155: a bundle typed as 750 GiB really allows ~805 decimal GB).
+GIB = 1024 ** 3
+GB_DECIMAL = 1000 ** 3
+GB = GIB  # back-compat alias (default unit)
+QUOTA_UNITS = ("gib", "gb")
+
+
+def normalize_unit(unit: str | None) -> str:
+    """Canonical quota unit; anything unknown falls back to "gib" (the
+    historical default, so a typo never changes enforcement)."""
+    u = str(unit or "").strip().lower()
+    return u if u in QUOTA_UNITS else "gib"
+
+
+def unit_bytes(unit: str | None) -> int:
+    """Bytes in one quota unit ("gb" = 1000**3, else 1024**3)."""
+    return GB_DECIMAL if normalize_unit(unit) == "gb" else GIB
 
 #: Consumption-milestone thresholds (percent of the user's allowance). When a
 #: user's usage crosses one, the milestone page surfaces it and marks it
@@ -56,9 +75,16 @@ MILESTONES = (50, 75, 100)
 
 class QuotaService:
     def __init__(self, database: _db.Database, timezone: str = "",
-                 clock: Any = None) -> None:
+                 clock: Any = None, unit: str = "gib") -> None:
         self.db = database
+        #: Quota unit ("gib" default = historical behaviour; "gb" matches
+        #: decimal-GB ISP bundles, issue #155). Stored quota numbers are in
+        #: this unit; usage bytes are divided by ``gb_bytes``.
+        self.unit = normalize_unit(unit)
         self.tz = timeutil.tz_for(timezone) if timezone else None
+        #: configured timezone name as written in config ("" = system local
+        #: time); the clock-skew banner / schedule page display it verbatim.
+        self.timezone_name = (timezone or "").strip()
         #: injectable clock (callable returning datetime) for tests
         self._clock = clock
         self._temporary_kicks: dict[str, float] = {}
@@ -67,6 +93,16 @@ class QuotaService:
         #: opens the internet for all (see refresh_free_mode). Off by default
         #: until the first refresh.
         self.free_mode = False
+
+    @property
+    def gb_bytes(self) -> int:
+        """Bytes per quota unit under the current unit setting."""
+        return unit_bytes(self.unit)
+
+    def set_unit(self, unit: str) -> str:
+        """Switch the quota unit live; returns the canonical unit."""
+        self.unit = normalize_unit(unit)
+        return self.unit
 
     def register_kick_timeout(self, mac: str, duration: float = 5.0) -> None:
         """Hold a kicked MAC in temporary cooldown for ``duration`` seconds."""
@@ -428,7 +464,7 @@ class QuotaService:
         usage_by_user = await self.db.get_period_usage_by_user()
         usage_by_device = await self.db.get_period_usage_by_device()
 
-        total_used_gb = await self.db.get_period_usage_total() / GB
+        total_used_gb = await self.db.get_period_usage_total() / self.gb_bytes
 
         # 1. Base bundle excess for general packs
         excess_general = max(0.0, total_used_gb - bundle.total_gb)
@@ -442,7 +478,7 @@ class QuotaService:
         for u in users:
             u_base = 0.0 if u.quota_mode == _db.QUOTA_DISABLED else (u.fixed_gb if u.quota_mode == _db.QUOTA_FIXED else base_auto_share)
             u_base += (u.topup_gb or 0.0)
-            u_used = (usage_by_user.get(u.id, {}).get("up", 0) + usage_by_user.get(u.id, {}).get("down", 0)) / GB
+            u_used = (usage_by_user.get(u.id, {}).get("up", 0) + usage_by_user.get(u.id, {}).get("down", 0)) / self.gb_bytes
             user_excess_map[u.id] = max(0.0, u_used - u_base)
 
         active_packs = [p for p in packs if p.active]
@@ -495,7 +531,7 @@ class QuotaService:
             if not d_packs:
                 continue
             d_usage = usage_by_device.get(d.id, {"up": 0, "down": 0})
-            d_used_gb = (d_usage["up"] + d_usage["down"]) / GB
+            d_used_gb = (d_usage["up"] + d_usage["down"]) / self.gb_bytes
             d_excess = d_used_gb
             for p in d_packs:
                 if p.expires_at <= now_ts:
@@ -630,7 +666,7 @@ class QuotaService:
                 allowance = (user.fixed_gb or 0.0) if user.quota_mode == _db.QUOTA_FIXED else 0.0
                 allowance += (user.topup_gb or 0.0)
             u = usage_by_user.get(uid, {"up": 0, "down": 0})
-            used_gb = (u["up"] + u["down"]) / GB
+            used_gb = (u["up"] + u["down"]) / self.gb_bytes
             out[uid] = self.user_quota_blocked(user, allowance, used_gb)
         return out
 
@@ -710,7 +746,7 @@ class QuotaService:
                 allowance = (u.fixed_gb or 0.0) if u.quota_mode == _db.QUOTA_FIXED else 0.0
                 allowance += (u.topup_gb or 0.0)
             raw = usage.get(u.id, {"up": 0, "down": 0})
-            if not self.quota_blocked_for(u, allowance, (raw["up"] + raw["down"]) / GB):
+            if not self.quota_blocked_for(u, allowance, (raw["up"] + raw["down"]) / self.gb_bytes):
                 return False
             seen += 1
         return seen > 0
@@ -781,8 +817,8 @@ class QuotaService:
                 continue
             st = _dp.settings_from_user(u)
             st.heavy = dict(u.daily_heavy or {})
-            used_before = usage["before"].get(u.id, 0) / GB
-            used_today = usage["today"].get(u.id, 0) / GB
+            used_before = usage["before"].get(u.id, 0) / self.gb_bytes
+            used_today = usage["today"].get(u.id, 0) / self.gb_bytes
             row = await self.db.get_daily_cap(u.id, today_s)
             sig = _dp.shape_signature(st)
             cap: float
@@ -824,13 +860,13 @@ class QuotaService:
                                     {d.id: d.daily_share_gb for d in devs})
             dev_today = usage["dev_today"]
             dev_blocked = {d.id for d in devs
-                           if d.id in dcaps and dev_today.get(d.id, 0) / GB >= dcaps[d.id]}
+                           if d.id in dcaps and dev_today.get(d.id, 0) / self.gb_bytes >= dcaps[d.id]}
             out[u.id] = {
                 "mode": u.daily_mode, "cap_gb": round(cap, 3),
                 "used_gb": round(used_today, 3),
                 "blocked": used_today >= cap - 1e-9,
                 "device_caps": dcaps, "device_blocked": dev_blocked,
-                "device_used": {d.id: round(dev_today.get(d.id, 0) / GB, 3) for d in devs},
+                "device_used": {d.id: round(dev_today.get(d.id, 0) / self.gb_bytes, 3) for d in devs},
                 "resets_at": resets_at,
             }
         return out
@@ -842,7 +878,7 @@ class QuotaService:
             return 0.0
         prev = await self.db.get_last_daily_cap_before(user_id, today_s)
         if prev and prev["date"] >= (period_start or ""):
-            prev_used = await self.db.get_user_usage_on(user_id, prev["date"]) / GB
+            prev_used = await self.db.get_user_usage_on(user_id, prev["date"]) / self.gb_bytes
             return max(0.0, prev["cap_gb"] - prev_used)
         return 0.0
 
@@ -876,8 +912,8 @@ class QuotaService:
             st.heavy = dict(user.daily_heavy or {})
         allowance = float(bundle.allowances.get(user_id, 0.0) or 0.0)
         usage = await self.db.get_usage_before_and_on(bundle.period_start, today.isoformat())
-        used_before = usage["before"].get(user_id, 0) / GB
-        used_today = usage["today"].get(user_id, 0) / GB
+        used_before = usage["before"].get(user_id, 0) / self.gb_bytes
+        used_today = usage["today"].get(user_id, 0) / self.gb_bytes
         err: str | None = None
         if not st.active:
             return {"error": None, "schedule": [], "cap_gb": 0.0,
@@ -995,7 +1031,7 @@ class QuotaService:
             used_gb, allowance, quota_blocked = 0.0, 0.0, False
             if user is not None:
                 u = usage_by_user.get(user.id, {"up": 0, "down": 0})
-                used_gb = (u["up"] + u["down"]) / GB
+                used_gb = (u["up"] + u["down"]) / self.gb_bytes
                 allowance = allowances.get(user.id, 0.0)
                 quota_blocked = self.user_quota_blocked(
                     user, allowance, used_gb) or dev.id in daily_cut
@@ -1021,6 +1057,19 @@ class QuotaService:
                 dst = daily.get(dev.user_id, {})
                 out[dev.mac]["daily_blocked"] = True
                 out[dev.mac]["daily_cap_gb"] = dst.get("cap_gb", 0.0)
+        # Merged-away alias MACs mirror their survivor: the physical device
+        # returning under a rotated address keeps the survivor's person,
+        # allowance and block state (usage drain charges the survivor too).
+        by_id = {d.id: d for d in devices}
+        for alias_mac, survivor_id in (await self.db.list_device_aliases()).items():
+            survivor = by_id.get(survivor_id)
+            if survivor is None or alias_mac in out:
+                continue
+            entry = dict(out.get(survivor.mac) or {})
+            if not entry:
+                continue
+            entry["ip"] = leases.get(alias_mac, "")
+            out[alias_mac] = entry
         # Second pass: deny-listed MACs with NO device row (the admin deleted
         # the device/user — the MAC was blacklisted and never auto-registers).
         # The device still holds a lease, so the kernel must keep dropping its
@@ -1059,6 +1108,42 @@ class QuotaService:
                     "block_state": _db.BLOCK_ADMIN,
                 }
         return out
+
+    # -- device identity (quota/identity.py) --------------------------------
+
+    async def identity_settings(self) -> dict[str, Any]:
+        raw = await self.db.get_setting(_identity.SETTING_KEY, "")
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {}
+        return _identity.normalize_settings(data)
+
+    async def set_identity_settings(self, raw: dict[str, Any]) -> dict[str, Any]:
+        clean = _identity.normalize_settings(raw)
+        await self.db.set_setting(
+            _identity.SETTING_KEY, json.dumps(clean, sort_keys=True))
+        return clean
+
+    async def merge_suggestions(self) -> list[dict[str, Any]]:
+        from quota.engine import GATEWAY_MAC
+        devices = await self.db.list_devices()
+        return _identity.merge_suggestions(devices, gateway_mac=GATEWAY_MAC)
+
+    async def merge_devices(self, survivor_id: int,
+                            duplicate_id: int) -> dict[str, Any]:
+        result = await self.db.merge_devices(survivor_id, duplicate_id)
+        await self.db.add_event(
+            f"Device merged: {result['merged_mac']} folded into device "
+            f"#{survivor_id} (usage history preserved)", "info", survivor_id)
+        await self.recompute_allowances()
+        return result
+
+    async def archive_stale_devices(self) -> int:
+        settings = await self.identity_settings()
+        return await self.db.archive_stale_devices(
+            settings["archive_offline_days"],
+            now=self._now().timestamp())
 
     # -- internet schedules (quota/schedules.py) ------------------------------
 
@@ -1211,7 +1296,7 @@ class QuotaService:
             if u.protected:
                 continue
             usage = usage_by_user.get(u.id, {"up": 0, "down": 0})
-            used_gb = (usage["up"] + usage["down"]) / GB
+            used_gb = (usage["up"] + usage["down"]) / self.gb_bytes
             allowance = allowances.get(u.id, 0.0)
             percent = used_gb / allowance * 100 if allowance > 0 else 0.0
             flags = {50: u.notified_50, 75: u.notified_75, 100: u.notified_100}
@@ -1624,6 +1709,18 @@ class QuotaService:
     #: keeps a typo or a malicious edit from hammering the line. No upper
     #: bound: any longer interval is allowed.
     WAN_RENEW_MIN_MINUTES = 5
+    #: "Avoid IP reputation": when on, a renewal keeps re-dialling until the
+    #: line comes back on an address this box has never held, so a provider
+    #: that hands back a flagged address is not accepted silently.
+    WAN_AVOID_REP_KEY = "wan_ip_avoid_reputation"
+    WAN_IP_HISTORY_KEY = "wan_ip_history"
+    #: Hard cap on dials per renewal. Each dial drops the internet for a few
+    #: seconds, so an unbounded hunt for a fresh address could leave the box
+    #: offline for minutes; at the cap it keeps the working connection.
+    WAN_AVOID_MAX_ATTEMPTS = 6
+    #: The history is a bounded ring: enough to recognise a provider's reuse
+    #: pattern without growing the settings blob forever.
+    WAN_IP_HISTORY_MAX = 500
 
     async def get_uplink_config(self) -> dict[str, Any]:
         """Saved backup-uplink config, normalized (defaults if unset/invalid)."""
@@ -1696,6 +1793,37 @@ class QuotaService:
                 if cfg["mode"] == "external" else
                 "Built-in DNS mode restored — this gateway is the DNS server again",
                 "warn" if cfg["mode"] == "external" else "info")
+        return cfg
+
+    async def get_dhcp_pool_config(self, defaults: dict[str, Any]) -> dict[str, Any]:
+        """Saved DHCP pool, or the config.yaml values when never set/bad."""
+        from quota import dhcp_pool as dp
+        raw = await self.db.get_setting(dp.SETTING_KEY, "")
+        static_ips = [l["ip"] for l in await self.db.list_static_leases() if l.get("ip")]
+        try:
+            body = json.loads(raw) if raw else defaults
+            return dp.normalize(body, gateway_ip=defaults["gateway_ip"],
+                                subnet_mask=defaults["subnet"],
+                                static_ips=static_ips)
+        except (ValueError, TypeError):
+            return dp.normalize(defaults, gateway_ip=defaults["gateway_ip"],
+                                subnet_mask=defaults["subnet"],
+                                static_ips=static_ips)
+
+    async def set_dhcp_pool_config(self, body: dict[str, Any],
+                                   defaults: dict[str, Any]) -> dict[str, Any]:
+        """Validate + persist the DHCP pool (``ValueError`` on bad input)."""
+        from quota import dhcp_pool as dp
+        static_ips = [l["ip"] for l in await self.db.list_static_leases() if l.get("ip")]
+        cfg = dp.normalize(body, gateway_ip=defaults["gateway_ip"],
+                           subnet_mask=defaults["subnet"], static_ips=static_ips)
+        was = await self.get_dhcp_pool_config(defaults)
+        await self.db.set_setting(dp.SETTING_KEY, json.dumps(
+            {"pool_start": cfg["pool_start"], "pool_end": cfg["pool_end"]}))
+        if (cfg["pool_start"], cfg["pool_end"]) != (was["pool_start"], was["pool_end"]):
+            await self.db.add_event(
+                "DHCP pool changed to %s - %s" % (cfg["pool_start"], cfg["pool_end"]),
+                "info")
         return cfg
 
     # -- New-device webhook alert (issue #132) --------------------------------
@@ -1826,6 +1954,57 @@ class QuotaService:
              if enabled else "disabled"),
             "warn" if enabled else "info")
         return await self.get_wan_renew_config()
+
+    async def get_wan_ip_history(self) -> list[str]:
+        """Every public address this box has held, oldest first."""
+        raw = await self.db.get_setting(self.WAN_IP_HISTORY_KEY, "")
+        try:
+            data = json.loads(raw) if raw else []
+        except ValueError:
+            return []
+        return [str(ip) for ip in data if str(ip).strip()] if isinstance(data, list) else []
+
+    async def remember_wan_ip(self, ip: str) -> bool:
+        """Record a public address. Returns True when it had never been seen.
+
+        An address already in the history is not duplicated (the provider
+        handing the same one back is exactly what the feature is watching for).
+        """
+        ip = str(ip or "").strip()
+        if not ip:
+            return False
+        history = await self.get_wan_ip_history()
+        if ip in history:
+            return False
+        history.append(ip)
+        if len(history) > self.WAN_IP_HISTORY_MAX:
+            history = history[-self.WAN_IP_HISTORY_MAX:]
+        await self.db.set_setting(self.WAN_IP_HISTORY_KEY, json.dumps(history))
+        return True
+
+    async def clear_wan_ip_history(self) -> int:
+        """Wipe the stored addresses ("Clear stored base"). Returns how many."""
+        count = len(await self.get_wan_ip_history())
+        await self.db.set_setting(self.WAN_IP_HISTORY_KEY, "[]")
+        return count
+
+    async def get_ip_reputation_config(self) -> dict[str, Any]:
+        """The avoid-reputation switch + how much history it is comparing to."""
+        enabled = (await self.db.get_setting(self.WAN_AVOID_REP_KEY, "0")) == "1"
+        return {"enabled": enabled,
+                "stored": len(await self.get_wan_ip_history()),
+                "max_attempts": self.WAN_AVOID_MAX_ATTEMPTS}
+
+    async def set_ip_reputation_config(self, enabled: bool) -> dict[str, Any]:
+        """Arm or disarm "avoid IP reputation". Only the switch is stored; the
+        next renewal (manual or scheduled) applies it."""
+        await self.db.set_setting(self.WAN_AVOID_REP_KEY, "1" if enabled else "0")
+        await self.db.add_event(
+            "WAN public-IP renewals will keep re-dialling until they land on an "
+            "address this box has never had" if enabled else
+            "WAN public-IP renewals accept the first address the provider "
+            "hands back", "warn" if enabled else "info")
+        return await self.get_ip_reputation_config()
 
     async def mark_wan_renew(self) -> None:
         """Record that a renewal just happened (manual or scheduled) so the
@@ -2101,7 +2280,7 @@ class QuotaService:
         new_user_usage_map = await self.db.get_period_usage_by_user()
         new_user_usage = new_user_usage_map.get(user_id, {"up": 0, "down": 0})
         new_user_bytes = new_user_usage["up"] + new_user_usage["down"]
-        new_user_gb = round(new_user_bytes / GB, 3)
+        new_user_gb = round(new_user_bytes / self.gb_bytes, 3)
 
         bundle = await self.db.get_bundle()
         allowance_gb = bundle.allowances.get(user_id, 0.0)

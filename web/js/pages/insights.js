@@ -4,6 +4,7 @@ import { api } from "../core/api.js";
 import { chip, devIcon, fmtBps } from "../components/ui.js";
 import { toast } from "../components/toast.js";
 import { openClearHistory } from "../components/clearHistory.js";
+import { deviceLabel, personLabel } from "../core/display.js";
 
 const st = { device: "all", win: 24, tab: "live", hist: null, an: null, live: null, key: "", loading: false, failAt: 0, at: 0, liveAt: 0, liveBusy: false, timer: null, err: "" };
 const WINDOWS = [[1, "1h"], [6, "6h"], [24, "24h"], [72, "3d"], [168, "7d"], [336, "14d"]];
@@ -49,14 +50,16 @@ function liveView(ctx) {
   if (!d) return h("div", { class: "skeleton", style: { height: "220px" } });
   const top = d.top_consumer, devs = d.devices || [];
   return h("div", {},
+    d.device_records != null ? h("p", { class: "sub", style: { "margin-bottom": "10px" } },
+      fill(t("ins.records"), { n: num(d.device_records, 0) }), " · ", t("ins.records.note")) : null,
     h("div", { class: "kv", style: { "margin-bottom": "14px" } }, h("div", {}, h("span", { class: "k" }, t("ins.live.down")), h("span", { class: "v" }, fmtBps(d.total_down_bps))), h("div", {}, h("span", { class: "k" }, t("ins.live.up")), h("span", { class: "v" }, fmtBps(d.total_up_bps)))),
     top && !top.is_idle && top.total_bps > 0 ? h("div", { class: "ins-hero" },
       h("div", { class: "lbl" }, t("ins.live.top")),
-      h("div", { style: { display: "flex", gap: "12px", "align-items": "center", "flex-wrap": "wrap" } }, h("span", { class: "d-ic" }, icon(devIcon(top), 18)), h("b", { style: { "font-size": "18px" } }, top.name), h("span", { class: "sub" }, `${top.user_name || ""} ${top.ip ? "· " + iso(top.ip) : ""}`), h("span", { style: { "margin-inline-start": "auto" } }, h("b", {}, "↓ " + fmtBps(top.down_bps)), " ", h("b", {}, "↑ " + fmtBps(top.up_bps))), chip("accent", `${num(top.share_pct, 0)}%`)),
+      h("div", { style: { display: "flex", gap: "12px", "align-items": "center", "flex-wrap": "wrap" } }, h("span", { class: "d-ic" }, icon(devIcon(top), 18)), h("b", { style: { "font-size": "18px" } }, deviceLabel(top)), h("span", { class: "sub" }, `${top.user_name || ""} ${top.ip ? "· " + iso(top.ip) : ""}`), h("span", { style: { "margin-inline-start": "auto" } }, h("b", {}, "↓ " + fmtBps(top.down_bps)), " ", h("b", {}, "↑ " + fmtBps(top.up_bps))), chip("accent", `${num(top.share_pct, 0)}%`)),
       h("div", { class: "ins-chips" }, sites(top)))
       : h("div", { class: "empty" }, h("b", {}, t("ins.live.quiet")), h("span", {}, t("ins.live.quiet.d"))),
     h("div", { style: { "margin-top": "14px" } }, devs.map((x, i) => h("div", { class: "ins-row", style: { cursor: "pointer" }, onclick: () => { st.device = String(x.id); st.tab = "apps"; st.key = ""; ctx.touch(); } },
-      h("div", { class: "ins-top" }, h("div", { class: "ins-l" }, h("span", { class: "sub" }, `#${num(i + 1, 0)}`), h("span", { class: "d-ic" }, icon(devIcon(x), 16)), h("b", {}, x.name), h("span", { class: "sub" }, `${x.user_name || ""} ${x.ip ? "· " + iso(x.ip) : ""}`)),
+      h("div", { class: "ins-top" }, h("div", { class: "ins-l" }, h("span", { class: "sub" }, `#${num(i + 1, 0)}`), h("span", { class: "d-ic" }, icon(devIcon(x), 16)), h("b", {}, deviceLabel(x)), h("span", { class: "sub" }, `${x.user_name || ""} ${x.ip ? "· " + iso(x.ip) : ""}`)),
         h("div", { class: "ins-r" }, h("span", {}, "↓ " + fmtBps(x.down_bps)), h("span", {}, "↑ " + fmtBps(x.up_bps)), chip("", x.is_idle ? t("ins.idle") : `${num(x.share_pct, 0)}%`))),
       h("div", { class: "ins-chips" }, sites(x)), bar(x.share_pct || 0)))));
 }
@@ -96,7 +99,7 @@ function domainsView(ctx, hist) {
   const hours = new Map();
   (hist.activity || []).forEach((a) => { const k = a.bucket_minute.slice(0, 13) + ":00"; hours.set(k, (hours.get(k) || 0) + a.count); });
   const maxH = Math.max(1, ...hours.values());
-  const nameOf = (id) => { const dev = (ctx.dashboard?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name }))).find((x) => x.id === id); return dev ? dev.owner || dev.name || dev.mac : "#" + id; };
+  const nameOf = (id) => { const dev = (ctx.dashboard?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: personLabel(u) }))).find((x) => x.id === id); return dev ? dev.owner || deviceLabel(dev) : t("pp.unknown_device"); };
   return h("div", { class: "grid" },
     h("section", { class: "card c12" }, h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("ins.top")), h("span", { class: "sub" }, t("ins.top.d")))),
       (hist.top_domains || []).length ? h("div", {}, hist.top_domains.map((r) => h("div", { class: "ins-dom" },
@@ -118,7 +121,7 @@ export default function insights(ctx) {
   poll(ctx);
   if (st.tab === "live") { if (!st.live || Date.now() - st.liveAt > 3500) loadLive(ctx); }
   else if (Date.now() - st.failAt > 10000) loadHist(ctx);
-  const devices = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ id: x.id, label: `${x.name || x.mac} · ${u.name}` })));
+  const devices = (d?.users || []).filter((u) => !u.protected).flatMap((u) => (u.devices || []).filter((x) => !x.gateway).map((x) => ({ id: x.id, label: `${deviceLabel(x)} · ${personLabel(u)}` })));
   const sel = h("select", { class: "select", "aria-label": t("ins.device"), onchange: (e) => { st.device = e.target.value; st.key = ""; st.live = null; st.hist = null; ctx.touch(); } },
     h("option", { value: "all", selected: st.device === "all" }, t("ins.all")), devices.map((x) => h("option", { value: String(x.id), selected: String(x.id) === st.device }, x.label)));
   const win = h("select", { class: "select", "aria-label": t("ins.window"), onchange: (e) => { st.win = +e.target.value; st.key = ""; ctx.touch(); } }, WINDOWS.map(([v, l]) => h("option", { value: String(v), selected: v === st.win }, `${t("ins.last")} ${l}`)));

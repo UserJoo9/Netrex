@@ -866,6 +866,11 @@ class VpnManager:
         try:
             work_dir = str(Path(bin_path).parent)
             env = os.environ.copy()
+            # Belt and braces only: the generated config no longer contains the
+            # deprecated outbound DNS rule item (quota/vpn_parser.py migrated
+            # it to domain_resolver + route.default_domain_resolver), and
+            # ``sing-box check`` passes on a stock 1.14 without this. The flag
+            # keeps an older pinned binary that still expects it happy too.
             env["ENABLE_DEPRECATED_OUTBOUND_DNS_RULE_ITEM"] = "true"
             self._proc = await asyncio.create_subprocess_exec(
                 bin_path,

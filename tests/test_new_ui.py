@@ -144,6 +144,31 @@ def test_guest_voucher_admin_ui_uses_existing_admin_routes():
     assert ".voucher-row{grid-template-columns:repeat(2,minmax(0,1fr))}" in styles
 
 
+def test_p2_bundle_ui_guards_are_wired():
+    """Geo switch disabled without a map, Samba risk warning at creation,
+    CGNAT warning in UPnP settings, simple default look + one-click preset,
+    masked-voucher reveal, migration fingerprint wording."""
+    security = (UI / "js" / "pages" / "security.js").read_text(encoding="utf-8")
+    assert "fw.geo.nomap" in security and "hasMap" in security
+    disks = (UI / "js" / "pages" / "shareDisks.js").read_text(encoding="utf-8")
+    assert disks.count('t("dk.risk")') == 2  # disk dialog + network-folder dialog
+    upnp = (UI / "js" / "pages" / "securityUpnp.js").read_text(encoding="utf-8")
+    assert 'st.state === "cgnat"' in upnp and "warnbox" in upnp
+    network = (UI / "js" / "pages" / "network.js").read_text(encoding="utf-8")
+    assert 'api.post("/api/guest/vouchers/reveal"' in network
+    assert "code_masked" in network
+    prefs = (UI / "js" / "core" / "prefs.js").read_text(encoding="utf-8")
+    assert 'particles: "off"' in prefs and 'fx: "subtle"' in prefs
+    assert "existingBrowser" in prefs  # saved prefs keep their look
+    system = (UI / "js" / "pages" / "system.js").read_text(encoding="utf-8")
+    assert "sys.preset.fast" in system and "sys.preset.rich" in system
+    for lang in ("en", "ar"):
+        strings = (UI / "js" / "i18n" / f"{lang}.js").read_text(encoding="utf-8")
+        for key in ("fw.geo.nomap", "dk.risk", "n.voucher.reveal",
+                    "sys.preset.fast", "mg.key"):
+            assert f'"{key}"' in strings, (lang, key)
+
+
 def test_guest_voucher_portal_has_accessible_safe_redemption_flow():
     portal = (UI / "guest_pending.html").read_text(encoding="utf-8")
     assert 'id="voucher-form"' in portal
@@ -510,6 +535,28 @@ def test_wan_apply_failure_stays_visible():
     assert "nothingToApply" in src
 
 
+def test_repair_outcome_and_update_attempt_stay_on_their_cards():
+    """The LAN repair result and the last update attempt are persistent card
+    content, not only a toast / a log line."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    wan = (root / "web/js/pages/internetWan.js").read_text(encoding="utf-8")
+    assert "export function bindingReasonText" in wan
+    assert "export function repairResultText" in wan
+    assert "s.repairResult = s.binding" in wan
+    assert "repairBox" in wan
+    tabs = (root / "web/js/pages/systemTabs.js").read_text(encoding="utf-8")
+    assert "u.last_attempt" in tabs
+    assert 't("upd.attempt")' in tabs
+    assert 't("upd.attempt.reason")' in tabs
+    for lang in ("en", "ar"):
+        i18n = (root / f"web/js/i18n/{lang}.js").read_text(encoding="utf-8")
+        for key in ("upd.attempt", "upd.attempt.failed",
+                    "wan.lan.reason.dhcp-mismatch",
+                    "wan.lan.repair.done.none", "wan.lan.repair.changed"):
+            assert f'"{key}"' in i18n, (lang, key)
+
+
 def test_wan_test_sends_the_wan_card():
     """The PPPoE test must dial on the WAN card typed in the form, not on a
     guessed LAN card (two-NIC layout: wrong card = 'no PPPoE server')."""
@@ -743,3 +790,21 @@ def test_vpn_list_never_claims_empty_before_the_server_answered():
     assert c["ok"] is True and c["n"] == 1 and c["err"]
     page = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
     assert "vpn.nodesOk" in page and "vpn.routingOk" in page
+
+
+def test_quota_form_reseeds_when_the_unit_changes():
+    """A unit switch converts every stored quota number, so the editable total
+    must be re-seeded from the fresh payload.
+
+    REGRESSION: the form seeded its draft once and only re-seeded after a save.
+    Switching GiB -> GB left the field showing the OLD number, so the next Save
+    wrote 250 GB where the box held 250 GiB — a silent ~7% shrink. The rule
+    itself is covered by web/js/core/quotaDraft.test.mjs; this guards the call
+    site, which is the part a page edit can silently drop.
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    src = root.joinpath("web/js/pages/quota.js").read_text(encoding="utf-8")
+    assert "draftForUnit(draft, draftUnit, b)" in src
+    assert "if (!draft) draft =" not in src, \
+        "a one-shot seed keeps the pre-switch number in the form"

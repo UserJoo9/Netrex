@@ -4,16 +4,21 @@ import { api } from "../core/api.js";
 import { sw, chip } from "../components/ui.js";
 import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
+import { deviceLabel, personLabel } from "../core/display.js";
 
 let macArmed = "";
-const net = { cfg: null, guest: null, up: null, vlan: null, dns: null, alerts: null, leases: [], vouchers: [], macs: { allow: [], deny: [] }, loading: false, at: 0, failAt: 0 };
+const net = { cfg: null, guest: null, up: null, vlan: null, dns: null, alerts: null, pool: null, leases: [], vouchers: [], macs: { allow: [], deny: [] }, loading: false, at: 0, failAt: 0 };
 const macDraft = { allow: "", deny: "" };
-let draft = null, gdraft = null, udraft = null, vdraft = null, ddraft = null, adraft = null, voucherDraft = { quota_gb: 1, expires_at: "", comment: "" }, armedDel = null, voucherArmed = "", voucherBusy = false, busy = false;
+let draft = null, gdraft = null, udraft = null, vdraft = null, ddraft = null, adraft = null, pdraft = null, voucherDraft = { quota_gb: 1, expires_at: "", comment: "" }, armedDel = null, voucherArmed = "", voucherBusy = false, busy = false;
+// Full codes of masked (used/expired/revoked) vouchers the admin
+// explicitly revealed this session, by ref. Never persisted: a
+// reload goes back to the masked list the API sends.
+const voucherRevealed = {};
 
 async function load(ctx, force) {
   if (net.loading || (!force && net.cfg && Date.now() - net.at < 30000)) return;
   net.loading = true;
-  try { const [cfg, leases, macs, guest, vouchers, up, vlan, dns, alerts] = await Promise.all([api.get("/api/network"), api.get("/api/network/static-leases"), api.get("/api/mac-lists"), api.get("/api/guest"), api.get("/api/guest/vouchers"), api.get("/api/network/uplinks").catch(() => null), api.get("/api/network/guest-vlan").catch(() => null), api.get("/api/network/dns-mode").catch(() => null), api.get("/api/network/alerts").catch(() => null)]); net.cfg = cfg; net.guest = guest; net.up = up; net.vlan = vlan; net.dns = dns; net.alerts = alerts; gdraft = null; udraft = null; vdraft = null; ddraft = null; adraft = null; net.leases = leases; net.vouchers = vouchers.vouchers || []; net.macs = { allow: macs.allow || [], deny: macs.deny || [] }; net.at = Date.now(); }
+  try { const [cfg, leases, macs, guest, vouchers, up, vlan, dns, alerts, pool] = await Promise.all([api.get("/api/network"), api.get("/api/network/static-leases"), api.get("/api/mac-lists"), api.get("/api/guest"), api.get("/api/guest/vouchers"), api.get("/api/network/uplinks").catch(() => null), api.get("/api/network/guest-vlan").catch(() => null), api.get("/api/network/dns-mode").catch(() => null), api.get("/api/network/alerts").catch(() => null), api.get("/api/network/dhcp-pool").catch(() => null)]); net.cfg = cfg; net.guest = guest; net.up = up; net.vlan = vlan; net.dns = dns; net.alerts = alerts; net.pool = pool; gdraft = null; pdraft = null; udraft = null; vdraft = null; ddraft = null; adraft = null; net.leases = leases; net.vouchers = vouchers.vouchers || []; net.macs = { allow: macs.allow || [], deny: macs.deny || [] }; net.at = Date.now(); }
   catch { net.failAt = Date.now(); } finally { net.loading = false; ctx.touch(); }
 }
 
@@ -52,6 +57,11 @@ export default function network(ctx) {
   const dfield = (label, key, hint) => h("div", { class: "field" }, h("label", {}, label),
     h("input", { class: "input ltr", type: "text", spellcheck: "false", value: String(ddraft[key] ?? ""), oninput: (e) => { ddraft[key] = e.target.value.trim(); } }), hint ? h("span", { class: "sub" }, hint) : null);
   const dsave = run(async () => { const r = await api.post("/api/network/dns-mode", { ...ddraft, ipv6_servers: String(ddraft.ipv6_servers).split(/[\s,]+/).filter(Boolean) }); if (r.error) throw new Error(r.error); if (r.warnings && r.warnings.length) toast(r.warnings.join(" "), "bad"); }, t("n.saved"));
+  const pl = net.pool;
+  if (pl && !pdraft) pdraft = { pool_start: pl.pool_start || "", pool_end: pl.pool_end || "" };
+  const pfield = (label, key, hint) => h("div", { class: "field" }, h("label", {}, label),
+    h("input", { class: "input ltr", type: "text", spellcheck: "false", value: String(pdraft[key] ?? ""), oninput: (e) => { pdraft[key] = e.target.value.trim(); } }), hint ? h("span", { class: "sub" }, hint) : null);
+  const psave = run(async () => { const r = await api.post("/api/network/dhcp-pool", { ...pdraft }); if (r.error) throw new Error(r.error); if (r.warnings && r.warnings.length) toast(r.warnings.join(" "), "bad"); }, t("n.saved"));
   const a = net.alerts;
   if (a && !adraft) adraft = { enabled: !!a.enabled, webhook_url: a.webhook_url || "", events: a.events || ["device.new"] };
   const asave = run(async () => { await api.post("/api/network/alerts", { ...adraft }); });
@@ -63,13 +73,27 @@ export default function network(ctx) {
   const save = run(async () => { await post({ ...draft }); draft = null; });
   const st = (live.status && live.status.state) || "";
   const sp = d?.shaping, rebuilding = !!(sp && sp.available && !sp.applied), vpnOn = st === "on" || st === "connected" || st === "active";
-  const capped = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name }))).filter((x) => x.limit_down_mbps || x.limit_up_mbps);
+  // Applied limits come from the server shaping_display object: person-
+  // level AND device-level caps, each labelled with its source level.
+  // (Fallback for an older payload: derive both levels from the users.)
+  const capped = d?.shaping_display?.limits || (d?.users || []).filter((u) => !u.protected).flatMap((u) => [
+    ...(u.limit_down_mbps || u.limit_up_mbps ? [{ level: "person", id: u.id, name: u.name, device_macs: (u.devices || []).map((x) => x.mac), down_mbps: u.limit_down_mbps, up_mbps: u.limit_up_mbps }] : []),
+    ...(u.devices || []).filter((x) => !x.gateway && (x.limit_down_mbps || x.limit_up_mbps)).map((x) => ({ level: "device", id: x.id, name: x.name, hostname: x.hostname, vendor: x.vendor, mac: x.mac, owner_name: u.name, down_mbps: x.limit_down_mbps, up_mbps: x.limit_up_mbps })),
+  ]);
+  const shapeWarnings = d?.shaping_display?.warnings || (capped.length && sp && sp.idle_reason ? [{ code: sp.idle_reason === "off" ? "shaping_off_with_limits" : "line_total_zero" }] : []);
+  const fillW = (str, o) => str.replace(/\{(\w+)\}/g, (_, k) => o[k]);
+  const warnText = (w) => w.code === "shaping_off_with_limits" ? t("n.shape.warn.off")
+    : w.code === "line_total_zero" ? t("n.shape.warn.zero")
+    : w.code === "limit_at_or_above_line" ? fillW(t("n.shape.warn.above"), { n: num(w.count || 0, 0), x: num(w.total_mbps || 0, 0) })
+    : w.code === "person_limits_sum_above_line" ? fillW(t("n.shape.warn.sum"), { s: num(w.sum_mbps || 0, 0), x: num(w.total_mbps || 0, 0) })
+    : "";
+  const capLabel = (x) => x.level === "person" ? personLabel(x) : deviceLabel(x);
   const stChip = st ? chip(st === "connected" || st === "active" ? "ok" : st === "error" ? "danger" : "", vpnOn ? `${st} · ${t("n.share.v6chip")}` : st) : null;
 
   function leaseDialog() {
-    const devs = (d?.users || []).flatMap((u) => (u.devices || []).map((x) => ({ ...x, owner: u.name })));
+    const devs = (d?.users || []).filter((u) => !u.protected).flatMap((u) => (u.devices || []).filter((x) => !x.gateway).map((x) => ({ ...x, owner: personLabel(u) })));
     const mac = h("input", { class: "input ltr", required: true, placeholder: t("n.lease.mac.ph"), list: "qm-macs", spellcheck: "false" });
-    const list = h("datalist", { id: "qm-macs" }, devs.map((x) => h("option", { value: x.mac }, `${x.name || x.mac} · ${x.owner}`)));
+    const list = h("datalist", { id: "qm-macs" }, devs.map((x) => h("option", { value: x.mac }, `${deviceLabel(x)} · ${x.owner}`)));
     const ip = h("input", { class: "input ltr", required: true, placeholder: "192.168.2.50", spellcheck: "false" });
     const ip6 = h("input", { class: "input ltr", spellcheck: "false" }), host = h("input", { class: "input" });
     const f = (l, i) => h("div", { class: "field" }, h("label", {}, l), i);
@@ -87,7 +111,7 @@ export default function network(ctx) {
 
 
   const MAC = /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
-  const known = new Map((d?.users || []).flatMap((u) => (u.devices || []).map((x) => [String(x.mac).toLowerCase(), `${x.name || x.mac} · ${u.name}`])));
+  const known = new Map((d?.users || []).filter((u) => !u.protected).flatMap((u) => (u.devices || []).filter((x) => !x.gateway).map((x) => [String(x.mac).toLowerCase(), `${deviceLabel(x)} · ${personLabel(u)}`])));
   const macCard = (kind) => {
     const list = net.macs[kind] || [];
     const input = h("input", { class: "input ltr", placeholder: t("n.lease.mac.ph"), list: "qm-macs2", spellcheck: "false", value: macDraft[kind], oninput: (e) => { macDraft[kind] = e.target.value; },
@@ -139,6 +163,16 @@ export default function network(ctx) {
     } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); }
     finally { voucherBusy = false; ctx.touch(); }
   };
+  const revealVoucher = async (voucher) => {
+    if (voucherRevealed[voucher.ref]) { delete voucherRevealed[voucher.ref]; ctx.touch(); return; }
+    if (voucherBusy) return;
+    voucherBusy = true; ctx.touch();
+    try {
+      const r = await api.post("/api/guest/vouchers/reveal", { ref: voucher.ref });
+      voucherRevealed[voucher.ref] = r.code;
+    } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); }
+    finally { voucherBusy = false; ctx.touch(); }
+  };
   const voucherStatusKey = (status) => `n.voucher.status.${status || "unused"}`;
   const voucherDate = (value) => value
     ? new Date(Number(value) * 1000).toLocaleString(
@@ -146,13 +180,15 @@ export default function network(ctx) {
   const voucherDetail = (label, value, valueClass = "") => h("div", { class: "voucher-detail" },
     h("span", { class: "sub" }, label), h("span", { class: valueClass }, value));
   const voucherRows = net.vouchers.length ? net.vouchers.map((v) => h("div", { class: "crow voucher-row" },
-    h("div", { class: "c-name voucher-code" }, h("code", { class: "mono", dir: "ltr" }, v.code), v.comment ? h("span", { class: "sub" }, v.comment) : null),
+    h("div", { class: "c-name voucher-code" }, h("code", { class: "mono", dir: "ltr" }, voucherRevealed[v.ref] || v.code), v.comment ? h("span", { class: "sub" }, v.comment) : null),
     voucherDetail(t("n.voucher.quota"), `${num(v.quota_gb, 2)} ${t("common.gb")}`),
     voucherDetail(t("n.voucher.status_label"), chip(v.status === "unused" ? "warn" : v.status === "used" ? "ok" : "danger", t(voucherStatusKey(v.status)))),
     voucherDetail(t("n.voucher.expiry_time"), v.expires_at ? voucherDate(v.expires_at) : t("n.voucher.no_expiry")),
     voucherDetail(t("n.voucher.redeemed_by"), v.used_mac || t("n.voucher.not_redeemed"), "mono"),
     voucherDetail(t("n.voucher.redeemed_at"), voucherDate(v.used_at)),
-    h("button", { type: "button", class: "btn danger sm voucher-action", disabled: voucherBusy || v.status !== "unused", onclick: () => revokeVoucher(v) }, voucherArmed === v.code ? t("dr.confirm") : t("n.voucher.revoke"))))
+    v.code_masked
+      ? h("button", { type: "button", class: "btn ghost sm voucher-action", disabled: voucherBusy, onclick: () => revealVoucher(v) }, voucherRevealed[v.ref] ? t("n.voucher.hide") : t("n.voucher.reveal"))
+      : h("button", { type: "button", class: "btn danger sm voucher-action", disabled: voucherBusy || v.status !== "unused", onclick: () => revokeVoucher(v) }, voucherArmed === v.code ? t("dr.confirm") : t("n.voucher.revoke"))))
     : h("div", { class: "empty" }, t("n.voucher.none"));
   const vouchersPanel = () => h("section", { class: "card c12" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("n.voucher.title")), h("span", { class: "sub" }, t("n.voucher.desc")))),
@@ -169,9 +205,10 @@ export default function network(ctx) {
     h("section", { class: "card c7" },
       h("header", { class: "card-h" }, h("h3", {}, t("n.shape")), sw(c.enabled, t("n.enabled"), run(() => post({ enabled: !c.enabled })))),
       h("p", { class: "sub", style: { "margin-bottom": "14px" } }, t("n.shape.d")),
-      // Speed caps (per person / device) only take effect with shaping ON and
-      // a line speed set — say so when caps exist but cannot apply (#87).
-      capped.length && sp && sp.idle_reason ? h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, t(sp.idle_reason === "off" ? "n.shape.idle.off" : "n.shape.idle.line")) : null,
+      // Advisory warnings only (shaping off with limits, a zero line
+      // total, a limit at/above the line, person limits summing above
+      // it). They never block saving and never change a stored value.
+      shapeWarnings.length ? h("div", { style: { "margin-bottom": "14px" } }, shapeWarnings.map((w) => h("div", { class: "warnbox", style: { "margin-bottom": "8px" } }, warnText(w)))) : null,
       h("div", { class: "form-row" }, field(t("n.down"), "total_down_mbps"), field(t("n.up"), "total_up_mbps")),
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("n.lan"), "lan_rate_mbps", t("n.lan.h")), field(t("n.vpnpct"), "vpn_pct", t("n.vpnpct.h"))),
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("n.vpndown"), "vpn_down_mbps"), field(t("n.vpnup"), "vpn_up_mbps")),
@@ -195,7 +232,7 @@ export default function network(ctx) {
         // "IPv4 only") qualifies the state inline, with the tunnel iface.
         h("div", {}, h("span", { class: "k" }, t("n.st.vpn")), h("span", { class: "v" }, vpnOn ? `${t("n.st.on")} (${t("n.share.v6warn")}) · ${(live.status && live.status.interface) || vs.interface || ""}` : t("n.st.off"))),
         h("div", {}, h("span", { class: "k" }, t("n.st.caps")), h("span", { class: "v" }, num(capped.length, 0)))),
-      capped.length ? h("div", { style: { "margin-top": "10px" } }, capped.slice(0, 30).map((x) => h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } }, h("span", { class: "d-ic" }, icon("laptop", 16)), h("div", { class: "c-name" }, x.name || iso(x.mac), h("span", { class: "mono" }, x.owner)), h("span", { class: "sub" }, `↓${x.limit_down_mbps || "∞"} ↑${x.limit_up_mbps || "∞"}`)))) : h("div", { class: "empty", style: { "margin-top": "8px" } }, t("n.st.nocaps"))),
+      capped.length ? h("div", { style: { "margin-top": "10px" } }, capped.slice(0, 30).map((x) => h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } }, h("span", { class: "d-ic" }, icon(x.level === "person" ? "people" : "laptop", 16)), h("div", { class: "c-name" }, capLabel(x), " ", chip(x.level === "person" ? "accent" : "", t(x.level === "person" ? "n.cap.person" : "n.cap.device")), x.level === "device" && x.owner_name ? h("span", {}, x.owner_name) : null), h("span", { class: "sub" }, `↓${x.down_mbps || "∞"} ↑${x.up_mbps || "∞"}`)))) : h("div", { class: "empty", style: { "margin-top": "8px" } }, t("n.st.nocaps"))),
     h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("n.guest")), h("span", { class: "sub" }, t("n.guest.d")))),
       h("div", { class: "grid", style: { "grid-template-columns": "repeat(auto-fit,minmax(280px,1fr))", gap: "0 28px" } },
@@ -224,6 +261,12 @@ export default function network(ctx) {
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, vfield(t("n.vlan.start"), "pool_start", "text", t("n.vlan.pool.h")), vfield(t("n.vlan.end"), "pool_end", "text")),
       v.enabled ? h("div", { class: "kv", style: { margin: "12px 0 0" } }, h("div", {}, h("span", { class: "k" }, t("n.vlan.subnet")), h("span", { class: "v mono" }, v.subnet)), h("div", {}, h("span", { class: "k" }, t("n.vlan.devs")), h("span", { class: "v" }, num(v.devices || 0, 0)))) : null,
       h("div", { class: "fa", style: { "margin-top": "14px" } }, h("button", { type: "button", class: "btn primary", onclick: vsave }, t("n.save")))) : null,
+    pl ? h("section", { class: "card c12" },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("n.pool")), h("span", { class: "sub" }, t("n.pool.d")))),
+      pl.error ? h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, pl.error) : null,
+      (pl.warnings || []).map((w) => h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, w)),
+      h("div", { class: "form-row", style: { "margin-top": "12px" } }, pfield(t("n.pool.start"), "pool_start", t("n.pool.h")), pfield(t("n.pool.end"), "pool_end")),
+      h("div", { class: "fa", style: { "margin-top": "14px" } }, h("button", { type: "button", class: "btn primary", onclick: psave }, t("n.save")))) : null,
     dn ? h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("n.dns")), h("span", { class: "sub" }, t("n.dns.d"))), chip(dn.mode === "external" ? "warn" : "ok", dn.mode === "external" ? t("n.dns.external") : t("n.dns.builtin"))),
       dn.error ? h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, dn.error) : null,

@@ -20,9 +20,11 @@ app from starting (the rest of the stack degrades gracefully).
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -206,6 +208,38 @@ def drop_panel_port80_redirect(run: RunCommand | None = None) -> int:
     return removed
 
 
+def remove_ipv6_nat_rules(run: RunCommand | None = None) -> int:
+    """Remove the IPv6 rules this app added to ``inet quota_nat``: the NAT66
+    masquerade (postrouting) and the forced-DNS redirects (prerouting).
+
+    Called when the admin turns the local IPv6 broadcast off, so turning it
+    off leaves nothing stranded behind. Only ``ip6 saddr`` rules are touched
+    — the IPv4 masquerade and DNS redirects that the gateway depends on are
+    never matched. Idempotent, never raises; returns how many rules were
+    deleted."""
+    run = run or _default_run
+    removed = 0
+    for chain, markers in (("postrouting", ("ip6 saddr", "masquerade")),
+                           ("prerouting", ("ip6 saddr", "dport 53", "redirect"))):
+        code, out = run(["nft", "-a", "list", "chain", NFT_TABLE, chain])
+        if code != 0:
+            continue  # no such chain on this install — nothing to clean
+        for line in out.splitlines():
+            m = re.search(r"#\s*handle\s+(\d+)\s*$", line)
+            if not m or not all(marker in line for marker in markers):
+                continue
+            dcode, dout = run(["nft", "delete", "rule", *NFT_TABLE.split(),
+                               chain, "handle", m.group(1)])
+            if dcode == 0:
+                removed += 1
+            else:
+                log.warning("remove_ipv6_nat_rules: delete failed: %s",
+                            dout.strip())
+    if removed:
+        log.info("IPv6 NAT/redirect rules removed (local IPv6 turned off)")
+    return removed
+
+
 # ------------------------------------------------------------------
 # nftables.conf symlink
 # ------------------------------------------------------------------
@@ -307,32 +341,120 @@ def _nm_list(value: str) -> list[str]:
     return items
 
 
-_LAST_LOGGED: dict[str, str] = {}
+def _prefix_len(value: str, default: int, max_bits: int) -> int:
+    """Prefix length carried by a CIDR/prefix string (``fd00::/64`` -> 64),
+    or ``default`` when it carries none or an unusable one."""
+    try:
+        prefix = int(str(value or "").rsplit("/", 1)[1])
+    except (IndexError, ValueError):
+        return default
+    return prefix if 0 < prefix <= max_bits else default
 
 
-def _log_error_once(key: str, message: str) -> None:
-    """Log an error only when it differs from the last one for ``key``.
+def _normalize_nm_addresses(items: list[str], default_prefix: int,
+                            known: list[str] | None = None) -> list[str]:
+    """Every address in CIDR form, canonicalized, order preserved.
 
-    The LAN reconcile runs every minute (and again from the network self-heal
-    in the same tick); an unchanged failure must not fill the journal.
+    NetworkManager rejects a bare address in ``ipv6.addresses`` ("invalid
+    IP address: Invalid IPv6 address 'fd00:...::1'"), yet its own read-back
+    of the property can report the ULA gateway without the ``/64``. Feeding
+    that bare entry back into ``connection modify`` then failed on every
+    reconcile, forever. A bare entry takes the prefix of the matching
+    desired address when there is one, else ``default_prefix`` (the ULA
+    prefix length from config for IPv6, the client subnet length for
+    IPv4). Unparseable entries pass through untouched so NetworkManager's
+    own error still surfaces.
     """
-    if _LAST_LOGGED.get(key) == message:
-        log.debug("%s (unchanged)", message)
-        return
-    _LAST_LOGGED[key] = message
-    log.error("%s", message)
+    prefixes: dict[str, int] = {}
+    for item in list(known or []) + list(items):
+        ip, sep, prefix = str(item).partition("/")
+        if sep and prefix.isdigit():
+            prefixes[ip.strip()] = int(prefix)
+    out: list[str] = []
+    for item in items:
+        text = str(item).strip()
+        if not text:
+            continue
+        try:
+            if "/" in text:
+                iface = ipaddress.ip_interface(text)
+                text = f"{iface.ip}/{iface.network.prefixlen}"
+            else:
+                ip = ipaddress.ip_address(text)
+                text = f"{ip}/{prefixes.get(text, default_prefix)}"
+        except ValueError:
+            pass
+        if text not in out:
+            out.append(text)
+    return out
+
+
+#: Persist failures per interface: {message, failures, next_retry}. The LAN
+#: reconcile runs every minute (and again from the network self-heal in the
+#: same tick); an unchanged failure must neither fill the journal nor hammer
+#: NetworkManager, so it is logged once per distinct message and retried
+#: with backoff. A manual repair forces an immediate retry; success clears
+#: the state.
+_PERSIST_FAILURES: dict[str, dict[str, object]] = {}
+_PERSIST_BACKOFF_BASE_SEC = 60.0
+_PERSIST_BACKOFF_MAX_SEC = 900.0
+_now = time.monotonic
+
+
+def _persist_failure(iface: str, message: str) -> bool:
+    state = _PERSIST_FAILURES.get(iface)
+    if state is not None and state["message"] == message:
+        failures = int(state["failures"]) + 1
+        log.debug("%s (unchanged, attempt %d)", message, failures)
+    else:
+        failures = 1
+        log.error("%s", message)
+    delay = min(_PERSIST_BACKOFF_BASE_SEC * (2 ** (failures - 1)),
+                _PERSIST_BACKOFF_MAX_SEC)
+    _PERSIST_FAILURES[iface] = {
+        "message": message, "failures": failures,
+        "next_retry": _now() + delay,
+    }
+    return False
+
+
+def _persist_success(iface: str) -> bool:
+    if _PERSIST_FAILURES.pop(iface, None) is not None:
+        log.info("persisting LAN addresses on %s works again", iface)
+    return True
+
+
+def _persist_backoff_active(iface: str) -> bool:
+    state = _PERSIST_FAILURES.get(iface)
+    return state is not None and _now() < float(state["next_retry"])
 
 
 def _persist_nm_addresses(run: RunCommand, iface: str,
                           addresses: list[str],
                           ipv6_addresses: list[str] | None = None,
                           uplink_gateway: str = "",
-                          pppoe_card: bool = False) -> bool:
-    """Persist app-owned addresses in a reusable NetworkManager profile."""
-    ipv6_addresses = ipv6_addresses or []
+                          pppoe_card: bool = False,
+                          ipv4_prefix_len: int = 24,
+                          ipv6_prefix_len: int = 64,
+                          force: bool = False) -> bool:
+    """Persist app-owned addresses in a reusable NetworkManager profile.
+
+    Every address written (and every address read back and compared) is
+    normalized to CIDR form first: NetworkManager rejects a bare IPv6
+    address, and its read-back can report one. ``force`` (a manual repair)
+    bypasses the failure backoff.
+    """
+    addresses = _normalize_nm_addresses(addresses, ipv4_prefix_len)
+    ipv6_addresses = _normalize_nm_addresses(ipv6_addresses or [],
+                                             ipv6_prefix_len)
     code, state = run(["nmcli", "-g", "RUNNING", "general"])
     if code != 0 or state.strip().lower() != "running":
+        _PERSIST_FAILURES.pop(iface, None)
         return True
+    if not force and _persist_backoff_active(iface):
+        log.debug("persisting LAN addresses on %s is backing off after a "
+                  "failure; not retrying yet", iface)
+        return False
     code, out = run(["nmcli", "-g", "GENERAL.CON-UUID", "device", "show", iface])
     connection_uuid = out.strip() if code == 0 else ""
     if connection_uuid == "--":
@@ -357,15 +479,15 @@ def _persist_nm_addresses(run: RunCommand, iface: str,
                 command += ["ipv6.addresses", ",".join(ipv6_addresses)]
             code, out = run(command)
             if code != 0:
-                log.error("could not create a NetworkManager profile for %s: %s",
-                          iface, out.strip())
-                return False
+                return _persist_failure(
+                    iface, f"could not create a NetworkManager profile for "
+                           f"{iface}: {out.strip()}")
             code, out = run(["nmcli", "-g", "connection.uuid", "connection",
                              "show", connection_uuid])
             if code != 0 or not out.strip():
-                log.error("could not read the new NetworkManager profile UUID for %s",
-                          iface)
-                return False
+                return _persist_failure(
+                    iface, "could not read the new NetworkManager profile "
+                           f"UUID for {iface}")
             connection_uuid = out.strip()
 
     code, current_v4 = run(["nmcli", "-g", "ipv4.addresses", "connection",
@@ -373,11 +495,17 @@ def _persist_nm_addresses(run: RunCommand, iface: str,
     code6, current_v6 = run(["nmcli", "-g", "ipv6.addresses", "connection",
                              "show", "uuid", connection_uuid])
     if code != 0 or code6 != 0:
-        log.error("could not read NetworkManager addresses for %s: %s",
-                  iface, (current_v4 or current_v6).strip())
-        return False
-    desired_v4 = list(dict.fromkeys(_nm_list(current_v4) + addresses))
-    desired_v6 = list(dict.fromkeys(_nm_list(current_v6) + ipv6_addresses))
+        return _persist_failure(
+            iface, f"could not read NetworkManager addresses for {iface}: "
+                   f"{(current_v4 or current_v6).strip()}")
+    # Normalize the read-back too: NM can report the ULA gateway bare, and
+    # comparing bare-vs-CIDR made every reconcile "fix" it and fail.
+    current_v4_list = _normalize_nm_addresses(
+        _nm_list(current_v4), ipv4_prefix_len, known=addresses)
+    current_v6_list = _normalize_nm_addresses(
+        _nm_list(current_v6), ipv6_prefix_len, known=ipv6_addresses)
+    desired_v4 = list(dict.fromkeys(current_v4_list + addresses))
+    desired_v6 = list(dict.fromkeys(current_v6_list + ipv6_addresses))
     # IPv6 method of the card. LAN mode: "auto" (the box learns the router's
     # IPv6 on this card). WAN (PPPoE) mode: the ISP's IPv6 arrives on ppp0, and
     # on a single-NIC box this card also carries the PPPoE session, so NM must
@@ -397,9 +525,9 @@ def _persist_nm_addresses(run: RunCommand, iface: str,
     # modify succeed) it re-applied the card every ~70 s with no change, and
     # in single-NIC WAN mode that card carries the PPPoE session.
     reasons: list[str] = []
-    if desired_v4 != _nm_list(current_v4):
+    if desired_v4 != current_v4_list:
         reasons.append("IPv4 addresses")
-    if desired_v6 != _nm_list(current_v6):
+    if desired_v6 != current_v6_list:
         reasons.append("IPv6 addresses")
     if _get("ipv4.method") != "manual":
         reasons.append("IPv4 method")
@@ -415,7 +543,7 @@ def _persist_nm_addresses(run: RunCommand, iface: str,
     if active_uuid != connection_uuid:
         reasons.append("profile not active")
     if not reasons:
-        return True
+        return _persist_success(iface)
     log.info("NetworkManager profile on %s needs an update (%s) - applying",
              iface, ", ".join(reasons))
 
@@ -428,9 +556,9 @@ def _persist_nm_addresses(run: RunCommand, iface: str,
         command += ["ipv6.addresses", ",".join(desired_v6)]
     code, out = run(command)
     if code != 0:
-        _log_error_once("persist-lan-" + iface,
-                        f"could not persist LAN addresses on {iface}: {out.strip()}")
-        return False
+        return _persist_failure(
+            iface, f"could not persist LAN addresses on {iface}: "
+                   f"{out.strip()}")
 
     # A device with no active profile needs a connection activation; an active
     # device can reapply the updated profile without tearing down its link.
@@ -440,10 +568,10 @@ def _persist_nm_addresses(run: RunCommand, iface: str,
         code, out = run(["nmcli", "connection", "up", "uuid", connection_uuid,
                          "ifname", iface])
     if code != 0:
-        log.warning("NetworkManager could not activate the LAN profile on %s: %s",
-                    iface, out.strip())
-        return False
-    return True
+        return _persist_failure(
+            iface, f"NetworkManager could not activate the LAN profile on "
+                   f"{iface}: {out.strip()}")
+    return _persist_success(iface)
 
 
 def ensure_network_infrastructure(
@@ -465,6 +593,8 @@ def ensure_network_infrastructure(
     expect_ipv6: bool = False,
     problems: list[str] | None = None,
     pppoe_card: bool = False,
+    ipv6_prefix: str = "",
+    force_persist: bool = False,
 ) -> bool:
     """Verify critical network settings survive reboots / NM reconnections.
 
@@ -508,13 +638,22 @@ def ensure_network_infrastructure(
                   "skipping address check")
         return ok and ensure_nftables_conf()
 
+    # The ULA gateway in CIDR form: its own /prefix when the config carries
+    # one, else the configured ULA prefix length, else /64. A bare IPv6
+    # address is rejected by NetworkManager's ipv6.addresses.
+    ipv6_gateway_ip = (ipv6_gateway or "").strip().split("/", 1)[0]
+    ipv6_prefix_len = _prefix_len(
+        ipv6_gateway, _prefix_len(ipv6_prefix, 64, 128), 128)
     if lan_selection is not None:
         persistent = [f"{gateway_ip}/{client_cidr}"] if gateway_ip else []
         if uplink_ip:
             persistent.append(f"{uplink_ip}/{lan_cidr}")
-        persistent_v6 = [f"{ipv6_gateway}/64"] if ipv6_gateway else []
-        if not _persist_nm_addresses(run, iface, persistent, persistent_v6,
-                                     uplink_gateway, pppoe_card=pppoe_card):
+        persistent_v6 = ([f"{ipv6_gateway_ip}/{ipv6_prefix_len}"]
+                         if ipv6_gateway_ip else [])
+        if not _persist_nm_addresses(
+                run, iface, persistent, persistent_v6, uplink_gateway,
+                pppoe_card=pppoe_card, ipv4_prefix_len=client_cidr,
+                ipv6_prefix_len=ipv6_prefix_len, force=force_persist):
             problems.append(f"the network manager would not save the addresses on {iface}")
             ok = False
 
@@ -566,13 +705,14 @@ def ensure_network_infrastructure(
 
     # Dual-stack: the ULA gateway address must exist or dnsmasq stops sending
     # Router Advertisements and clients silently lose IPv6.
-    if ipv6_gateway and not _has_ipv6_addr(run, iface, ipv6_gateway):
+    if ipv6_gateway_ip and not _has_ipv6_addr(run, iface, ipv6_gateway_ip):
         log.warning("LAN interface %s missing IPv6 gateway %s — re-adding",
-                    iface, ipv6_gateway)
-        code, out = run(["ip", "-6", "addr", "add", f"{ipv6_gateway}/64", "dev", iface])
+                    iface, ipv6_gateway_ip)
+        code, out = run(["ip", "-6", "addr", "add",
+                         f"{ipv6_gateway_ip}/{ipv6_prefix_len}", "dev", iface])
         if code != 0 and "File exists" not in out and "already exists" not in out:
             log.error("ensure_network_infrastructure: ip -6 addr add %s dev %s failed: %s",
-                      ipv6_gateway, iface, out.strip())
+                      ipv6_gateway_ip, iface, out.strip())
             problems.append(f"could not add the IPv6 gateway address to {iface}")
             ok = False
 
@@ -590,7 +730,7 @@ def ensure_network_infrastructure(
             )
         except Exception as exc:  # noqa: BLE001 — report degraded DHCP, keep app alive
             log.error("dnsmasq LAN binding reconciliation failed: %s", exc)
-            problems.append(f"DHCP server (dnsmasq) could not be bound to {iface}: {str(exc)[:120]}")
+            problems.append(f"DHCP server (dnsmasq) could not be bound to {iface}: {str(exc)[:400]}")
             ok = False
 
     # -- nftables.conf symlink --------------------------------------

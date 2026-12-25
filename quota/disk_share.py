@@ -104,7 +104,7 @@ def clean_devices(raw: Any) -> dict[str, str]:
 def _default_run(argv: list[str], timeout: float = 60) -> tuple[int, str]:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError:
+    except OSError:
         return 127, f"{argv[0]}: command not found"
     except subprocess.TimeoutExpired:
         return 124, f"timed out after {timeout:.0f} s"

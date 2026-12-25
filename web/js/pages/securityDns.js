@@ -1,20 +1,50 @@
-import { pageCount, pageSlice } from "../core/pager.js";
 import { h, icon } from "../core/dom.js";
-import { t, num, iso } from "../core/i18n.js";
+import { t, num, iso, getLang } from "../core/i18n.js";
 import { api } from "../core/api.js";
 import { sw, chip } from "../components/ui.js";
 import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
 const tr = (k, fb) => { const v = t(k); return v === k ? fb : v; };
 
-const dns = { presets: null, rules: null, loading: false, at: 0, failAt: 0, busy: new Set(), tier: "adblock-ultra", page: 1, imp: { text: "", format: "auto", scope: "global", target: "", action: "block", result: "" } };
+const dns = { presets: null, rules: null, total: 0, groups: [], q: "", group: null, seq: 0, timer: 0, armedDel: "", loading: false, at: 0, failAt: 0, busy: new Set(), tier: "adblock-ultra", page: 1, imp: { text: "", format: "auto", scope: "global", target: "", action: "block", result: "", rejected: [] } };
+const PAGE = 50;
 const TIERS = ["adblock-ultra", "ads-tracking"];
 
+// The rules list is searched and paged on the server: one page of rows
+// plus the import groups, never the whole table (an imported list alone
+// can be tens of thousands of rows).
+function rulesUrl() {
+  const qs = new URLSearchParams({ limit: String(PAGE), offset: String((dns.page - 1) * PAGE) });
+  if (dns.q.trim()) qs.set("q", dns.q.trim());
+  if (dns.group) { qs.set("source", dns.group.source); qs.set("scope", dns.group.scope); qs.set("action", dns.group.action); if (dns.group.scope_id) qs.set("scope_id", String(dns.group.scope_id)); }
+  return `/api/dns/rules?${qs}`;
+}
+function takeRules(r) {
+  dns.rules = r.rules || []; dns.total = r.total || 0; dns.groups = r.groups || [];
+  // The page we asked for no longer exists (rows deleted under us):
+  // step back to the last real page and refetch once.
+  if (dns.total > 0 && (dns.page - 1) * PAGE >= dns.total) { dns.page = Math.ceil(dns.total / PAGE); return false; }
+  return true;
+}
+async function loadRules(ctx) {
+  const seq = ++dns.seq;
+  try {
+    let r = await api.get(rulesUrl());
+    if (seq !== dns.seq) return;
+    if (!takeRules(r)) { r = await api.get(rulesUrl()); if (seq !== dns.seq) return; takeRules(r); }
+  } catch { if (seq === dns.seq) { dns.failAt = Date.now(); dns.rules = dns.rules || []; } }
+  finally { if (seq === dns.seq) ctx.touch(); }
+}
 async function load(ctx, force) {
   if (dns.loading || (!force && dns.presets && Date.now() - dns.at < 30000)) return;
   dns.loading = true;
-  try { const [p, r] = await Promise.all([api.get("/api/dns/presets"), api.get("/api/dns/rules")]); dns.presets = p; dns.rules = r; dns.at = Date.now(); }
-  catch { dns.failAt = Date.now(); dns.presets = dns.presets || []; dns.rules = dns.rules || []; } finally { dns.loading = false; ctx.touch(); }
+  const seq = ++dns.seq;
+  try {
+    const [p, r] = await Promise.all([api.get("/api/dns/presets"), api.get(rulesUrl())]);
+    dns.presets = p; dns.at = Date.now();
+    if (seq === dns.seq && !takeRules(r)) await loadRules(ctx);
+  } catch { dns.failAt = Date.now(); dns.presets = dns.presets || []; dns.rules = dns.rules || []; }
+  finally { dns.loading = false; ctx.touch(); }
 }
 const field = (label, control, hint) => h("div", { class: "field" }, h("label", {}, label), control, hint ? h("span", { class: "sub" }, hint) : null);
 
@@ -87,13 +117,29 @@ export default function dnsTab(ctx) {
   const doImport = () => act("import", async () => {
     if (!im.text.trim()) throw new Error(t("dns.import.empty"));
     const res = await api.post("/api/dns/import", { text: im.text, format: im.format, scope: impScope.value, scope_id: impScope.value === "global" ? null : +impTarget.value || null, action: im.action });
-    im.text = ""; im.result = t("dns.import.done").replace("{c}", res.created).replace("{s}", res.skipped);
+    im.text = ""; dns.page = 1;
+    im.result = t("dns.import.done").replace("{c}", res.created).replace("{s}", res.skipped);
+    if (res.rejected_ip) im.result += " " + t("dns.import.ip").replace("{n}", res.rejected_ip);
+    im.rejected = res.rejected_examples || [];
   });
 
-  const total = dns.rules.length, pages = pageCount(total, 50);
+  const total = dns.total, pages = Math.max(1, Math.ceil(total / PAGE));
   const page = Math.min(Math.max(1, dns.page), pages);
   dns.page = page;
-  const shown = pageSlice(dns.rules, page, 50);
+  const shown = dns.rules;
+  const goPage = (n) => { dns.page = n; loadRules(ctx); };
+  const sourceLabel = (r) => (r.source || "").startsWith("import") ? t("dns.source.import")
+    : (r.source || "").startsWith("preset:") ? t("dns.source.preset") : "";
+  const groupDate = (g) => g.first_created_at
+    ? new Date(g.first_created_at * 1000).toLocaleDateString(getLang() === "ar" ? "ar-EG" : "en-GB") : "";
+  const groupKey = (g) => [g.source, g.scope, g.scope_id || 0, g.action].join("|");
+  const groupBody = (g) => ({ source: g.source, scope: g.scope, scope_id: g.scope_id, action: g.action });
+  const delGroup = (g) => {
+    const k = groupKey(g);
+    if (dns.armedDel !== k) { dns.armedDel = k; ctx.touch(); setTimeout(() => { if (dns.armedDel === k) { dns.armedDel = ""; ctx.touch(); } }, 4000); return; }
+    dns.armedDel = "";
+    act("g" + k, async () => { await api.post("/api/dns/rules/group/delete", groupBody(g)); if (dns.group && groupKey(dns.group) === k) dns.group = null; dns.page = 1; }, t("dr.done"));
+  };
 
   return h("div", { class: "grid" },
     h("section", { class: "card c12" },
@@ -116,14 +162,30 @@ export default function dnsTab(ctx) {
 
     h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("dns.rules")), h("span", { class: "sub" }, t("dns.rules.d"))), h("button", { type: "button", class: "btn primary sm", onclick: () => ruleDialog() }, icon("plus", 15), t("dns.rule.add"))),
+      dns.groups.length ? h("div", {},
+        h("p", { class: "sub", style: { margin: "0 0 4px" } }, t("dns.groups.d")),
+        dns.groups.map((g) => h("div", { class: "row-sw", style: { padding: "10px 0" } },
+          h("div", {}, h("b", {}, t("dns.group.imported"), groupDate(g) ? ` · ${groupDate(g)}` : ""),
+            h("span", {}, `${num(g.count, 0)} ${t("dns.domains.n")} · ${t("dns.group.on").replace("{e}", num(g.enabled_count, 0)).replace("{n}", num(g.count, 0))} · ${t("dns.act." + g.action)} · ${scopeLabel(g, d)}`)),
+          h("div", { style: { display: "flex", gap: "8px", "align-items": "center" } },
+            h("button", { type: "button", class: "btn ghost sm", onclick: () => { dns.group = g; dns.page = 1; loadRules(ctx); } }, t("dns.group.view")),
+            sw(g.enabled_count === g.count, t("dns.group.imported"), () => act("g" + groupKey(g), () => api.patch("/api/dns/rules/group", { ...groupBody(g), enabled: g.enabled_count !== g.count }), t("dr.done"))),
+            h("button", { type: "button", class: "btn danger sm" + (dns.armedDel === groupKey(g) ? " armed" : ""), "aria-label": t("dns.group.delete"), onclick: () => delGroup(g) }, dns.armedDel === groupKey(g) ? t("dr.confirm") : icon("x", 15))))))
+        : null,
+      h("div", { style: { display: "flex", gap: "8px", "align-items": "center", margin: "12px 0" } },
+        h("label", { class: "search", style: { flex: "1", "min-width": "180px" } }, icon("search", 18),
+          h("input", { type: "search", placeholder: t("dns.search"), value: dns.q, "aria-label": t("dns.search"),
+            oninput: (e) => { dns.q = e.target.value; clearTimeout(dns.timer); dns.timer = setTimeout(() => { dns.page = 1; loadRules(ctx); }, 300); } })),
+        dns.group ? h("button", { type: "button", class: "btn ghost sm", onclick: () => { dns.group = null; dns.page = 1; loadRules(ctx); } },
+          `${t("dns.group.imported")} ✕`) : null),
       dns.rules.length ? h("div", {}, shown.map((r) => h("div", { class: "crow", style: { "grid-template-columns": "90px minmax(120px,1fr) minmax(120px,1fr) auto" } },
         chip(r.action === "allow" ? "ok" : r.action === "redirect" ? "accent" : "danger", r.action === "redirect" ? `→ ${r.target_ip || ""}` : t("dns.act." + r.action)),
-        h("div", { class: "c-name ltr" }, r.domain), h("div", { class: "c-name" }, scopeLabel(r, d), r.scope !== "global" ? chip("warn", t("dns.scope.na")) : null, h("span", { class: "mono" }, r.source || "")), delRule(r))))
-        : h("div", { class: "empty" }, t("dns.rules.none")),
-      total > 50 ? h("div", { class: "fa", style: { "margin-top": "12px", "align-items": "center" } },
-        h("button", { type: "button", class: "btn ghost sm", disabled: page <= 1, onclick: () => { dns.page = page - 1; ctx.touch(); } }, t("dns.page.prev")),
+        h("div", { class: "c-name ltr" }, r.domain), h("div", { class: "c-name" }, scopeLabel(r, d), r.scope !== "global" ? chip("warn", t("dns.scope.na")) : null, sourceLabel(r) ? h("span", { class: "mono" }, sourceLabel(r)) : null, r.enabled ? null : chip("", t("dns.off"))), delRule(r))))
+        : h("div", { class: "empty" }, dns.q.trim() || dns.group ? t("dns.search.none") : t("dns.rules.none")),
+      total > PAGE ? h("div", { class: "fa", style: { "margin-top": "12px", "align-items": "center" } },
+        h("button", { type: "button", class: "btn ghost sm", disabled: page <= 1, onclick: () => goPage(page - 1) }, t("dns.page.prev")),
         h("span", { class: "sub" }, t("dns.page.of").replace("{p}", String(page)).replace("{n}", String(pages))),
-        h("button", { type: "button", class: "btn ghost sm", disabled: page >= pages, onclick: () => { dns.page = page + 1; ctx.touch(); } }, t("dns.page.next"))) : null),
+        h("button", { type: "button", class: "btn ghost sm", disabled: page >= pages, onclick: () => goPage(page + 1) }, t("dns.page.next"))) : null),
 
     h("section", { class: "card c12" },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("dns.import")), h("span", { class: "sub" }, t("dns.import.d")))),
@@ -133,5 +195,7 @@ export default function dnsTab(ctx) {
         field(t("dns.act"), h("select", { class: "select", onchange: (e) => { im.action = e.target.value; } }, ["block", "allow"].map((a) => h("option", { value: a, selected: im.action === a }, t("dns.act." + a)))))),
       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("dns.scope"), impScope), field(t("dns.target"), impTarget)),
       h("div", { class: "fa", style: { "margin-top": "14px" } }, h("button", { type: "button", class: "btn primary", disabled: busy("import"), onclick: doImport }, busy("import") ? t("dns.importing") : t("dns.import.go"))),
-      im.result ? h("p", { class: "sub", style: { "margin-top": "10px" } }, im.result) : null));
+      im.result ? h("p", { class: "sub", style: { "margin-top": "10px" } }, im.result) : null,
+      im.rejected.length ? h("p", { class: "sub ltr", style: { "margin-top": "4px" } },
+        im.rejected.map((r) => r.value).join(", ")) : null));
 }

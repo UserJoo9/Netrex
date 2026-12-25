@@ -8,6 +8,7 @@ import { toast } from "../components/toast.js";
 import { openAddUser, openAddDevice } from "../components/peopleDialogs.js";
 import { api } from "../core/api.js";
 import { activeFocus, consumeScroll } from "../core/focus.js";
+import { deviceLabel, personLabel, quotaState } from "../core/display.js";
 
 // VPN share state tags: none at all while the share is off (device.vpn_route === "").
 // Tone: through = ok, exempt = accent (the old "skips VPN" tag), down/outside = warn.
@@ -21,6 +22,8 @@ function userVpnChip(devs) {
 }
 
 let query = "", filter = "all", timer = null;
+let suggestions = null, suggestionsAt = 0;
+const armedMerge = new Set();
 const openIds = new Set();
 const mine = () => location.hash === "#/people";
 function poll(ctx) {
@@ -33,8 +36,14 @@ export default function people(ctx) {
   const d = ctx.dashboard;
   if (!d) return h("div", { class: "page" }, h("div", { class: "skeleton", style: { height: "320px" } }));
   poll(ctx);
-  // The gateway (protected) person always stays on top; stable sort keeps the server order for everyone else.
-  const all = (d.users || []).map((u, i) => [u, i]).sort((a, b) => (b[0].protected ? 1 : 0) - (a[0].protected ? 1 : 0) || a[1] - b[1]).map((x) => x[0]);
+  if (Date.now() - suggestionsAt > 30000) {
+    suggestionsAt = Date.now();
+    api.get("/api/identity/suggestions").then((r) => { suggestions = r.suggestions || []; ctx.touch(); }).catch(() => { suggestions = []; });
+  }
+  // People are non-protected users only. The gateway box is shown in its
+  // own section below (still editable), never counted as a person/device.
+  const all = (d.users || []).filter((u) => !u.protected);
+  const gatewayUser = (d.users || []).find((u) => u.protected) || null;
   const liveBy = new Map((ov.live?.devices || []).map((x) => [x.id, x]));
   const act = (fn) => async () => { try { await fn(); await ctx.refresh(); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } };
   const open = (u) => openUserDrawer(u.id, ctx.getDashboard, ctx.refresh);
@@ -46,31 +55,32 @@ export default function people(ctx) {
   const body = h("div", {});
   const fill = () => {
     const q = query.trim().toLowerCase();
-    const users = all.filter((u) => is[filter](u) && (!q || u.name.toLowerCase().includes(q) ||
-      (u.devices || []).some((x) => (x.name || "").toLowerCase().includes(q) || (x.mac || "").toLowerCase().includes(q) || (x.ip || "").includes(q))));
+    const users = all.filter((u) => is[filter](u) && (!q || personLabel(u).toLowerCase().includes(q) ||
+      (u.devices || []).some((x) => deviceLabel(x).toLowerCase().includes(q) || (x.mac || "").toLowerCase().includes(q) || (x.ip || "").includes(q))));
     body.replaceChildren(...(users.length ? users.map((u) => row(u)) : [h("div", { class: "empty" }, h("b", {}, t("pp.empty")), h("span", {}, t("pp.empty.sub")))]));
   };
   function row(u) {
-    const st = userStatus(u), devs = [...(u.devices || [])].sort((a, b) => (b.gateway ? 1 : 0) - (a.gateway ? 1 : 0)), isOpen = openIds.has(u.id);
+    const st = userStatus(u), devs = [...(u.devices || [])].filter((x) => !x.archived).sort((a, b) => (b.gateway ? 1 : 0) - (a.gateway ? 1 : 0)), isOpen = openIds.has(u.id);
     const toggle = () => { if (isOpen) openIds.delete(u.id); else openIds.add(u.id); ctx.touch(); };
-    const online = devs.filter((x) => x.connected).length;
-    const blockedDevs = devs.filter((x) => x.blocked);
-    const isPartialCut = blockedDevs.length > 0 && devs.length > 1;
+    const realDevs = devs.filter((x) => !x.gateway);
+    const online = realDevs.filter((x) => x.connected).length;
+    const blockedDevs = realDevs.filter((x) => x.blocked);
+    const isPartialCut = blockedDevs.length > 0 && realDevs.length > 1;
     const isDis = u.quota_mode === "disabled";
     // Tags: the person's own flag, or (when only some devices carry it) that a device inside has it.
     const unlDevs = devs.filter((x) => x.bypass);
     const tags = [
-      u.exempt_quota ? chip("ok", t("pp.tag.unl")) : unlDevs.length ? chip("ok", t("pp.tag.unl_dev")) : null,
+      u.exempt_quota ? chip("ok", t("pp.tag.exempt")) : unlDevs.length ? chip("ok", t("pp.tag.unl_dev")) : null,
       userVpnChip(devs),
     ];
-    return h("div", {},
+    return h("div", { "data-focus": "user:" + u.id, tabindex: "-1", class: activeFocus() === "user:" + u.id ? "focus-hl" : "" },
       h("div", { class: "urow" + (u.blocked ? " is-off" : isPartialCut ? " has-blocked-dev" : "") },
-        h("button", { type: "button", class: "chev" + (isOpen ? " open" : ""), "aria-expanded": String(isOpen), "aria-label": u.name, onclick: toggle }, icon("chev", 18)),
-        h("div", { class: "u-id", onclick: () => open(u) }, avatar(u.name, u.id),
-          h("div", {}, h("div", { class: "u-name" }, u.name, u.protected ? chip("", t("common.protected")) : null, u.guest ? chip("accent", t("common.guest")) : null, isPartialCut ? chip("warn", `${blockedDevs.length}/${devs.length} ${t("pp.devs_cut")}`) : null, ...tags),
-            h("div", { class: "u-sub" }, `${num(devs.length, 0)} ${t("pp.devs")} · ${num(online, 0)} ${t("pp.on")}`))),
-        h("div", { class: "u-use" }, h("div", { class: "u-num" }, h("b", {}, `${num(u.used_gb)} ${t("common.gb")}`), h("span", {}, u.allowance_gb > 0 ? `${t("ov.of")} ${num(u.allowance_gb)}` : t("pp.unlimited")), u.allowance_gb > 0 ? h("em", {}, `${num(u.percent, 0)}%`) : null),
-          bar(u.allowance_gb > 0 ? u.percent : 0), netLine(u.used_gb, u.lan_used_gb),
+        h("button", { type: "button", class: "chev" + (isOpen ? " open" : ""), "aria-expanded": String(isOpen), "aria-label": personLabel(u), onclick: toggle }, icon("chev", 18)),
+        h("div", { class: "u-id", onclick: () => open(u) }, avatar(personLabel(u), u.id),
+          h("div", {}, h("div", { class: "u-name" }, personLabel(u), u.protected ? chip("", t("common.protected")) : null, u.guest ? chip("accent", t("common.guest")) : null, isPartialCut ? chip("warn", `${blockedDevs.length}/${realDevs.length} ${t("pp.devs_cut")}`) : null, ...tags),
+            h("div", { class: "u-sub" }, u.protected ? "" : `${num(realDevs.length, 0)} ${t("pp.devs")} · ${num(online, 0)} ${t("pp.on")}`))),
+        h("div", { class: "u-use" }, h("div", { class: "u-num" }, h("b", {}, `${num(u.used_gb)} ${t("common.gb")}`), h("span", {}, quotaState(u) === "exempt" ? t("pp.tag.exempt") : u.quota_mode === "disabled" ? t("pp.st.unassigned") : u.allowance_gb > 0 ? `${t("ov.of")} ${num(u.allowance_gb)}` : t("pp.unlimited")), quotaState(u) === "metered" ? h("em", {}, `${num(u.percent, 0)}%`) : null),
+          bar(quotaState(u) === "metered" ? u.percent : 0), netLine(u.used_gb, u.lan_used_gb),
           u.daily && u.daily.active ? h("span", { class: "sub dq-mini" + (u.daily.blocked ? " over" : "") }, `${t("dq.today")}: ${num(u.daily.used_gb)} ${t("ov.of")} ${num(u.daily.cap_gb)} ${t("common.gb")}`) : null),
         h("div", { class: "u-stat" }, chip(st.cls.replace("chip", "").trim(), st.text)),
         sw(!u.blocked, t("pp.access"), act(() => actions.blockUser(u.id, !u.blocked)))),
@@ -81,18 +91,48 @@ export default function people(ctx) {
         const dCls = "drow" + (dIsUnassigned ? " is-unassigned" : dIsOff ? " is-off" : "");
         return h("div", { class: dCls },
           h("button", { type: "button", class: "d-main", onclick: () => openDev(u, x) }, h("span", { class: "d-ic" }, icon(devIcon(x), 16)),
-            h("span", {}, h("span", { class: "d-name" }, x.name || x.mac, x.bypass || u.exempt_quota ? chip("ok", t("pp.tag.unl")) : null, vpnChip(x.vpn_route), x.vlan ? chip("", `VLAN ${x.vlan}`) : null), h("span", { class: "d-meta" }, h("span", { class: "mono" }, iso(x.mac)), x.ip ? h("span", { class: "mono" }, iso(x.ip)) : null))),
-          h("div", { class: "d-use" }, h("div", { class: "c-num" }, h("b", {}, `${num(x.device_used_gb)} ${t("common.gb")}`), h("span", {}, u.allowance_gb > 0 ? `${num((x.device_used_gb / u.allowance_gb) * 100, 0)}%` : "")),
-            bar(u.allowance_gb > 0 ? (x.device_used_gb / u.allowance_gb) * 100 : 0), netLine(x.device_used_gb, x.lan_used_gb)),
+            h("span", {}, h("span", { class: "d-name" }, deviceLabel(x), x.bypass || u.exempt_quota ? chip("ok", t("pp.tag.exempt")) : null, vpnChip(x.vpn_route), x.vlan ? chip("", `VLAN ${x.vlan}`) : null), h("span", { class: "d-meta" }, h("span", { class: "mono" }, iso(x.mac)), x.ip ? h("span", { class: "mono" }, iso(x.ip)) : null, (x.hostname || x.mdns_name) && x.name ? h("span", {}, x.hostname || x.mdns_name) : null))),
+          h("div", { class: "d-use" }, h("div", { class: "c-num" }, h("b", {}, `${num(x.device_used_gb)} ${t("common.gb")}`), h("span", {}, quotaState(u) === "metered" && !x.bypass ? `${num((x.device_used_gb / u.allowance_gb) * 100, 0)}%` : "")),
+            bar(quotaState(u) === "metered" && !x.bypass ? (x.device_used_gb / u.allowance_gb) * 100 : 0), netLine(x.device_used_gb, x.lan_used_gb)),
           h("div", { class: "d-live" }, x.connected ? [h("span", {}, "↓ ", h("b", {}, fmtBps(lv?.down_bps || 0))), h("span", {}, "↑ ", h("b", {}, fmtBps(lv?.up_bps || 0)))] : h("span", {}, t("pp.st.offline"))),
           x.gateway ? h("span", {}) : sw(!x.blocked, t("pp.access"), act(() => actions.blockDevice(x.id, !x.blocked))));
       }) : h("div", { class: "empty" }, t("pp.nodevices"))) : null);
   }
   const input = h("input", { type: "search", placeholder: t("pp.search"), value: query, "aria-label": t("pp.search"), oninput: (e) => { query = e.target.value; fill(); } });
-  const count = (f) => all.filter(is[f]).length;
+  const counts = d.counts || {};
+  const count = (f) => ({ all: counts.persons, online: counts.persons_online, blocked: counts.persons_blocked, guest: counts.persons_guests })[f] ?? all.filter(is[f]).length;
   const seg = h("div", { class: "seg", role: "group" }, ["all", "online", "blocked", "guest"].map((f) =>
     h("button", { type: "button", class: filter === f ? "on" : "", "aria-pressed": String(filter === f), onclick: () => { filter = f; ctx.touch(); } }, t("pp.f." + f), h("em", {}, num(count(f), 0)))));
   fill();
+  const devById = new Map();
+  for (const u of all) for (const x of u.devices || []) devById.set(x.id, { u, x });
+  const devLabel = (id) => { const e = devById.get(id); return e ? `${e.x.name || e.x.hostname || e.x.mdns_name || e.x.mac} (${e.u.name})` : `#${id}`; };
+  const mergeCard = (suggestions && suggestions.length) ? h("section", { class: "card", style: { "margin-top": "16px" } },
+    h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.merge")), h("span", { class: "sub" }, t("pp.merge.d"))), chip("accent", `${num(suggestions.length, 0)}`)),
+    suggestions.map((s) => {
+      const key = `${s.survivor_id}:${s.duplicate_id}`;
+      return h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } },
+        h("span", { class: "d-ic" }, icon("people", 16)),
+        h("div", { class: "c-name" }, `${devLabel(s.duplicate_id)} → ${devLabel(s.survivor_id)}`,
+          h("span", { class: "sub" }, `${t("pp.merge.match")}: ${s.matched_name}`)),
+        h("button", { type: "button", class: "btn primary sm" + (armedMerge.has(key) ? " armed" : ""),
+          onclick: act(async () => {
+            if (!armedMerge.has(key)) { armedMerge.add(key); ctx.touch(); setTimeout(() => armedMerge.delete(key), 4000); return; }
+            armedMerge.delete(key);
+            await actions.mergeDevice(s.survivor_id, s.duplicate_id);
+            suggestions = null; suggestionsAt = 0;
+            toast(t("pp.merge.done"));
+          }) }, armedMerge.has(key) ? t("dr.confirm") : t("pp.merge.btn")));
+    })) : null;
+  const archivedDevs = [];
+  for (const u of all) for (const x of u.devices || []) if (x.archived) archivedDevs.push({ u, x });
+  const archivedCard = archivedDevs.length ? h("section", { class: "card", style: { "margin-top": "16px" } },
+    h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.archived")), h("span", { class: "sub" }, t("pp.archived.d"))), chip("", `${num(archivedDevs.length, 0)}`)),
+    archivedDevs.map(({ u, x }) => h("div", { class: "crow", style: { "grid-template-columns": "36px 1fr auto" } },
+      h("span", { class: "d-ic" }, icon(devIcon(x), 16)),
+      h("div", { class: "c-name" }, `${x.name || x.hostname || x.mdns_name || x.mac} (${u.name})`,
+        h("span", { class: "mono sub" }, iso(x.mac))),
+      h("button", { type: "button", class: "btn sm", onclick: act(async () => { await actions.archiveDevice(x.id, false); toast(t("pp.archived.restored")); }) }, t("pp.archived.restore"))))) : null;
   const hl = activeFocus();
   if (consumeScroll(hl)) requestAnimationFrame(() => { const el = document.querySelector(`[data-focus="${CSS.escape(hl)}"]`); if (el) { el.scrollIntoView({ block: "center", behavior: "smooth" }); el.focus({ preventScroll: true }); } });
   return h("div", { class: "page" },
@@ -102,6 +142,11 @@ export default function people(ctx) {
     h("section", { class: "card list-card" },
       h("div", { class: "lhead" }, h("span"), h("span", {}, t("pp.col.user")), h("span", {}, t("pp.col.usage")), h("span", {}, t("pp.col.status")), h("span", {}, t("pp.col.access"))),
       body),
+    gatewayUser ? h("section", { class: "card list-card", style: { "margin-top": "16px" } },
+      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.gateway.section")), h("span", { class: "sub" }, t("pp.gateway.not_counted")))),
+      row(gatewayUser)) : null,
+    mergeCard,
+    archivedCard,
     (d.rogue || []).length || d.unmanaged_block === false ? h("section", { class: "card", style: { "margin-top": "16px" } },
       h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.rogue")), h("span", { class: "sub" }, t("pp.rogue.d"))), chip("warn", `${num((d.rogue || []).length, 0)}`)),
       h("div", { class: "row-sw" }, h("div", {}, h("b", {}, t("pp.rogue.sw")), h("span", {}, t("pp.rogue.sw.d"))),

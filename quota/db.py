@@ -67,6 +67,10 @@ QUOTA_DISABLED = "disabled"  # onboarding lock: 0 GB until the admin assigns
 
 BLOCK_QUOTA = "quota"    # exceeded monthly allowance
 
+# Per-person speed-shaping priority (quota/shaping.py): who is served first
+# when the line is contended. 'normal' (the default) changes nothing.
+SHAPING_PRIORITIES = ("high", "normal", "low")
+
 # Domain-rule scope + action enums (see quota/dns_rules.py for the same
 # constants used by the dnsmasq renderer — kept independent so db.py never
 # has to import the renderer module).
@@ -125,6 +129,20 @@ class Device:
     #: Daily-quota fixed share (GB) used when the owner's ``daily_split`` is
     #: 'fixed' (0 = this device has no individual daily cap).
     daily_share_gb: float = 0.0
+    #: Identity hints learned from the network (never admin-typed): the DHCP
+    #: hostname the device sent with its lease, and the mDNS instance name it
+    #: advertises. A phone rotating its private MAC reappears as a new row;
+    #: these stable names are what let the dashboard suggest "same device?"
+    #: (quota/identity.py) instead of fragmenting one device into many rows.
+    hostname: str = ""
+    mdns_name: str = ""
+    #: Last time the device held a lease / was seen (epoch). 0 = never
+    #: recorded (rows predating identity tracking). Drives offline archiving.
+    last_seen: float = 0.0
+    #: Archived = long-offline row hidden from the people list. Purely a
+    #: display state: accounting, quota and enforcement are untouched, and
+    #: the device un-archives itself the moment it takes a lease again.
+    archived: bool = False
 
 
 @dataclass
@@ -159,6 +177,9 @@ class User:
     #: user's devices share this ceiling. Enforced by the Linux tc shaper.
     limit_down_mbps: float = 0.0
     limit_up_mbps: float = 0.0
+    #: Speed-shaping priority under contention: 'high' | 'normal' | 'low'.
+    #: Default 'normal' = today's behavior exactly; never raises any cap.
+    shaping_priority: str = "normal"
     #: Milestone-notification flags: once the user's usage crosses a threshold
     #: (50%/75%/100% of their allowance), the milestone page marks it notified
     #: so it is only surfaced ONCE. Reset when the quota period rolls.
@@ -196,8 +217,9 @@ class DomainRule:
     target_ip: Optional[str] = None        # only meaningful for 'redirect'
     enabled: bool = True
     #: 'manual' (admin-entered) | 'preset:<preset_id>:<scope>:<scope_id>'
-    #: (from an enabled blocklist preset) | 'import' (pasted hosts/
-    #: AdBlock-Plus text).
+    #: (from an enabled blocklist preset) | 'import:<id>' (one pasted
+    #: hosts/AdBlock-Plus import; bare 'import' on rows imported before
+    #: per-import ids existed).
     source: str = "manual"
     created_at: float = 0.0
 
@@ -300,7 +322,22 @@ CREATE TABLE IF NOT EXISTS devices (
     dns_server       TEXT NOT NULL DEFAULT '',
     access_interface TEXT NOT NULL DEFAULT '',
     access_override  TEXT NOT NULL DEFAULT '',
-    vpn_bypass       INTEGER NOT NULL DEFAULT 0
+    vpn_bypass       INTEGER NOT NULL DEFAULT 0,
+    hostname         TEXT NOT NULL DEFAULT '',
+    mdns_name        TEXT NOT NULL DEFAULT '',
+    last_seen        REAL NOT NULL DEFAULT 0,
+    archived         INTEGER NOT NULL DEFAULT 0
+);
+
+-- MACs folded into a surviving device by an admin-confirmed merge
+-- (quota/identity.py). A merged-away MAC is usually the same physical
+-- device under a rotated private address: when it takes a lease again it
+-- must resolve to the survivor (same person, same allowance, usage charged
+-- to the survivor) instead of auto-registering as a brand-new unknown.
+CREATE TABLE IF NOT EXISTS device_aliases (
+    mac        TEXT PRIMARY KEY,
+    device_id  INTEGER NOT NULL,
+    created_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS leases (
@@ -430,7 +467,8 @@ CREATE TABLE IF NOT EXISTS users (
     notified_100     INTEGER NOT NULL DEFAULT 0,
     history_days     INTEGER,             -- NULL = global history.retention_days
     dns_server       TEXT NOT NULL DEFAULT '',
-    vpn_bypass       INTEGER NOT NULL DEFAULT 0
+    vpn_bypass       INTEGER NOT NULL DEFAULT 0,
+    shaping_priority TEXT NOT NULL DEFAULT 'normal'
 );
 
 -- MAC whitelist/blacklist (quota/service.py): 'allow' = never quota-blocked
@@ -560,6 +598,16 @@ class Database:
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._conn: aiosqlite.Connection | None = None
+        #: bumped by every write that can change the rendered dnsmasq
+        #: domain-rule/tag config (domain rules, presets, device/user
+        #: DNS-server overrides, device ownership, static leases, the
+        #: schedule-sites setting). run.py's tick compares it against the
+        #: version it last rendered and skips the fetch+render of what
+        #: can be tens of thousands of rules when nothing moved. In-
+        #: process only: a restart starts at 0 with nothing rendered, so
+        #: the first sync always runs; writes from another process are
+        #: caught by the tick's periodic full check.
+        self.dns_rules_version = 0
         #: set by QuotaService while free mode is on: new usage is also recorded
         #: in free_usage so it can be excluded from the quota maths.
         self.free_mode = False
@@ -763,6 +811,28 @@ class Database:
             try:
                 await self._conn.execute(
                     f"ALTER TABLE daily_caps ADD COLUMN {col} {decl}")
+                await self._conn.commit()
+            except Exception:  # noqa: BLE001  (duplicate column on existing DBs)
+                pass
+        # Per-person shaping priority: additive, default 'normal' = no change.
+        try:
+            await self._conn.execute(
+                "ALTER TABLE users ADD COLUMN shaping_priority "
+                "TEXT NOT NULL DEFAULT 'normal'")
+            await self._conn.commit()
+        except Exception:  # noqa: BLE001  (duplicate column on existing DBs)
+            pass
+        # Device identity: learned hostname / mDNS name, last-seen stamp and
+        # the archived flag (quota/identity.py). Additive; defaults keep every
+        # existing row exactly as it behaved. device_aliases is a new table
+        # created by the executescript above.
+        for col, decl in (("hostname", "TEXT NOT NULL DEFAULT ''"),
+                          ("mdns_name", "TEXT NOT NULL DEFAULT ''"),
+                          ("last_seen", "REAL NOT NULL DEFAULT 0"),
+                          ("archived", "INTEGER NOT NULL DEFAULT 0")):
+            try:
+                await self._conn.execute(
+                    f"ALTER TABLE devices ADD COLUMN {col} {decl}")
                 await self._conn.commit()
             except Exception:  # noqa: BLE001  (duplicate column on existing DBs)
                 pass
@@ -1013,6 +1083,9 @@ class Database:
 
     # -- devices -----------------------------------------------------------
 
+    def _bump_dns_rules_version(self) -> None:
+        self.dns_rules_version += 1
+
     async def upsert_device(self, mac: str, name: str = "",
                             quota_mode: str = QUOTA_AUTO,
                             fixed_gb: float | None = None,
@@ -1049,6 +1122,7 @@ class Database:
                 (mac, name, quota_mode, fixed_gb, now, user_id,
                  limit_down_mbps, limit_up_mbps))
             await self.conn.commit()
+            self._bump_dns_rules_version()  # new device -> new dnsmasq tag
         row = await self._fetch_one("SELECT * FROM devices WHERE mac=?", (mac,))
         return _row_to_device(row)  # type: ignore[arg-type]
 
@@ -1088,7 +1162,8 @@ class Database:
                    "user_id", "bypass", "vpn_bypass",
                    "limit_down_mbps", "limit_up_mbps",
                    "dns_server", "access_interface",
-                   "access_override", "daily_share_gb"}
+                   "access_override", "daily_share_gb",
+                   "hostname", "mdns_name", "last_seen", "archived"}
         sets, args = [], []
         for key, value in fields.items():
             if key in allowed:
@@ -1100,6 +1175,8 @@ class Database:
         await self.conn.execute(
             f"UPDATE devices SET {', '.join(sets)} WHERE id=?", args)
         await self.conn.commit()
+        if {"user_id", "dns_server"} & fields.keys():
+            self._bump_dns_rules_version()
         return await self.get_device(device_id)
 
     async def delete_device(self, device_id: int,
@@ -1135,9 +1212,199 @@ class Database:
         # (their dnsmasq tag would never be applied to anything again).
         await self.delete_domain_rules_by_scope(DNS_SCOPE_DEVICE, device_id)
         await self.conn.commit()
+        self._bump_dns_rules_version()
 
     async def set_device_state(self, device_id: int, state: str) -> None:
         await self.update_device(device_id, block_state=state)
+
+    # -- device identity (quota/identity.py) --------------------------------
+
+    async def touch_device_seen(self, mac: str, hostname: str = "",
+                                mdns_name: str = "",
+                                now: float | None = None) -> None:
+        """Record that ``mac`` is present now, learning its identity hints.
+
+        Only non-empty hints overwrite: a lease without a hostname must not
+        erase the name learned from an earlier lease. Presence also
+        un-archives: an archived row is by definition long-offline, so a
+        device holding a lease again belongs back in the people list.
+        Alias MACs (merged away) touch their survivor."""
+        mac = (mac or "").lower()
+        if not mac:
+            return
+        stamp = time.time() if now is None else now
+        # Called for every lease on every tick: skip the write when nothing
+        # would change (seen within the last minute, same hints, not
+        # archived) so the maintenance loop does not churn SQLite.
+        current = await self._fetch_one(
+            "SELECT hostname, mdns_name, last_seen, archived FROM devices "
+            "WHERE mac=?", (mac,))
+        if current is None:
+            current = await self._fetch_one(
+                "SELECT d.hostname, d.mdns_name, d.last_seen, d.archived "
+                "FROM device_aliases a JOIN devices d ON d.id = a.device_id "
+                "WHERE a.mac=?", (mac,))
+        if current is not None and not current["archived"] \
+                and stamp - float(current["last_seen"] or 0) < 60 \
+                and (not hostname or hostname == "*"
+                     or current["hostname"] == hostname.strip()[:128]) \
+                and (not mdns_name
+                     or current["mdns_name"] == mdns_name.strip()[:128]):
+            return
+        sets = ["last_seen=?", "archived=0"]
+        args: list[Any] = [stamp]
+        if hostname and hostname != "*":
+            sets.append("hostname=?")
+            args.append(hostname.strip()[:128])
+        if mdns_name:
+            sets.append("mdns_name=?")
+            args.append(mdns_name.strip()[:128])
+        args.append(mac)
+        cur = await self.conn.execute(
+            f"UPDATE devices SET {', '.join(sets)} WHERE mac=?", args)
+        if cur.rowcount == 0:
+            row = await self._fetch_one(
+                "SELECT device_id FROM device_aliases WHERE mac=?", (mac,))
+            if row is not None:
+                args[-1] = row["device_id"]
+                await self.conn.execute(
+                    f"UPDATE devices SET {', '.join(sets)} WHERE id=?", args)
+        await self.conn.commit()
+
+    async def list_device_aliases(self) -> dict[str, int]:
+        """Merged-away MAC -> surviving device id."""
+        rows = await self.conn.execute_fetchall(
+            "SELECT mac, device_id FROM device_aliases")
+        return {r["mac"]: r["device_id"] for r in rows}
+
+    async def resolve_alias(self, mac: str) -> Device | None:
+        """The surviving device a merged-away MAC belongs to, if any."""
+        row = await self._fetch_one(
+            "SELECT d.* FROM device_aliases a JOIN devices d "
+            "ON d.id = a.device_id WHERE a.mac=?", ((mac or "").lower(),))
+        return _row_to_device(row) if row else None
+
+    async def merge_devices(self, survivor_id: int,
+                            duplicate_id: int) -> dict[str, Any]:
+        """Fold ``duplicate_id`` into ``survivor_id`` (admin-confirmed only).
+
+        Usage history MOVES (summed per day) — never deleted, never handed
+        back to the bundle: the bytes left the ISP package when they were
+        used, whichever MAC the device wore at the time. The duplicate's
+        MAC becomes an alias of the survivor, so the physical device
+        returning under that address resolves to the survivor instead of
+        registering as a new unknown. If the duplicate's person is left
+        with no devices (and is not the protected Gateway account), the
+        empty person shell is removed too."""
+        if survivor_id == duplicate_id:
+            raise ValueError("a device cannot be merged into itself")
+        survivor = await self.get_device(device_id=survivor_id)
+        duplicate = await self.get_device(device_id=duplicate_id)
+        if survivor is None or duplicate is None:
+            raise ValueError("device not found")
+        if GATEWAY_MAC in (survivor.mac, duplicate.mac):
+            raise ValueError("the gateway device cannot be merged")
+        conn = self.conn
+        try:
+            for table in ("usage_daily", "lan_usage_daily", "free_usage"):
+                await conn.execute(
+                    f"INSERT INTO {table} (device_id, date, up_bytes, down_bytes) "
+                    f"SELECT ?, date, up_bytes, down_bytes FROM {table} "
+                    "WHERE device_id=? "
+                    "ON CONFLICT(device_id, date) DO UPDATE SET "
+                    "up_bytes=up_bytes+excluded.up_bytes, "
+                    "down_bytes=down_bytes+excluded.down_bytes",
+                    (survivor_id, duplicate_id))
+                await conn.execute(
+                    f"DELETE FROM {table} WHERE device_id=?", (duplicate_id,))
+            await conn.execute(
+                "INSERT INTO dns_history (device_id, bucket_minute, domain, count) "
+                "SELECT ?, bucket_minute, domain, count FROM dns_history "
+                "WHERE device_id=? "
+                "ON CONFLICT(device_id, bucket_minute, domain) DO UPDATE SET "
+                "count=count+excluded.count",
+                (survivor_id, duplicate_id))
+            await conn.execute(
+                "DELETE FROM dns_history WHERE device_id=?", (duplicate_id,))
+            await conn.execute(
+                "UPDATE events SET device_id=? WHERE device_id=?",
+                (survivor_id, duplicate_id))
+            await conn.execute(
+                "UPDATE guest_vouchers SET used_device_id=? "
+                "WHERE used_device_id=?", (survivor_id, duplicate_id))
+            await conn.execute(
+                "UPDATE OR IGNORE vpn_routing SET target_id=? "
+                "WHERE target_type='device' AND target_id=?",
+                (survivor_id, duplicate_id))
+            await conn.execute(
+                "DELETE FROM vpn_routing WHERE target_type='device' "
+                "AND target_id=?", (duplicate_id,))
+            await conn.execute(
+                "UPDATE OR IGNORE domain_rules SET scope_id=? "
+                "WHERE scope=? AND scope_id=?",
+                (survivor_id, DNS_SCOPE_DEVICE, duplicate_id))
+            await conn.execute(
+                "DELETE FROM domain_rules WHERE scope=? AND scope_id=?",
+                (DNS_SCOPE_DEVICE, duplicate_id))
+            # The duplicate's usage moved, so it must not ALSO count via
+            # removed_devices; and its MAC now aliases to the survivor.
+            await conn.execute(
+                "DELETE FROM removed_devices WHERE device_id=?",
+                (duplicate_id,))
+            await conn.execute(
+                "UPDATE device_aliases SET device_id=? WHERE device_id=?",
+                (survivor_id, duplicate_id))
+            await conn.execute(
+                "INSERT OR REPLACE INTO device_aliases "
+                "(mac, device_id, created_at) VALUES (?, ?, ?)",
+                (duplicate.mac.lower(), survivor_id, time.time()))
+            await conn.execute(
+                "UPDATE devices SET name=CASE WHEN name='' THEN ? ELSE name END, "
+                "hostname=CASE WHEN hostname='' THEN ? ELSE hostname END, "
+                "mdns_name=CASE WHEN mdns_name='' THEN ? ELSE mdns_name END, "
+                "last_seen=MAX(last_seen, ?), archived=? WHERE id=?",
+                (duplicate.name, duplicate.hostname, duplicate.mdns_name,
+                 duplicate.last_seen,
+                 int(survivor.archived and duplicate.archived), survivor_id))
+            await conn.execute(
+                "DELETE FROM devices WHERE id=?", (duplicate_id,))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        removed_user_id = None
+        dup_user_id = duplicate.user_id
+        if dup_user_id and dup_user_id != survivor.user_id:
+            remaining = await self.list_devices(user_id=dup_user_id)
+            owner = await self.get_user(dup_user_id)
+            if not remaining and owner is not None and not owner.protected:
+                await self.delete_user(dup_user_id)
+                removed_user_id = dup_user_id
+        return {"survivor_id": survivor_id, "merged_mac": duplicate.mac,
+                "removed_user_id": removed_user_id}
+
+    async def archive_stale_devices(self, offline_days: float,
+                                    now: float | None = None) -> int:
+        """Archive devices not seen for ``offline_days`` (0/negative = off).
+
+        Display state only — accounting and enforcement are untouched, and
+        a returning device un-archives on its next lease. The gateway
+        device and devices currently holding a lease are never archived;
+        rows with no last_seen yet (pre-identity) fall back to created_at
+        so a fresh upgrade does not archive the whole house at once unless
+        the rows really are that old."""
+        if offline_days <= 0:
+            return 0
+        stamp = time.time() if now is None else now
+        cutoff = stamp - offline_days * 86400.0
+        cur = await self.conn.execute(
+            "UPDATE devices SET archived=1 WHERE archived=0 AND mac<>? "
+            "AND (CASE WHEN last_seen > 0 THEN last_seen "
+            "ELSE created_at END) < ? "
+            "AND mac NOT IN (SELECT mac FROM leases)",
+            (GATEWAY_MAC, cutoff))
+        await self.conn.commit()
+        return cur.rowcount or 0
 
     async def clear_topups(self) -> None:
         """Reset all top-ups when a new quota period opens."""
@@ -1181,19 +1448,23 @@ class Database:
                           limit_down_mbps: float = 0.0,
                           limit_up_mbps: float = 0.0,
                           exempt_quota: bool = False,
-                          vpn_bypass: bool = False) -> User:
+                          vpn_bypass: bool = False,
+                          shaping_priority: str = "normal") -> User:
         """Insert a user (no devices). Used by the API, by new-device
         auto-registration, by the v2 migration backfill, and by
         :meth:`_seed_gateway` (``protected=True`` for the Gateway account)."""
         cur = await self.conn.execute(
             "INSERT INTO users (name, quota_mode, fixed_gb, block_state, "
             "topup_gb, created_at, guest, protected, exempt_quota, "
-            "limit_down_mbps, limit_up_mbps, vpn_bypass) "
-            "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+            "limit_down_mbps, limit_up_mbps, vpn_bypass, shaping_priority) "
+            "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
             (name, quota_mode, fixed_gb, block_state, time.time(),
              int(guest), int(protected), int(exempt_quota),
-             limit_down_mbps, limit_up_mbps, int(vpn_bypass)))
+             limit_down_mbps, limit_up_mbps, int(vpn_bypass),
+             shaping_priority if shaping_priority in SHAPING_PRIORITIES
+             else "normal"))
         await self.conn.commit()
+        self._bump_dns_rules_version()
         row = await self._fetch_one("SELECT * FROM users WHERE id=?",
                                     (cur.lastrowid,))
         return _row_to_user(row)  # type: ignore[arg-type]
@@ -1214,7 +1485,7 @@ class Database:
                    "history_days", "dns_server", "exempt_quota",
                    "vpn_bypass", "guest", "daily_mode", "daily_gb",
                    "daily_carry", "daily_split", "daily_heavy",
-                   "daily_self_edit"}
+                   "daily_self_edit", "shaping_priority"}
         sets, args = [], []
         for key, value in fields.items():
             if key in allowed:
@@ -1223,6 +1494,8 @@ class Database:
                     value = int(bool(value))
                 elif key == "daily_heavy":
                     value = json.dumps(value or {}, sort_keys=True)
+                elif key == "shaping_priority" and value not in SHAPING_PRIORITIES:
+                    value = "normal"
                 args.append(value)
         if not sets:
             return await self.get_user(user_id)
@@ -1230,6 +1503,8 @@ class Database:
         await self.conn.execute(
             f"UPDATE users SET {', '.join(sets)} WHERE id=?", args)
         await self.conn.commit()
+        if "dns_server" in fields:
+            self._bump_dns_rules_version()
         return await self.get_user(user_id)
 
     async def delete_user(self, user_id: int, cascade: bool = True,
@@ -1266,6 +1541,7 @@ class Database:
         await self.conn.execute("DELETE FROM users WHERE id=?", (user_id,))
         await self.conn.commit()
         await self.delete_domain_rules_by_scope(DNS_SCOPE_USER, user_id)
+        self._bump_dns_rules_version()
         return len(rows)
 
     async def add_topup_user(self, user_id: int, extra_gb: float) -> None:
@@ -1487,6 +1763,7 @@ class Database:
         if await self.get_ip_for_mac(mac_clean) is None:
             await self.set_lease(mac_clean, ip_clean)
         await self.conn.commit()
+        self._bump_dns_rules_version()
         row = await self._fetch_one(
             f"SELECT {self._STATIC_COLS} FROM static_leases WHERE ip=?", (ip_clean,))
         return dict(row) if row else {}
@@ -1503,6 +1780,8 @@ class Database:
             cur = await self.conn.execute(
                 "DELETE FROM static_leases WHERE mac=?", (mac_clean,))
         await self.conn.commit()
+        if cur.rowcount > 0:
+            self._bump_dns_rules_version()
         return cur.rowcount > 0
 
     # -- bundle config ------------------------------------------------------
@@ -2152,10 +2431,79 @@ class Database:
                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
             (key, value))
         await self.conn.commit()
+        if key == "schedule_sites":  # rendered into the dnsmasq config
+            self._bump_dns_rules_version()
+
+    async def scale_quota_numbers(self, factor: float) -> dict[str, int]:
+        """Multiply every STORED quota number by ``factor`` (unit switch).
+
+        Quota numbers are stored in the configured unit, so switching the unit
+        (gib <-> gb) has to convert them instead of reinterpreting them: a
+        person allowed 100 keeps exactly the same number of bytes, and the
+        dashboard only changes the label. Usage is stored in bytes and is never
+        touched; the derived per-day caps are recomputed by the caller from the
+        converted numbers.
+        """
+        try:
+            f = float(factor)
+        except (TypeError, ValueError):
+            return {}
+        if not f or f <= 0 or f == 1.0:
+            return {}
+        touched: dict[str, int] = {}
+        statements = (
+            ("users_fixed",
+             "UPDATE users SET fixed_gb = ROUND(fixed_gb * ?, 6) "
+             "WHERE fixed_gb IS NOT NULL", 1),
+            ("users_topup",
+             "UPDATE users SET topup_gb = ROUND(topup_gb * ?, 6) "
+             "WHERE topup_gb > 0", 1),
+            ("devices_daily_share",
+             "UPDATE devices SET daily_share_gb = ROUND(daily_share_gb * ?, 6) "
+             "WHERE daily_share_gb > 0", 1),
+            ("bundle_total",
+             "UPDATE bundle_config SET total_gb = ROUND(total_gb * ?, 6)", 1),
+            ("recharges",
+             "UPDATE bundle_recharges SET gb = ROUND(gb * ?, 6), "
+             "used_gb = ROUND(used_gb * ?, 6)", 2),
+            ("vouchers",
+             "UPDATE guest_vouchers SET quota_gb = ROUND(quota_gb * ?, 6)", 1),
+            # Today's daily cap is frozen when the day starts, so it would keep
+            # the old unit until midnight. Only the two quota columns are
+            # scaled: daily_gb/anchor_gb are measured usage, not quotas.
+            ("daily_caps",
+             "UPDATE daily_caps SET cap_gb = ROUND(cap_gb * ?, 6), "
+             "allow_gb = ROUND(allow_gb * ?, 6)", 2),
+        )
+        for name, sql, params in statements:
+            try:
+                cur = await self.conn.execute(sql, tuple([f] * params))
+                touched[name] = max(0, int(cur.rowcount or 0))
+            except Exception:  # noqa: BLE001 — a missing table must not block the switch
+                log.debug("scale_quota_numbers: %s skipped", name, exc_info=True)
+        # The period-start allowance snapshot (user_id -> gb) is a quota number
+        # too: scaling it keeps this period's comparison honest.
+        try:
+            row = await self._fetch_one(
+                "SELECT allowances FROM bundle_config WHERE id=1")
+            raw = (row[0] if row else "") or "{}"
+            snap = json.loads(raw)
+            if isinstance(snap, dict) and snap:
+                scaled = {k: round(float(v) * f, 6) for k, v in snap.items()}
+                await self.conn.execute(
+                    "UPDATE bundle_config SET allowances=? WHERE id=1",
+                    (json.dumps(scaled),))
+                touched["allowance_snapshot"] = len(scaled)
+        except Exception:  # noqa: BLE001 — a malformed snapshot must not block it
+            log.debug("scale_quota_numbers: allowance snapshot skipped", exc_info=True)
+        await self.conn.commit()
+        return touched
 
     async def delete_setting(self, key: str) -> None:
         await self.conn.execute("DELETE FROM settings WHERE key=?", (key,))
         await self.conn.commit()
+        if key == "schedule_sites":
+            self._bump_dns_rules_version()
 
     # -- new-device webhook alerts (issue #132) ------------------------------
 
@@ -2244,6 +2592,7 @@ class Database:
             (scope, scope_id, action, domain, target_ip, int(enabled),
              source, now))
         await self.conn.commit()
+        self._bump_dns_rules_version()
         row = await self._fetch_one(
             "SELECT * FROM domain_rules WHERE scope=? AND scope_id IS ? "
             "AND domain=? AND action=?", (scope, scope_id, domain, action))
@@ -2276,6 +2625,7 @@ class Database:
                  enabled=excluded.enabled, source=excluded.source""",
             rows)
         await self.conn.commit()
+        self._bump_dns_rules_version()
         return len(rows)
 
     async def get_domain_rule(self, rule_id: int) -> DomainRule | None:
@@ -2303,6 +2653,127 @@ class Database:
         rows = await self.conn.execute_fetchall(sql, args)
         return [_row_to_domain_rule(r) for r in rows]
 
+    async def search_domain_rules(
+            self, q: str = "", limit: int = 50, offset: int = 0,
+            scope: str | None = None, scope_id: int | None = None,
+            include_presets: bool = False, include_imports: bool = False,
+            source: str | None = None,
+            action: str | None = None) -> tuple[list[DomainRule], int]:
+        """One page of domain rules + the full match count, filtered and
+        paged in SQL — the dashboard list must never fetch every row (an
+        imported blocklist alone can be tens of thousands).
+
+        Preset and bulk-import rows are hidden by default, the same way
+        preset rows always were: they are managed as a group (see
+        :meth:`list_import_groups`), not as individual rows. An exact
+        ``source`` selects one group (drill-down) and overrides the
+        hiding. ``q`` is a case-insensitive substring match on the domain;
+        LIKE wildcards in it are escaped, so searching ``%`` finds nothing
+        rather than everything.
+        """
+        where = ["1=1"]
+        args: list[Any] = []
+        if scope is not None:
+            where.append("scope=?")
+            args.append(scope)
+            if scope_id is not None:
+                where.append("scope_id=?")
+                args.append(scope_id)
+        if source is not None:
+            where.append("source=?")
+            args.append(source)
+        if action is not None:
+            where.append("action=?")
+            args.append(action)
+        if source is None:
+            if not include_presets:
+                where.append("source NOT LIKE 'preset:%'")
+            if not include_imports:
+                where.append("source <> 'import' AND source NOT LIKE 'import:%'")
+        needle = q.strip().lower()
+        if needle:
+            escaped = (needle.replace("\\", "\\\\")
+                       .replace("%", "\\%").replace("_", "\\_"))
+            where.append("domain LIKE ? ESCAPE '\\'")
+            args.append(f"%{escaped}%")
+        clause = " AND ".join(where)
+        count_row = await self._fetch_one(
+            f"SELECT COUNT(*) AS n FROM domain_rules WHERE {clause}", args)
+        total = int(count_row["n"]) if count_row else 0
+        rows = await self.conn.execute_fetchall(
+            f"SELECT * FROM domain_rules WHERE {clause} "
+            "ORDER BY id LIMIT ? OFFSET ?",
+            [*args, max(1, int(limit)), max(0, int(offset))])
+        return [_row_to_domain_rule(r) for r in rows], total
+
+    async def list_import_groups(
+            self, scope: str | None = None,
+            scope_id: int | None = None) -> list[dict[str, Any]]:
+        """Bulk-import rows summarized per import, for the grouped list.
+
+        A group is (source, scope, scope_id, action). New imports carry a
+        per-import ``import:<id>`` source, so each is its own group; rows
+        imported before that all share the bare ``import`` source, so they
+        group together per scope/action — the best marker stored for them,
+        which also means they can only be toggled/deleted together.
+        """
+        where = ["(source = 'import' OR source LIKE 'import:%')"]
+        args: list[Any] = []
+        if scope is not None:
+            where.append("scope=?")
+            args.append(scope)
+            if scope_id is not None:
+                where.append("scope_id=?")
+                args.append(scope_id)
+        rows = await self.conn.execute_fetchall(
+            "SELECT source, scope, scope_id, action, COUNT(*) AS n, "
+            "SUM(enabled) AS enabled_n, MIN(created_at) AS first_at, "
+            "MAX(created_at) AS last_at FROM domain_rules "
+            f"WHERE {' AND '.join(where)} "
+            "GROUP BY source, scope, scope_id, action "
+            "ORDER BY first_at, source", args)
+        return [{
+            "source": r["source"], "scope": r["scope"],
+            "scope_id": r["scope_id"], "action": r["action"],
+            "count": int(r["n"]), "enabled_count": int(r["enabled_n"] or 0),
+            "first_created_at": r["first_at"], "last_created_at": r["last_at"],
+        } for r in rows]
+
+    def _note_domain_rules_changed(self) -> None:
+        """Compose with the dns_rules_version dirty-gate (PR #158): when
+        that gate is present, a group write must bump it like every other
+        rule write; on a tree without it this is a no-op."""
+        bump = getattr(self, "_bump_dns_rules_version", None)
+        if bump is not None:
+            bump()
+
+    async def set_domain_rules_enabled_by_group(
+            self, source: str, scope: str, scope_id: int | None,
+            action: str, enabled: bool) -> int:
+        """Enable/disable every rule in one import group in ONE update.
+        Returns how many rows the group holds."""
+        cur = await self.conn.execute(
+            "UPDATE domain_rules SET enabled=? WHERE source=? AND scope=? "
+            "AND scope_id IS ? AND action=?",
+            (int(enabled), source, scope, scope_id, action))
+        await self.conn.commit()
+        self._note_domain_rules_changed()
+        return cur.rowcount
+
+    async def delete_domain_rules_by_group(
+            self, source: str, scope: str, scope_id: int | None,
+            action: str) -> int:
+        """Delete every rule in one import group. Scoped like the group
+        itself, so deleting a legacy ``import`` group at one scope/action
+        never touches imports filed under another. Returns rows removed."""
+        cur = await self.conn.execute(
+            "DELETE FROM domain_rules WHERE source=? AND scope=? "
+            "AND scope_id IS ? AND action=?",
+            (source, scope, scope_id, action))
+        await self.conn.commit()
+        self._note_domain_rules_changed()
+        return cur.rowcount
+
     async def update_domain_rule(self, rule_id: int, **fields: Any) -> DomainRule | None:
         allowed = {"enabled", "target_ip", "domain", "action"}
         sets, args = [], []
@@ -2316,11 +2787,13 @@ class Database:
         await self.conn.execute(
             f"UPDATE domain_rules SET {', '.join(sets)} WHERE id=?", args)
         await self.conn.commit()
+        self._bump_dns_rules_version()
         return await self.get_domain_rule(rule_id)
 
     async def delete_domain_rule(self, rule_id: int) -> None:
         await self.conn.execute("DELETE FROM domain_rules WHERE id=?", (rule_id,))
         await self.conn.commit()
+        self._bump_dns_rules_version()
 
     async def delete_domain_rules_by_source(self, source: str) -> int:
         """Delete every rule with an exact ``source`` match (used to remove
@@ -2332,6 +2805,8 @@ class Database:
         await self.conn.execute(
             "DELETE FROM domain_rules WHERE source=?", (source,))
         await self.conn.commit()
+        if rows:
+            self._bump_dns_rules_version()
         return len(rows)
 
     async def delete_domain_rules_by_scope(self, scope: str, scope_id: int | None) -> int:
@@ -2344,6 +2819,8 @@ class Database:
             "DELETE FROM domain_rules WHERE scope=? AND scope_id IS ?",
             (scope, scope_id))
         await self.conn.commit()
+        if rows:
+            self._bump_dns_rules_version()
         return len(rows)
 
     # -- DNS blocklist presets ------------------------------------------------
@@ -2372,11 +2849,13 @@ class Database:
                  updated_at=excluded.updated_at""",
             (preset_id, int(enabled), scope, scope_id, domain_count, time.time()))
         await self.conn.commit()
+        self._bump_dns_rules_version()
 
     async def delete_preset_state(self, preset_id: str) -> None:
         await self.conn.execute(
             "DELETE FROM dns_presets WHERE preset_id=?", (preset_id,))
         await self.conn.commit()
+        self._bump_dns_rules_version()
 
     # -- Guest vouchers / access codes (Captive Portal) -----------------------
 
@@ -2595,6 +3074,10 @@ def _row_to_device(row: Any) -> Device:
         access_interface=row["access_interface"] or "",
         access_override=row["access_override"] or "",
         daily_share_gb=float(_col(row, "daily_share_gb") or 0.0),
+        hostname=_col(row, "hostname") or "",
+        mdns_name=_col(row, "mdns_name") or "",
+        last_seen=float(_col(row, "last_seen") or 0.0),
+        archived=bool(_col(row, "archived")),
     )
 
 
@@ -2613,6 +3096,9 @@ def _row_to_user(row: Any) -> User:
         vpn_bypass=bool(row["vpn_bypass"]),
         limit_down_mbps=float(row["limit_down_mbps"] or 0.0),
         limit_up_mbps=float(row["limit_up_mbps"] or 0.0),
+        shaping_priority=(_col(row, "shaping_priority")
+                          if _col(row, "shaping_priority") in SHAPING_PRIORITIES
+                          else "normal"),
         notified_50=bool(row["notified_50"]),
         notified_75=bool(row["notified_75"]),
         notified_100=bool(row["notified_100"]),

@@ -1,7 +1,7 @@
 // Data for the Overview chart: per-day usage (cached) + a short live speed history.
 import { api } from "./api.js";
 export const ov = { daily: null, dailyLan: null, dailyAt: 0, live: null, speed: [], speedLan: [], timer: null };
-const GB = 1024 ** 3;
+const unitBytes = (u) => (u === "gb" ? 1000 ** 3 : 1024 ** 3);
 
 export async function loadDaily(force) {
   if (!force && ov.daily && Date.now() - ov.dailyAt < 60000) return;
@@ -13,12 +13,12 @@ export async function loadDaily(force) {
     const d = new Date(start); d.setDate(start.getDate() + i);
     const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
     const row = byDate.get(key);
-    out.push({ date: key, gb: row ? (row.up_bytes + row.down_bytes) / GB : 0 });
+    out.push({ date: key, gb: row ? (row.up_bytes + row.down_bytes) / unitBytes(r.unit) : 0 });
   }
   ov.daily = out;
   // LOCAL (LAN) traffic per day, same 30-day shape (older gateways have no lan_rows)
   const lanBy = new Map((r.lan_rows || []).map((x) => [x.date, x]));
-  ov.dailyLan = out.map((o) => { const row = lanBy.get(o.date); return { date: o.date, gb: row ? (row.up_bytes + row.down_bytes) / GB : 0 }; });
+  ov.dailyLan = out.map((o) => { const row = lanBy.get(o.date); return { date: o.date, gb: row ? (row.up_bytes + row.down_bytes) / unitBytes(r.unit) : 0 }; });
   ov.dailyAt = Date.now();
 }
 export async function loadLive() {

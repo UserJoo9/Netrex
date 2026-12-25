@@ -59,6 +59,9 @@ class UserCreate(BaseModel):
     exempt_quota: Optional[bool] = None
     #: Exclude all this user's devices from the VPN-share tunnel.
     vpn_bypass: Optional[bool] = None
+    #: Speed-shaping priority under contention ('normal' = no change).
+    shaping_priority: Optional[str] = Field(
+        None, pattern="^(high|normal|low)$")
 
 
 class UserUpdate(BaseModel):
@@ -89,6 +92,10 @@ class UserUpdate(BaseModel):
     daily_heavy: Optional[dict[str, float]] = None
     #: May the person edit carry/heavy days/split from the milestone page?
     daily_self_edit: Optional[bool] = None
+    #: Speed-shaping priority under contention ('normal' = no change;
+    #: priority never raises the person's speed caps).
+    shaping_priority: Optional[str] = Field(
+        None, pattern="^(high|normal|low)$")
 
 
 class DailyPreview(BaseModel):
@@ -190,6 +197,8 @@ class BundleUpdate(BaseModel):
     #: Escape hatch: "config" returns bundle ownership to config.yaml so it is
     #: re-applied on the next restart (a dashboard edit sets this to "dashboard").
     bundle_source: Optional[str] = None
+    #: Quota unit: "gib" (1024**3, default) or "gb" (1000**3, ISP-style).
+    unit: Optional[str] = None
 
 
 class UplinkFailoverUpdate(BaseModel):
@@ -219,6 +228,22 @@ class AlertTestRequest(BaseModel):
     webhook_url: str = ""
 
 
+class IdentitySettingsUpdate(BaseModel):
+    """Device-identity settings (validated by ``quota.identity.normalize_settings``)."""
+
+    archive_offline_days: int = 30
+
+
+class DeviceMergeRequest(BaseModel):
+    """Fold ``duplicate_id`` into the device in the path (admin-confirmed)."""
+
+    duplicate_id: int
+
+
+class DeviceArchiveRequest(BaseModel):
+    archived: bool = True
+
+
 class GuestVlanUpdate(BaseModel):
     """Guest VLAN settings (validated again by ``quota.guest_vlan.normalize``)."""
 
@@ -238,6 +263,13 @@ class DnsModeUpdate(BaseModel):
     secondary: str = ""
     ipv6_servers: list[str] = []
     ipv6_advertise: bool = True
+
+
+class DhcpPoolUpdate(BaseModel):
+    """Dynamic DHCP pool range (validated by ``quota.dhcp_pool.normalize``)."""
+
+    pool_start: str = ""
+    pool_end: str = ""
 
 
 class GuestUpdate(BaseModel):
@@ -267,6 +299,14 @@ class GuestVoucherCreate(BaseModel):
         if value is not None and not math.isfinite(value):
             raise ValueError("expires_at must be a finite timestamp")
         return value
+
+
+class GuestVoucherReveal(BaseModel):
+    """Reveal one masked voucher code, addressed by its opaque ref (a hash
+    of the code, handed out in the list payload) — never by the code itself,
+    so the masked list never has to carry the secret to ask for it."""
+
+    ref: str = Field(..., min_length=16, max_length=128)
 
 
 class GuestVoucherRedeem(BaseModel):
@@ -492,10 +532,27 @@ class DnsPresetEnable(BaseModel):
     scope_id: Optional[int] = None
 
 
+class DnsRuleGroup(BaseModel):
+    """One bulk-import group, identified the way the grouped list shows it:
+    (source, scope, scope_id, action). Only import sources are accepted by
+    the group endpoints — manual and preset rows are never bulk-touched
+    through them."""
+
+    source: str = Field(..., min_length=1, max_length=128)
+    scope: str = Field("global", pattern="^(global|user|device)$")
+    scope_id: Optional[int] = None
+    action: str = Field("block", pattern="^(block|allow|redirect)$")
+
+
+class DnsRuleGroupUpdate(DnsRuleGroup):
+    enabled: bool
+
+
 class DnsImportRequest(BaseModel):
     """Paste raw hosts-format or AdBlock-Plus-format blocklist text and turn
-    it into domain_rules rows (source='import'). ``format`` picks the
-    parser; "auto" tries hosts-format first, then AdBlock-Plus."""
+    it into domain_rules rows (source='import:<id>', one id per import).
+    ``format`` picks the parser; "auto" tries hosts-format first, then
+    AdBlock-Plus."""
 
     text: str = Field(..., min_length=1)
     format: str = Field("auto", pattern="^(auto|hosts|adblock)$")
@@ -562,6 +619,23 @@ class FactoryReset(BaseModel):
 
     keep_users: bool = False
     confirm: str = Field(..., pattern="^RESET$")
+
+
+class BackupSettings(BaseModel):
+    """Scheduled-backup preferences (System > Backup). Partial save: only
+    the fields present change. Ranges keep a typo from scheduling a backup
+    every minute or keeping an unbounded history."""
+
+    enabled: Optional[bool] = None
+    interval_hours: Optional[int] = Field(None, ge=1, le=720)
+    keep: Optional[int] = Field(None, ge=1, le=30)
+
+
+class BackupRestore(BaseModel):
+    """Restore a listed backup (System > Backup). ``confirm`` must be the
+    word RESTORE so a stray request can never replace the box's state."""
+
+    confirm: str = Field(..., pattern="^RESTORE$")
 
 
 class DiskShareCreate(BaseModel):
@@ -744,6 +818,12 @@ class FirewallConfigUpdate(BaseModel):
     scan_detect: Optional[FirewallScanDetect] = None
     geo_block: Optional[bool] = None
     wan_confirmed: Optional[bool] = None
+    #: Transient gate answers for turning ``wan_confirmed`` ON (never
+    #: stored): the admin confirmed the exposure dialog, and — when HTTPS
+    #: is off — explicitly overrode the plain-HTTP refusal. See
+    #: quota/audit.py:wan_enable_gate.
+    wan_confirm: Optional[bool] = None
+    wan_http_override: Optional[bool] = None
 
     @field_validator("allow_cidrs", "deny_cidrs")
     @classmethod
@@ -901,6 +981,11 @@ class VpnNodeUpdate(BaseModel):
     path: Optional[str] = Field(None, description="WS path or gRPC service name")
 
 
+class Ipv6ToggleRequest(BaseModel):
+    """Turn the local IPv6 (ULA) broadcast on or off."""
+    enabled: bool
+
+
 class VpnConnectRequest(BaseModel):
     """Connect to a specific VPN node."""
     node_id: int
@@ -960,6 +1045,15 @@ class ScheduleSites(BaseModel):
     sites: list[str] = Field(default_factory=list, max_length=200)
 
 
+class ClockClientTime(BaseModel):
+    """The admin browser's clock as Unix epoch seconds, sent with an
+    authenticated dashboard request so a gateway clock that disagrees with
+    every trusted reference (or has none reachable) can be flagged. Epoch,
+    not wall time: timezone offsets never enter the comparison."""
+
+    client_ts: float = Field(..., gt=0)
+
+
 class UpnpConfigUpdate(BaseModel):
     """UPnP / NAT-PMP settings (sanitized again in ``quota.upnp``)."""
 
@@ -970,7 +1064,7 @@ class UpnpConfigUpdate(BaseModel):
     port_max: int = Field(65535, ge=1, le=65535)
     max_lifetime: int = Field(86400, ge=120, le=604800)
     blocked_ports: list[int] = Field(default_factory=list, max_length=64)
-    relay: bool = True
+    relay: bool = False
     ext_ip: str = Field("", max_length=15)
 
     @field_validator("ext_ip")
@@ -998,3 +1092,8 @@ class UpnpConfigUpdate(BaseModel):
 class UpnpRemove(BaseModel):
     proto: str = Field(..., pattern="^(TCP|UDP|tcp|udp)$")
     port: int = Field(..., ge=1, le=65535)
+
+
+class IpReputationConfig(BaseModel):
+    """Body of POST /api/wan/ip-reputation — the avoid-reputation switch."""
+    enabled: bool = False

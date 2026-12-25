@@ -37,6 +37,7 @@ import re
 import shutil
 import shlex
 import signal
+import sys
 import socket
 import subprocess
 import tempfile
@@ -66,6 +67,7 @@ from quota.schedule_nft import ScheduleFirewall
 from quota.tailscale import TailscaleManager
 from quota.upnp import (SETTING_KEY as UPNP_SETTING_KEY, UpnpContext,
                         UpnpManager, normalize_settings as upnp_settings)
+from quota.clock_check import ClockMonitor
 from quota.service import QuotaService
 from quota.uplinks import UplinkMonitor
 from quota.topology import (check_internet, check_internet_dns, detect_ppp,
@@ -302,7 +304,8 @@ class Gateway:
         #: so every network error can say what to do on THIS kind of machine.
         self._platform: dict[str, object] | None = None
         self.database = _db.Database(cfg.db_path)
-        self.service = QuotaService(self.database, timezone=cfg.timezone)
+        self.service = QuotaService(self.database, timezone=cfg.timezone,
+                                    unit=cfg.bundle.unit)
         self.holder = SnapshotHolder()
         self.engine: NftablesEngine | None = None
         self.shaper: object | None = None  # quota.shaping.TcShaper (tc/ifb)
@@ -311,6 +314,7 @@ class Gateway:
         self._lan_binding_status: dict[str, object] = {
             "state": "unknown", "configured": "", "active": "",
             "dhcp_v4": "", "dhcp_v6": "", "shaper": "", "reason": "",
+            "reason_code": "", "problems": [], "last_repair": None,
         }
         self._last_lan_reconcile = 0.0
         #: quota.disk_share.DiskShareManager, wired in main() (Share > Network drives)
@@ -375,6 +379,13 @@ class Gateway:
                     repo=cfg.updates.repo,
                     interval_sec=cfg.updates.interval_hours * 3600)
             if cfg.updates.enabled else None)
+        #: Gateway clock-skew monitor (quota/clock_check.py): startup +
+        #: hourly NTP check, HTTP Date fallback only when update checks are
+        #: enabled (same opt-out), browser epoch as the offline fallback.
+        #: Detection/display only - it never sets the clock or a timezone.
+        self.clock_monitor = ClockMonitor(
+            timezone_name=cfg.timezone,
+            allow_http_date=cfg.updates.enabled)
         #: last DNS-history TTL prune's clock, for the hourly gate
         self._last_dns_prune = time.monotonic()
         #: DNS-history writer health (9a — makes a silently dead writer
@@ -448,6 +459,7 @@ class Gateway:
         #: only caller and it is already serialized per-tick; the lock also
         #: guards a manual click landing mid-tick).
         self._renew_lock = asyncio.Lock()
+        self._last_ip_search: dict[str, object] = {}
         #: the last PPPoE restart result ({restarted, state, detail}); logged
         #: and exposed to tests (no API surface of its own — the auto-renew
         #: timestamp in the DB is what the WAN tab shows).
@@ -482,6 +494,17 @@ class Gateway:
         self._wan_down_since: float | None = None
         self._wan_fell_back = False
         self._maintenance_task: asyncio.Task | None = None
+        #: scheduled config + data backups (quota/backup.py): own loop, off
+        #: the maintenance tick, archive build in a thread.
+        from quota.backup import BackupManager
+        self.backup_manager = BackupManager(
+            self.database,
+            config_path=str(config_path) if config_path else "",
+            lease_file=getattr(cfg.dhcp, "lease_file", "") or "",
+            tls_certfile=getattr(cfg.web, "tls_certfile", "") or "",
+            tls_keyfile=getattr(cfg.web, "tls_keyfile", "") or "",
+            defaults=getattr(cfg, "backup", None))
+        self._backup_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         #: server migration (quota/migration); None = feature off / tests.
         #: While its role is standby this box applies NOTHING on the LAN.
@@ -533,6 +556,22 @@ class Gateway:
         else:
             self._latency_interval = 30.0
         self._last_latency_sweep = time.monotonic()
+        #: the in-flight ARP sweep, run as a background task so a slow
+        #: sweep (sleeping/offline devices wait out every receive timeout)
+        #: never stretches the maintenance tick that spawned it; the tick
+        #: only checks whether one is already running.
+        self._latency_task: asyncio.Task | None = None
+        #: rate-limit state for slow-tick / slow-step warnings: key ->
+        #: [window start, suppressed count]. The first warning in a window
+        #: logs immediately; repeats inside the window are counted and
+        #: summarized by the next warning after it (see _warn_slow).
+        self._slow_warn_state: dict[str, list[float]] = {}
+        #: DNS-rule sync gate: (db dns_rules_version, external-dns flag) of
+        #: the last completed sync + when it ran. The tick re-renders the
+        #: (potentially tens of thousands of) rules only when the version
+        #: moved, or on the slow periodic full check.
+        self._dns_synced_key: tuple[object, bool] | None = None
+        self._dns_last_full_sync = 0.0
         #: IPs that answered the last ARP sweep — the "connected NOW" source
         #: for the LED (a lease alone lags reality by up to LEASE_HOURS).
         self._latency_responders: set[str] = set()
@@ -561,6 +600,9 @@ class Gateway:
         #: turning the new device's LED blue immediately instead of waiting up
         #: to a full sweep interval (30 s).
         self._new_devices_detected = False
+        #: device-identity upkeep (mDNS name capture + offline archiving),
+        #: throttled well below tick rate — see _maybe_identity_tick.
+        self._last_identity_tick = 0.0
         #: per-destination traffic (conntrack byte deltas) for the Live-traffic view
         _hist = getattr(cfg, "history", None)
         self.flows = FlowSampler(
@@ -596,6 +638,11 @@ class Gateway:
         except Exception:  # noqa: BLE001 - maintenance retries the durable marker
             log.exception("guest voucher allowance recovery deferred at startup")
         log.info("database ready: %s", self.cfg.db_path)
+        # Backup scheduler: starts even in standby (a standby box's state is
+        # still worth copying); its first check waits for boot to settle.
+        if self._backup_task is None:
+            self._backup_task = asyncio.create_task(
+                self.backup_manager.run_forever())
 
         if self.cfg.engine.enabled and self.engine is None:
             self.engine = _make_engine(self.cfg, self.holder)
@@ -603,18 +650,37 @@ class Gateway:
             self.schedule_fw = ScheduleFirewall(
                 getattr(self.engine, "_local_networks", []),
                 getattr(self.engine, "_local_networks6", []))
+        # Optional subsystems. A broken one (no tc/nft binary, a bad interface
+        # name, an unreadable state file) must degrade that feature and say so
+        # in the log — it must not stop the box from booting, because the
+        # dashboard is how the admin sees the problem and fixes it.
         if self.shaper is None:
-            self.shaper = _make_shaper(self.cfg)
+            try:
+                self.shaper = _make_shaper(self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("shaper init notice: %s", e)
         if self.dns_manager is None:
-            self.dns_manager = _make_dns_manager(self.cfg)
+            try:
+                self.dns_manager = _make_dns_manager(self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("dns manager init notice: %s", e)
         if self.vpn_manager is None:
-            self.vpn_manager = _make_vpn_manager(self.cfg)
+            try:
+                self.vpn_manager = _make_vpn_manager(self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("vpn manager init notice: %s", e)
         if self.tun2socks_manager is None:
-            self.tun2socks_manager = _make_tun2socks_manager(self.cfg)
+            try:
+                self.tun2socks_manager = _make_tun2socks_manager(self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("tun2socks manager init notice: %s", e)
         if self.firewall is None and getattr(self.cfg, "firewall", None) is not None \
                 and self.cfg.firewall.enabled:
-            self.firewall = FirewallManager(self.cfg, self.database,
-                                            web_port=self.cfg.web.port)
+            try:
+                self.firewall = FirewallManager(self.cfg, self.database,
+                                                web_port=self.cfg.web.port)
+            except Exception as e:  # noqa: BLE001
+                log.warning("firewall init notice: %s", e)
         if self.arp_scanner is None:
             self.arp_scanner = ArpScanner(self.cfg)
         self._install_signal_handlers()
@@ -667,6 +733,10 @@ class Gateway:
             try:
                 await self.firewall.load_config()
                 await self.firewall.load_geo()
+                # Refill the Firewall-log ring from persisted events so the
+                # log tab is not empty after a restart (audit rows already
+                # live in the DB; this only replays them into memory).
+                await self.firewall.seed_log_from_db()
                 await asyncio.to_thread(self.firewall.apply)
                 log.info("firewall started (%s mode)",
                          "wan" if self.firewall.topology == "wan" else "lan")
@@ -726,29 +796,8 @@ class Gateway:
                 log.warning("wifi probe start notice: %s", e)
 
         # -- ISP IPv6 probe (quota.ipv6_probe) ------------------------------
-        dhcp_cfg = getattr(self.cfg, "dhcp", None)
-        if self.ipv6_probe is None and getattr(dhcp_cfg, "ipv6_enable", True):
-            try:
-                from quota.ipv6_probe import Ipv6Probe
-
-                async def _on_ipv6_change(active: bool, details: dict[str, Any]) -> None:
-                    _set6 = getattr(self.engine, "set_ipv6_wan", None)
-                    if _set6 is not None:
-                        await asyncio.to_thread(_set6, active)
-                    await self.database.add_event(
-                        "IPv6: ISP IPv6 is now "
-                        + ("online — dual-stack active" if active
-                           else "offline — clients use IPv4"),
-                        "info" if active else "warn")
-
-                self.ipv6_probe = Ipv6Probe(
-                    cfg=self.cfg,
-                    check_interval_sec=float(
-                        getattr(dhcp_cfg, "ipv6_probe_interval_s", 600.0) or 600.0),
-                    on_status_change=_on_ipv6_change)
-                await self.ipv6_probe.start()
-            except Exception as e:  # noqa: BLE001
-                log.warning("ipv6 probe start notice: %s", e)
+        if getattr(getattr(self.cfg, "dhcp", None), "ipv6_enable", True):
+            await self._start_ipv6_probe()
 
         log.info("DHCP + DNS via dnsmasq on the client subnet — Python "
                  "DHCP/DNS/ARP stack not used")
@@ -775,6 +824,11 @@ class Gateway:
         "dashboard" and config.yaml stops being applied — otherwise a restart
         would wipe a recharge or a UI edit.
         """
+        # Quota unit: the dashboard toggle (DB setting) wins over the
+        # config.yaml seed, independent of bundle ownership (issue #155).
+        saved_unit = await self.database.get_setting("quota_unit", "")
+        if saved_unit:
+            self.service.set_unit(saved_unit)
         if await self.database.get_setting("bundle_source", "config") == "dashboard":
             return
         b = await self.database.get_bundle()
@@ -875,7 +929,8 @@ class Gateway:
         """
         from quota.startup_health import (  # lazy: subprocess + /proc
             ensure_nat_table, ensure_network_infrastructure)
-        from quota.dnsmasq_binding import FragmentUpdate, probe_dhcp_binding
+        from quota.dnsmasq_binding import (FragmentUpdate, describe_binding_problem,
+                                       probe_dhcp_binding)
         from quota.lan_interface import LanRequest, resolve_lan, LanResolutionError
         from quota.startup_health import _SYS_NET
 
@@ -997,6 +1052,8 @@ class Gateway:
                 pppoe_card=(getattr(self.cfg.engine, "topology", "lan") == "wan"
                             and (request.wan_interface or selection.name)
                             == selection.name),
+                ipv6_prefix=getattr(self.cfg.dhcp, "ipv6_prefix", "") or "",
+                force_persist=True,
             )
             if self.config_path is not None:
                 try:
@@ -1026,10 +1083,17 @@ class Gateway:
                 run=_default_run_command, expect_ipv6=ipv6_enabled,
                 expected_interface=selection.name)
             shaper_iface = getattr(self.shaper, "iface", "") or ""
-            if not binding.healthy:
-                problems.append(binding.evidence or "the DHCP server is not listening on the LAN card")
+            reason_code, binding_message = describe_binding_problem(
+                binding, selection.name, ipv6_enabled)
+            if binding_message and binding_message not in "; ".join(problems):
+                problems.append(binding_message)
             if shaper_iface and shaper_iface != selection.name:
-                problems.append(f"speed limiting is on {shaper_iface} but LAN is {selection.name}")
+                problems.append(
+                    f"Speed limiting is on {shaper_iface}, but the LAN card "
+                    f"is {selection.name}. Repair tried to move it; check "
+                    f"that {selection.name} is the card wired to your "
+                    f"devices, then press repair again.")
+                reason_code = reason_code or "shaper-mismatch"
             healthy = (healthy and binding.healthy
                        and (not shaper_iface or shaper_iface == selection.name))
             self._lan_binding_status.update({
@@ -1040,11 +1104,19 @@ class Gateway:
                 "shaper": shaper_iface,
                 "reason": "" if healthy else "; ".join(dict.fromkeys(problems)) or
                 "one or more LAN bindings failed verification",
+                "reason_code": "" if healthy else reason_code,
+                "problems": [] if healthy else list(dict.fromkeys(problems)),
             })
         else:
             self._lan_binding_status.update({
                 "state": "degraded", "configured": request.last_applied,
-                "reason": "active LAN interface could not be determined",
+                "reason": "Netrex could not determine which network card is "
+                          "the LAN card, so DHCP and speed limiting were "
+                          "not moved. Check that the LAN cable is plugged "
+                          "into this box and the link light is on, then "
+                          "press repair again.",
+                "reason_code": "lan-undetermined",
+                "problems": ["active LAN interface could not be determined"],
             })
 
         # -- IPv6 host config (dnsmasq RA + sysctl) -------------------------
@@ -1110,7 +1182,8 @@ class Gateway:
     async def _reconcile_lan_bindings(self, reason: str = "tick") -> dict[str, object]:
         """Converge addresses, dnsmasq, config and tc on the same active link."""
         from quota.lan_interface import LanRequest, LanResolutionError, resolve_lan
-        from quota.dnsmasq_binding import FragmentUpdate, probe_dhcp_binding
+        from quota.dnsmasq_binding import (FragmentUpdate, describe_binding_problem,
+                                       probe_dhcp_binding)
         from quota.startup_health import ensure_network_infrastructure
 
         now = time.monotonic()
@@ -1133,8 +1206,23 @@ class Gateway:
         except LanResolutionError as exc:
             self._lan_binding_status.update({
                 "state": "degraded", "active": "", "dhcp_v4": "",
-                "dhcp_v6": "", "reason": str(exc),
+                "dhcp_v6": "",
+                "reason": "Netrex could not determine which network card "
+                          "is the LAN card, so nothing was moved. Check "
+                          "that the LAN cable is plugged into this box "
+                          "and the link light is on, then press repair "
+                          f"again. ({exc})",
+                "reason_code": "lan-undetermined",
+                "reason_detail": str(exc),
+                "problems": [str(exc)],
             })
+            if reason == "manual":
+                self._lan_binding_status["last_repair"] = {
+                    "ok": False,
+                    "at": _dt.datetime.now().astimezone().isoformat(
+                        timespec="seconds"),
+                    "attempted": ["detect-lan"], "changed": [],
+                }
             if reason == "manual":
                 return dict(self._lan_binding_status)
             log.warning("LAN interface reconciliation deferred: %s", exc)
@@ -1143,6 +1231,21 @@ class Gateway:
         async with self._lan_lock:
             configured = getattr(self.cfg.shaping, "interface", "") or ""
             dhcp_configured = getattr(self.cfg.dhcp, "interface", "") or ""
+            # A manual repair reports what it changed: capture the live
+            # binding before touching anything (tick reconciles skip the
+            # extra probe).
+            before: dict[str, str] = {}
+            if reason == "manual":
+                before_binding = await asyncio.to_thread(
+                    probe_dhcp_binding, run=_default_run_command,
+                    expect_ipv6=bool(self.cfg.dhcp.ipv6_enable),
+                    expected_interface=selection.name)
+                before = {
+                    "configured": configured,
+                    "dhcp_v4": before_binding.ipv4_interface,
+                    "dhcp_v6": before_binding.ipv6_interface,
+                    "shaper": getattr(self.shaper, "iface", "") or "",
+                }
             changed = configured != selection.name
             if changed:
                 log.warning("LAN interface changed: configured=%s active=%s — "
@@ -1185,6 +1288,9 @@ class Gateway:
                 problems=problems,
                 pppoe_card=(getattr(self.cfg.engine, "topology", "lan") == "wan"
                             and (wan_interface or selection.name) == selection.name),
+                ipv6_prefix=getattr(self.cfg.dhcp, "ipv6_prefix", "") or "",
+                # a manual repair retries at once, past the failure backoff
+                force_persist=(reason == "manual"),
             )
             if (changed or dhcp_configured != selection.name) \
                     and self.config_path is not None:
@@ -1239,13 +1345,20 @@ class Gateway:
             if shaper_iface and shaper_iface != selection.name:
                 log.warning("LAN bindings differ: DHCP=%s shaper=%s",
                             selection.name, shaper_iface)
-            if not binding.healthy:
-                problems.append(binding.evidence or "the DHCP server is not listening on the LAN card")
+            reason_code, binding_message = describe_binding_problem(
+                binding, selection.name, bool(self.cfg.dhcp.ipv6_enable))
+            if binding_message and binding_message not in "; ".join(problems):
+                problems.append(binding_message)
             if shaper_iface and shaper_iface != selection.name:
-                problems.append(f"speed limiting is on {shaper_iface} but LAN is {selection.name}")
+                problems.append(
+                    f"Speed limiting is on {shaper_iface}, but the LAN card "
+                    f"is {selection.name}. Repair tried to move it; check "
+                    f"that {selection.name} is the card wired to your "
+                    f"devices, then press repair again.")
+                reason_code = reason_code or "shaper-mismatch"
             healthy = healthy and binding.healthy and (
                 not shaper_iface or shaper_iface == selection.name)
-            status = {
+            status: dict[str, object] = {
                 "state": "healthy" if healthy else "degraded",
                 "configured": configured, "active": selection.name,
                 "dhcp_v4": binding.ipv4_interface,
@@ -1253,7 +1366,31 @@ class Gateway:
                 "shaper": shaper_iface,
                 "reason": "" if healthy else "; ".join(dict.fromkeys(problems)) or
                 "one or more LAN bindings failed verification",
+                "reason_code": "" if healthy else reason_code,
+                "problems": [] if healthy else list(dict.fromkeys(problems)),
             }
+            if reason == "manual":
+                after = {"configured": selection.name,
+                         "dhcp_v4": binding.ipv4_interface,
+                         "dhcp_v6": binding.ipv6_interface,
+                         "shaper": shaper_iface}
+                status["last_repair"] = {
+                    "ok": healthy,
+                    "at": _dt.datetime.now().astimezone().isoformat(
+                        timespec="seconds"),
+                    "attempted": ["detect-lan", "verify-dhcp"]
+                    + (["verify-shaper"] if self.shaper is not None else []),
+                    "changed": [
+                        {"field": field, "from": before.get(field, ""),
+                         "to": after[field]}
+                        for field in ("configured", "dhcp_v4", "dhcp_v6",
+                                      "shaper")
+                        if before.get(field, "") != after[field]],
+                }
+            elif self._lan_binding_status.get("last_repair"):
+                # Keep the last manual repair's outcome on the card across
+                # tick reconciles, instead of it vanishing like a toast.
+                status["last_repair"] = self._lan_binding_status["last_repair"]
             self._lan_selection = selection
             self._lan_binding_status = status
             return dict(status)
@@ -1320,6 +1457,15 @@ class Gateway:
             # guest mode on, a brand-new device becomes a GUEST account instead
             # of a normal managed user.
             existing = await self.database.get_device(mac=mac)
+            if existing is not None:
+                # Known device: learn/refresh its identity hints and
+                # last-seen stamp (un-archives it if it was archived).
+                await self.database.touch_device_seen(mac, hostname=hostname)
+            elif await self.database.resolve_alias(mac) is not None:
+                # Merged-away MAC: same physical device as the survivor.
+                # Never re-register or re-alert; just refresh the survivor.
+                await self.database.touch_device_seen(mac, hostname=hostname)
+                return
             if existing is None:
                 # Blacklisted MACs (manual delete / Network-tab deny list) never
                 # auto-register, whatever their ownership state. Fetched only
@@ -1464,6 +1610,7 @@ class Gateway:
                     await self._alert_new_device(
                         mac, ip, hostname, state="pending",
                         just_registered=True)
+                await self.database.touch_device_seen(mac, hostname=hostname)
                 # A brand-new device must receive its allowance BEFORE the
                 # next evaluate_blocks run, or allowances.get(mac) returns 0.0
                 # and the device is instantly blocked for "quota exceeded".
@@ -1682,6 +1829,162 @@ class Gateway:
             return False
         return str(self._last_vpn_status.get("state", "")) != "on"
 
+    async def _start_ipv6_probe(self) -> None:
+        """Create + start the ISP IPv6 probe if it is not running."""
+        if self.ipv6_probe is not None:
+            return
+        dhcp_cfg = getattr(self.cfg, "dhcp", None)
+        try:
+            from quota.ipv6_probe import Ipv6Probe
+
+            async def _on_ipv6_change(active: bool, details: dict[str, Any]) -> None:
+                _set6 = getattr(self.engine, "set_ipv6_wan", None)
+                if _set6 is not None:
+                    await asyncio.to_thread(_set6, self._ipv6_wan_wanted())
+                # Transition only (the probe fires this on a flip): a real
+                # break of working ISP IPv6 stays a warning; the steady
+                # IPv4-only state never reaches here.
+                await self.database.add_event(
+                    "IPv6: ISP IPv6 is now "
+                    + ("online — dual-stack active" if active
+                       else "offline — clients use IPv4"),
+                    "info" if active else "warn")
+
+            self.ipv6_probe = Ipv6Probe(
+                cfg=self.cfg,
+                check_interval_sec=float(
+                    getattr(dhcp_cfg, "ipv6_probe_interval_s", 600.0) or 600.0),
+                on_status_change=_on_ipv6_change)
+            await self.ipv6_probe.start()
+        except Exception as e:  # noqa: BLE001
+            log.warning("ipv6 probe start notice: %s", e)
+
+    def _ipv6_state(self) -> dict[str, Any]:
+        """Configured local-IPv6 state for the API when no probe runs."""
+        dhcp = getattr(self.cfg, "dhcp", None)
+        return {
+            "enabled": bool(getattr(dhcp, "ipv6_enable", True)),
+            "prefix": getattr(dhcp, "ipv6_prefix", "") or "fd00:da7a:2::/64",
+            "gateway": getattr(dhcp, "ipv6_gateway", "") or "fd00:da7a:2::1",
+        }
+
+    def _persist_ipv6_enable(self, enabled: bool) -> None:
+        """Write ``dhcp.ipv6_enable`` into config.yaml, preserving comments.
+
+        Surgical line edit inside the ``dhcp:`` section (inserted when the
+        key is absent); the rest of the file is byte-identical. Atomic
+        replace keeping the file mode, like ``_persist_lan_interface``."""
+        if self.config_path is None:
+            return
+        text = self.config_path.read_text(encoding="utf-8")
+        value = "true" if enabled else "false"
+        lines = text.splitlines(keepends=True)
+        in_dhcp = False
+        dhcp_at = None
+        replaced = False
+        for i, line in enumerate(lines):
+            if re.match(r"^dhcp:\s*(#.*)?$", line):
+                in_dhcp, dhcp_at = True, i
+                continue
+            if in_dhcp and re.match(r"^\S", line):
+                break  # next top-level section
+            if in_dhcp and re.match(r"^\s+ipv6_enable\s*:", line):
+                indent = re.match(r"^(\s+)", line).group(1)
+                comment = re.search(r"(\s+#.*)$", line.rstrip("\n"))
+                lines[i] = (f"{indent}ipv6_enable: {value}"
+                            f"{comment.group(1) if comment else ''}\n")
+                replaced = True
+                break
+        if not replaced:
+            if dhcp_at is None:
+                lines += ["\ndhcp:\n", f"  ipv6_enable: {value}\n"]
+            else:
+                lines.insert(dhcp_at + 1, f"  ipv6_enable: {value}\n")
+        mode = self.config_path.stat().st_mode & 0o777
+        fd, name = tempfile.mkstemp(prefix=f".{self.config_path.name}.",
+                                    dir=self.config_path.parent)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write("".join(lines))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.config_path)
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+
+    async def _apply_ipv6_toggle(self, enabled: bool) -> None:
+        """Dashboard toggle for the local IPv6 (ULA) broadcast: persist the
+        choice, then reconcile host config now — the same ensure/disable
+        paths startup uses, so a toggle and a restart converge.
+
+        IPv4 gateway/DHCP/DNS are never touched: dnsmasq is only restarted
+        through the validated ``_reload_dnsmasq`` when our IPv6 fragment
+        changed, and the rollback guard still drops the fragment if dnsmasq
+        fails to come up with it."""
+        enabled = bool(enabled)
+        dhcp = self.cfg.dhcp
+        if bool(getattr(dhcp, "ipv6_enable", True)) == enabled \
+                and (self.ipv6_probe is not None) == enabled:
+            return  # already in the requested state
+        self._persist_ipv6_enable(enabled)
+        dhcp.ipv6_enable = enabled
+        prefix = getattr(dhcp, "ipv6_prefix", "") or "fd00:da7a:2::/64"
+        gateway = getattr(dhcp, "ipv6_gateway", "") or "fd00:da7a:2::1"
+        iface = self._lan_selection.name if self._lan_selection else ""
+        _set6 = getattr(self.engine, "set_ipv6_wan", None)
+
+        def _host() -> None:
+            from quota.ipv6_setup import (disable_ipv6_host_config,
+                                          ensure_box_ignores_ula_dns,
+                                          ensure_ipv6_host_config,
+                                          rollback_if_dnsmasq_down)
+            if enabled:
+                res = ensure_ipv6_host_config(
+                    prefix=prefix, gateway=gateway, iface=iface)
+                ensure_box_ignores_ula_dns(
+                    prefix=prefix, iface=iface,
+                    fallback_dns=list(getattr(dhcp, "dns_servers", []) or []))
+                if res["dnsmasq_changed"]:
+                    _reload_dnsmasq()
+                rollback_if_dnsmasq_down()
+                # NAT66 + DNS redirect for the ULA clients.
+                from quota.startup_health import ensure_nat_table
+                client_subnet = (getattr(self.cfg.engine, "client_subnet", "")
+                                 or "").strip()
+                if client_subnet:
+                    ensure_nat_table(client_subnet, ipv6_prefix=prefix)
+            else:
+                ensure_box_ignores_ula_dns(
+                    prefix=prefix, iface=iface,
+                    fallback_dns=list(getattr(dhcp, "dns_servers", []) or []))
+                if disable_ipv6_host_config()["dnsmasq_changed"]:
+                    _reload_dnsmasq()
+                # Nothing stranded: drop the NAT66 masquerade + IPv6 DNS
+                # redirects we added (IPv4 rules are never matched).
+                from quota.startup_health import remove_ipv6_nat_rules
+                remove_ipv6_nat_rules()
+
+        await asyncio.to_thread(_host)
+        # WAN gate closed until the probe proves ISP IPv6 (on), and closed
+        # for any client still holding a stale ULA address (off): both get
+        # instant ICMPv6 no-route and fall back to IPv4.
+        if _set6 is not None:
+            await asyncio.to_thread(_set6, False)
+        if enabled:
+            await self._start_ipv6_probe()
+        elif self.ipv6_probe is not None:
+            probe, self.ipv6_probe = self.ipv6_probe, None
+            await probe.stop()
+        # DNS-mode fragments/redirects follow the new state (external-DNS
+        # mode rewrites the IPv6 fragment; off removes its redirects).
+        await self._sync_dns_mode()
+        log.info("local IPv6 (ULA) broadcast turned %s from the dashboard",
+                 "on" if enabled else "off")
+
     def _device_ipv6_map(self) -> dict[str, str]:
         """MAC -> one display IPv6 address (the ULA address the box tracks)."""
         out: dict[str, str] = {}
@@ -1713,6 +2016,32 @@ class Gateway:
             return
         snap = await asyncio.to_thread(probe.snapshot)
         self._wifi_probe_state = snap
+
+    def _spawn_latency_sweep(self) -> None:
+        """Start the ARP sweep in the background (one at a time).
+
+        The sweep itself keeps its own cadence gate
+        (``_maybe_latency_tick`` returns at once when not due), so calling
+        this every tick is cheap. A sweep still running from an earlier
+        tick is left alone — never two sweeps at once."""
+        task = self._latency_task
+        if task is not None and not task.done():
+            return
+        try:
+            self._latency_task = asyncio.create_task(
+                self._maybe_latency_tick())
+        except RuntimeError:  # no running loop (tests driving pieces by hand)
+            self._latency_task = None
+            return
+
+        def _done(done: asyncio.Task) -> None:
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                log.error("latency tick failed", exc_info=exc)
+
+        self._latency_task.add_done_callback(_done)
 
     async def _maybe_latency_tick(self) -> None:
         """Probe every leased client by ARP round-trip time.
@@ -1760,6 +2089,56 @@ class Gateway:
             self._empty_sweeps += 1
             if self._empty_sweeps >= 2:
                 self._latency_responders = set()
+
+    async def _maybe_identity_tick(self) -> None:
+        """Device-identity upkeep, at most every 5 minutes: capture mDNS
+        instance names (stable across private-MAC rotation) and archive
+        long-offline device rows. Both are hints/display only — every
+        failure degrades to "no names learned" and never stalls the tick."""
+        now = time.monotonic()
+        if now - self._last_identity_tick < 300.0:
+            return
+        self._last_identity_tick = now
+        try:
+            archived = await self.service.archive_stale_devices()
+            if archived:
+                log.info("archived %d long-offline device row(s)", archived)
+        except Exception:  # noqa: BLE001
+            log.exception("offline-device archiving failed")
+        try:
+            names = await asyncio.to_thread(self._mdns_capture_sync)
+        except Exception:  # noqa: BLE001
+            log.debug("mDNS capture unavailable", exc_info=True)
+            return
+        if not names:
+            return
+        leases = {l.ip: l.mac for l in await self.database.list_leases()}
+        for ip, label in names.items():
+            mac = leases.get(ip)
+            if mac:
+                await self.database.touch_device_seen(mac, mdns_name=label)
+
+    @staticmethod
+    def _mdns_capture_sync(timeout_s: float = 2.0) -> dict[str, str]:
+        """One mDNS PTR query round; returns {ipv4: instance_name}."""
+        from quota import identity as _identity
+        packet = _identity.build_mdns_query()
+        found: dict[str, str] = {}
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout_s)
+            sock.sendto(packet, ("224.0.0.251", 5353))
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                try:
+                    data, _addr = sock.recvfrom(65535)
+                except (TimeoutError, socket.timeout):
+                    break
+                for ip, label in _identity.parse_mdns_response(data).items():
+                    found.setdefault(ip, label)
+        finally:
+            sock.close()
+        return found
 
     def _recent_traffic_ips(self) -> set[str]:
         """IPs that moved bytes in the latest counter flush — a device that is
@@ -1828,6 +2207,19 @@ class Gateway:
                 await self._alert_new_device(
                     r.mac, r.ip, source="arp", state="unmanaged")
         self._known_rogue_macs = seen
+
+    def _forget_rogue(self, mac: str) -> None:
+        """Drop an adopted host from the cached unmanaged list.
+
+        The list is rebuilt by the 60 s LAN scan, so without this an adopted
+        host kept coming back on the next 15 s tick (from this cache) and the
+        People card kept offering it as unmanaged until the scan ran.
+        """
+        mac_l = (mac or "").strip().lower()
+        if not mac_l:
+            return
+        self._rogues = [r for r in self._rogues
+                        if (getattr(r, "mac", "") or "").lower() != mac_l]
 
     async def _sync_static_hosts(self) -> None:
         """Keep adopted static-IP devices bound to their IP.
@@ -2096,8 +2488,12 @@ class Gateway:
                     # Timing telemetry: the tick must never hold the event
                     # loop (WS pushes + API requests starve). >1 s means a
                     # subprocess is back on-loop or the DB is thrashing —
-                    # surface it as a warning, not a silent stall.
-                    log.warning("maintenance tick took %.2fs (>1.0s)", elapsed)
+                    # surface it as a warning, not a silent stall. Rate-
+                    # limited: a persistently slow tick warns once a
+                    # minute (with a repeat count), not every 15 s.
+                    self._warn_slow(
+                        "tick", "maintenance tick took %.2fs (>1.0s)",
+                        elapsed)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -2106,6 +2502,31 @@ class Gateway:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
+
+    #: slow-tick/step warnings repeat at most this often per key
+    SLOW_WARN_WINDOW_S = 60.0
+
+    def _warn_slow(self, key: str, msg: str, *args: object) -> None:
+        """Log a slow-tick/step warning, rate-limited per ``key``.
+
+        The first warning in a window logs immediately (a new stall is
+        never hidden); repeats inside the window are only counted, and
+        the first warning after the window carries the repeat count, so
+        a tick that is slow every 15 s produces one line a minute
+        instead of four — with the count saying how persistent it is."""
+        now = time.monotonic()
+        state = self._slow_warn_state.get(key)
+        if state is not None and now - state[0] < self.SLOW_WARN_WINDOW_S:
+            state[1] += 1
+            return
+        suppressed = int(state[1]) if state is not None else 0
+        self._slow_warn_state[key] = [now, 0]
+        if suppressed:
+            log.warning(msg + " (repeated %d more time(s) in the last "
+                        "%.0fs)", *args, suppressed,
+                        self.SLOW_WARN_WINDOW_S)
+        else:
+            log.warning(msg, *args)
 
     async def _timed(self, name: str, coro: Any) -> Any:
         """Await one tick step and name it in the log when it is slow, so a
@@ -2116,7 +2537,9 @@ class Gateway:
         finally:
             dt = time.perf_counter() - t0
             if dt > 1.0:
-                log.warning("maintenance step %s took %.1fs", name, dt)
+                self._warn_slow(
+                    f"step:{name}", "maintenance step %s took %.1fs",
+                    name, dt)
 
     async def _write_usage(self, records: list[tuple[int, str, int, int]]) -> None:
         """Store counted bytes. The kernel counters were already drained, so a
@@ -2181,12 +2604,20 @@ class Gateway:
         except Exception:  # noqa: BLE001 - never let a wifi probe stall a tick
             log.exception("wifi probe tick failed")
 
-        # 1b4. ARP-RTT probe (any hardware). Slow cadence,
-        #      off the event loop (raw sockets + sleeps in a worker thread).
+        # 1b4. ARP-RTT probe (any hardware). Slow cadence, off the event
+        #      loop (raw sockets + sleeps in a worker thread) AND off the
+        #      tick: the sweep runs as a background task and only its
+        #      result (the responder map) is read by later ticks, so a
+        #      sweep that waits out receive timeouts for sleeping devices
+        #      no longer delays every step after it in this tick.
+        self._spawn_latency_sweep()
+
+        # 1b5. Device identity: mDNS names + offline archiving (5 min).
         try:
-            await self._timed("_maybe_latency_tick", self._maybe_latency_tick())
-        except Exception:  # noqa: BLE001 - never let a latency probe stall a tick
-            log.exception("latency tick failed")
+            await self._timed("_maybe_identity_tick",
+                              self._maybe_identity_tick())
+        except Exception:  # noqa: BLE001 - identity is a hint, never a stall
+            log.exception("identity tick failed")
 
         # 1c. Rogue/unmanaged-host scan on a slow cadence (60 s): static-IP
         #     devices are not in the lease file, so they never show in the
@@ -2293,6 +2724,11 @@ class Gateway:
             if snap.by_ip or snap.gateway.up or snap.gateway.down:
                 devices = await self.database.list_devices()
                 devices_by_mac = {d.mac.lower(): d for d in devices}
+                # Merged-away alias MACs charge their survivor.
+                _by_id = {d.id: d for d in devices}
+                for _alias, _sid in (await self.database.list_device_aliases()).items():
+                    if _sid in _by_id:
+                        devices_by_mac.setdefault(_alias, _by_id[_sid])
                 usage_records: list[tuple[int, str, int, int]] = []
 
                 if snap.by_ip:
@@ -2331,6 +2767,10 @@ class Gateway:
                 try:
                     devices_l = await self.database.list_devices()
                     by_mac_l = {d.mac.lower(): d for d in devices_l}
+                    _by_id_l = {d.id: d for d in devices_l}
+                    for _alias, _sid in (await self.database.list_device_aliases()).items():
+                        if _sid in _by_id_l:
+                            by_mac_l.setdefault(_alias, _by_id_l[_sid])
                     lan_records: list[tuple[int, str, int, int]] = []
                     for ip, c in lan_by_ip.items():
                         mac = snap.ip_to_mac.get(ip) or await self.database.get_mac_for_ip(ip)
@@ -2485,6 +2925,10 @@ class Gateway:
             await self._timed("_sync_dns_mode", self._sync_dns_mode())
         except Exception:  # noqa: BLE001 — an optional feature never stalls a tick
             log.exception("DNS mode sync failed")
+        try:
+            await self._timed("_sync_dhcp_pool", self._sync_dhcp_pool())
+        except Exception:  # noqa: BLE001 — an optional feature never stalls a tick
+            log.exception("DHCP pool sync failed")
         await self._timed("_sync_dns_rules", self._sync_dns_rules())
 
         # 6b. Reconcile the DHCP-refusal fragment for the STOP-NEW + Decline-random
@@ -2590,6 +3034,9 @@ class Gateway:
                         "up": float(dev.limit_up_mbps or 0.0),
                         "user_down": user_down,
                         "user_up": user_up,
+                        "user_priority": (getattr(user, "shaping_priority",
+                                                  "normal") or "normal")
+                        if user else "normal",
                         "ip6": sorted(v6_by_mac.get(mac.lower(), ())),
                     })
                 # "VPN active" = the tunnel is genuinely carrying the client
@@ -2722,22 +3169,44 @@ class Gateway:
             "idle_reason": self._shaping_idle_reason,
         }
 
-    async def _sync_dns_rules(self) -> None:
+    #: belt-and-braces full DNS-rule re-render cadence: the version gate
+    #: below skips the tick's fetch+render while nothing changed, and
+    #: this slow periodic pass still catches anything the gate cannot
+    #: see (a write from another process, a file removed by hand, a
+    #: write that failed last time).
+    DNS_FULL_SYNC_INTERVAL_S = 300.0
+
+    async def _sync_dns_rules(self, force: bool = False) -> None:
         """Regenerate the dnsmasq domain-rule + tag config from the DB and
         reload dnsmasq if anything changed.
 
-        Mirrors ``_sync_shaping``: reads devices/users/rules fresh every
-        call and lets ``DnsRuleManager.apply`` decide (by content diff)
-        whether a reload is actually needed, so a call with nothing new to
-        say is free. Called once per maintenance tick (new devices need a
-        tag even with no rule edits) and immediately after any DNS-related
-        API edit via ``_apply_dns_now``.
+        The fetch+render is gated BEFORE it starts: with tens of
+        thousands of blocklist rules it cost over a second on every
+        15 s tick even though the content diff at the end almost always
+        said "unchanged". The DB bumps ``dns_rules_version`` on every
+        write that can change the rendered config (rules, presets,
+        imports, per-device/user DNS tags, static leases, schedule
+        sites, new devices), so the tick — a safety net behind the
+        API's immediate apply — only re-renders when that version (or
+        the external-DNS mode) moved, plus one full check every
+        ``DNS_FULL_SYNC_INTERVAL_S``. ``force`` (the API's immediate
+        apply) always renders, exactly as before.
         """
         manager = self.dns_manager
         if manager is None:
             return
         try:
             async with self._dns_lock:
+                from quota import dns_mode as _dm
+                external = _dm.is_external(self._dns_mode_cfg)
+                version = getattr(self.database, "dns_rules_version", None)
+                key = (version, external)
+                now = time.monotonic()
+                if (not force and version is not None
+                        and key == self._dns_synced_key
+                        and now - self._dns_last_full_sync
+                        < self.DNS_FULL_SYNC_INTERVAL_S):
+                    return
                 devices = await self.database.list_devices()
                 users = {u.id: u for u in await self.database.list_users()}
                 rules = await self.database.list_domain_rules(enabled_only=True)
@@ -2770,11 +3239,16 @@ class Gateway:
                     mac: [(r.get("ip", ""), r.get("ip6", "")) for r in rows]
                     for mac, rows in _db.static_leases_by_mac(static_leases_list).items()}
                 schedule_sites = await self.service.schedule_sites()
-                from quota import dns_mode as _dm
                 await asyncio.to_thread(
                     manager.apply, devices, rules, dns_servers, device_ids_by_user,
-                    static_map, schedule_sites,
-                    _dm.is_external(self._dns_mode_cfg))
+                    static_map, schedule_sites, external)
+                # Mark the version captured BEFORE the fetch: a write
+                # that landed mid-render bumped the counter past `key`,
+                # so the next tick renders again instead of trusting
+                # this pass. On failure nothing is marked and the next
+                # tick retries.
+                self._dns_synced_key = key
+                self._dns_last_full_sync = time.monotonic()
         except Exception:  # noqa: BLE001
             log.exception("failed to sync DNS filtering rules")
 
@@ -2802,13 +3276,13 @@ class Gateway:
         refills them for the new one."""
         if self.schedule_fw is not None:
             await asyncio.to_thread(self.schedule_fw.reset_allowed)
-        await self._sync_dns_rules()
+        await self._sync_dns_rules(force=True)
 
     async def _apply_dns_now(self) -> None:
         """Apply a domain-rule / preset / DNS-server edit immediately instead
         of waiting for the next maintenance tick. The API schedules this
         after every /api/dns/* and /api/{users,devices}/{id}/dns edit."""
-        await self._sync_dns_rules()
+        await self._sync_dns_rules(force=True)
 
     async def _sync_refuse_fragment(self) -> bool:
         """Reconcile the DHCP-refusal fragment with BOTH gates' refused sets.
@@ -2995,9 +3469,17 @@ class Gateway:
     async def _upnp_settings(self):
         raw = await self.database.get_setting(UPNP_SETTING_KEY, "")
         try:
-            return upnp_settings(json.loads(raw) if raw else {})
+            data = json.loads(raw) if raw else {}
         except ValueError:
-            return upnp_settings({})
+            data = {}
+        if isinstance(data, dict) and data and "relay" not in data:
+            # Stored before the relay default flipped: that box ran with relay
+            # on (the old default), so keep mirroring to the ISP router rather
+            # than silently dropping it on upgrade. A fresh install (no stored
+            # blob) gets the new, safer off default, and every saved payload
+            # carries "relay" explicitly.
+            data = dict(data, relay=True)
+        return upnp_settings(data)
 
     def _upnp_context(self) -> UpnpContext:
         dhcp = self.cfg.dhcp
@@ -3129,12 +3611,34 @@ class Gateway:
                     pool_start=getattr(dhcp, "pool_start", "") or "",
                     pool_end=getattr(dhcp, "pool_end", "") or "")}
 
+    def _dhcp_defaults(self) -> dict[str, str]:
+        dhcp = self.cfg.dhcp
+        return {"gateway_ip": dhcp.gateway_ip or "", "subnet": dhcp.subnet or "",
+                "pool_start": dhcp.pool_start or "", "pool_end": dhcp.pool_end or ""}
+
+    async def _sync_dhcp_pool(self) -> dict[str, object]:
+        """Reconcile the saved DHCP pool with host files (also API apply)."""
+        from quota import dhcp_pool as dp
+        cfg = await self.service.get_dhcp_pool_config(self._dhcp_defaults())
+        if not hasattr(self, "_dhcp_pool_applier"):
+            self._dhcp_pool_applier = dp.DhcpPool(
+                run=_default_run_command, config_yaml_path=self.config_path)
+        dhcp = self.cfg.dhcp
+        ok = await asyncio.to_thread(
+            self._dhcp_pool_applier.apply, cfg,
+            subnet_mask=dhcp.subnet or "255.255.255.0",
+            lease_hours=int(getattr(dhcp, "lease_hours", 24) or 24))
+        if ok:
+            dhcp.pool_start, dhcp.pool_end = cfg["pool_start"], cfg["pool_end"]
+        return {"ok": ok, "error": self._dhcp_pool_applier.last_error,
+                "warnings": cfg.get("warnings") or []}
+
     async def _apply_dns_mode_now(self) -> dict[str, object]:
         """API hook: DNS mode saved — apply now, then the guest scope and the
         domain-rule files that depend on the mode."""
         res = await self._sync_dns_mode()
         await self._sync_guest_vlan()
-        await self._sync_dns_rules()
+        await self._sync_dns_rules(force=True)
         return res
 
     def _lan_interface(self) -> str:
@@ -3335,6 +3839,24 @@ class Gateway:
         return dict(self._last_vpn_status)
 
     async def _renew_wan_ip(self) -> dict[str, object]:
+        """Renew the public IP without ever leaving the tab stuck on "searching".
+
+        The hunt below can be cut short by anything that raises (a restart
+        wrapper, a cancelled task). Its ``searching`` flag is only cleared on
+        the happy path, and nothing else writes it until the next renewal, so
+        a mid-way death used to leave the WAN card saying "searching for a new
+        address…" indefinitely.
+        """
+        try:
+            return await self._renew_wan_ip_hunt()
+        finally:
+            if self._last_ip_search.get("searching"):
+                self._last_ip_search = {**self._last_ip_search,
+                                        "searching": False,
+                                        "gave_up": True}
+                await self._publish_ip_search()
+
+    async def _renew_wan_ip_hunt(self) -> dict[str, object]:
         """Restart the box's PPPoE dial to renew the public IP (the WAN-tab
         Restart button + the auto-renew schedule). The dial runs through the
         ``quota-wan-ppp`` systemd unit; restarting it tears the session down
@@ -3348,17 +3870,149 @@ class Gateway:
         ``systemctl`` calls off the event loop; never raises (the injectable
         restarter degrades to ``restarted=False`` with an honest detail).
         """
+        try:
+            rep = await self.service.get_ip_reputation_config()
+        except Exception:  # noqa: BLE001 — the switch must never block a renew
+            log.exception("wan renew: failed to read the reputation setting")
+            rep = {}
+        avoid = bool(rep.get("enabled"))
+        cap = max(1, min(int(rep.get("max_attempts") or 6), 20))
+        #: A dial is not instant (the unit stops, settles and re-dials), so the
+        #: hunt is bounded by wall-clock as well as by dial count: the box must
+        #: never spend more than this without a working line.
+        budget_s = 180.0
+        hunt_deadline = time.monotonic() + budget_s
         async with self._renew_lock, self._lan_lock:
             # _lan_lock is the topology apply lock (and the PPPoE test's): a
             # renew must not tear the dial down while a switch or a test runs.
             result = await asyncio.to_thread(self._pppoe_restart)
+            attempts = 1
+            # Only wait for the new session when the address actually matters
+            # (the avoid-reputation hunt); otherwise a single quick read keeps
+            # a plain renewal as fast as it always was.
+            ip = await self._wait_for_ppp_ip(8.0 if avoid else 0.0)
+            fresh = False
+            try:
+                fresh = await self.service.remember_wan_ip(ip)
+            except Exception:  # noqa: BLE001 — history is a convenience
+                log.exception("wan renew: could not record the public address")
+            if avoid and ip and not fresh:
+                # "Avoid IP reputation": the provider handed back an address
+                # this box has held before, so dial again — bounded, because
+                # every dial drops the internet and the box must not be left
+                # offline hunting for a fresh address.
+                self._last_ip_search = {"attempts": attempts, "last_ip": ip,
+                                        "fresh": False, "searching": True,
+                                        "gave_up": False}
+                await self._publish_ip_search()
+                log.info("wan renew: %s was seen before — re-dialling (cap %d)",
+                         ip, cap)
+                while attempts < cap and time.monotonic() < hunt_deadline:
+                    result = await asyncio.to_thread(self._pppoe_restart)
+                    attempts += 1
+                    ip = await self._wait_for_ppp_ip(8.0)
+                    if not ip:
+                        # no link at all: stop instead of hammering a dead dial
+                        break
+                    try:
+                        fresh = await self.service.remember_wan_ip(ip)
+                    except Exception:  # noqa: BLE001
+                        fresh = False
+                    self._last_ip_search = {"attempts": attempts, "last_ip": ip,
+                                            "fresh": fresh, "searching": True,
+                                            "gave_up": False}
+                    await self._publish_ip_search()
+                    if fresh:
+                        break
+                if not fresh:
+                    # Cap reached (or the line stopped answering): keep the
+                    # working connection rather than re-dialling forever.
+                    log.warning(
+                        "wan renew: gave up after %d dial(s); keeping %s — "
+                        "internet stays up", attempts, ip or "the current line")
+                    _ = hunt_deadline  # bounded by dial count and by wall clock
+                    try:
+                        await self.service.db.add_event(
+                            "Avoid-IP-reputation: no unseen address after "
+                            f"{attempts} dial(s) — kept the current line", "warn")
+                    except Exception:  # noqa: BLE001
+                        log.exception("wan renew: failed to record the give-up")
+            self._last_ip_search = {"attempts": attempts, "last_ip": ip,
+                                    "fresh": bool(fresh), "searching": False,
+                                    "gave_up": bool(avoid and ip and not fresh)}
+            await self._publish_ip_search()
             try:
                 await self.service.mark_wan_renew()
             except Exception:  # noqa: BLE001
                 log.exception("wan renew: failed to record renewal time")
+            # The "Last: …" line on the card reads the snapshot too: publish
+            # the new time now instead of leaving the old one there for a tick.
+            try:
+                renew = await self.service.get_wan_renew_config()
+                self._publish_wan_field("renew_last", renew.get("last") or "")
+            except Exception:  # noqa: BLE001 — cosmetic
+                log.debug("wan renew: could not publish the new time",
+                          exc_info=True)
             self._last_wan_renew = dict(result)
+            self._last_wan_renew["ip"] = ip
+            self._last_wan_renew["attempts"] = attempts
             log.info("wan renew: %s", result)
-            return result
+            return self._last_wan_renew
+
+    def _publish_wan_field(self, key: str, value: object) -> None:
+        """Write one WAN-tab field into the live snapshot.
+
+        Same reason as ``_publish_ip_search``: the tab reads the snapshot,
+        which is rebuilt only every 15 s, so a just-finished action would
+        otherwise show its previous value for a tick.
+        """
+        try:
+            status = self.holder.get().wan_status
+        except Exception:  # noqa: BLE001 — cosmetic, never fail the caller
+            return
+        if isinstance(status, dict) and status:
+            status[key] = value
+
+    async def _publish_ip_search(self) -> None:
+        """Push the hunt's state into the live WAN snapshot.
+
+        The WAN tab reads ``ip_reputation`` from the maintenance snapshot (the
+        same place the renew schedule lives), so without this the "searching /
+        attempts / gave up" line — and the stored-address count — would only
+        appear on the next tick, after the hunt it describes has finished.
+        """
+        try:
+            status = self.holder.get().wan_status
+        except Exception:  # noqa: BLE001 — cosmetic, never fail a renewal
+            return
+        if not isinstance(status, dict) or not status:
+            return
+        rep = dict(status.get("ip_reputation") or {})
+        try:
+            rep.update(await self.service.get_ip_reputation_config())
+        except Exception:  # noqa: BLE001
+            log.debug("wan renew: could not refresh the stored count", exc_info=True)
+        rep.update(self._last_ip_search)
+        status["ip_reputation"] = rep
+
+    async def _wait_for_ppp_ip(self, timeout_s: float = 8.0) -> str:
+        """The address ppp0 came back on, or "" if the link did not return.
+
+        A re-dial is asynchronous: the unit restarts and ppp0 is up a few
+        seconds later. Polls briefly so the caller can compare addresses
+        instead of reading the old session's.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            try:
+                link = await asyncio.to_thread(detect_ppp, "ppp0")
+            except Exception:  # noqa: BLE001 — a probe failure is "not yet"
+                link = {}
+            if str(link.get("state") or "") == "up" and str(link.get("local") or ""):
+                return str(link["local"])
+            if time.monotonic() >= deadline:
+                return ""
+            await asyncio.sleep(0.5)
 
     async def _wan_ip_renew_tick(self) -> None:
         """Run the WAN auto-renew schedule once per maintenance tick.
@@ -3617,10 +4271,26 @@ class Gateway:
             out["renew_enabled"] = renew["enabled"]
             out["renew_minutes"] = renew["minutes"]
             out["renew_last"] = renew["last"]
+            try:
+                rep = await self.service.get_ip_reputation_config()
+            except Exception:  # noqa: BLE001 — the tab must still render
+                rep = {"enabled": False, "stored": 0, "max_attempts": 6}
+            out["ip_reputation"] = {
+                **rep,
+                "attempts": int(self._last_ip_search.get("attempts") or 0),
+                "last_ip": str(self._last_ip_search.get("last_ip") or ""),
+                "fresh": bool(self._last_ip_search.get("fresh")),
+                "searching": bool(self._last_ip_search.get("searching")),
+                "gave_up": bool(self._last_ip_search.get("gave_up")),
+            }
         else:
             out["renew_enabled"] = False
             out["renew_minutes"] = 15
             out["renew_last"] = ""
+            out["ip_reputation"] = {"enabled": False, "stored": 0,
+                                    "max_attempts": 6, "attempts": 0,
+                                    "last_ip": "", "fresh": False,
+                                    "searching": False, "gave_up": False}
         if effective == "wan":
             # detect_ppp runs `ip` subprocesses — off the event loop.
             ppp = await asyncio.to_thread(detect_ppp, "ppp0")
@@ -3708,10 +4378,18 @@ class Gateway:
                 log.debug("migration stop failed", exc_info=True)
         if self._uplink_task is not None:
             self._uplink_task.cancel()
+        if self._latency_task is not None:
+            self._latency_task.cancel()
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
             try:
                 await self._maintenance_task
+            except asyncio.CancelledError:
+                pass
+        if self._backup_task is not None:
+            self._backup_task.cancel()
+            try:
+                await self._backup_task
             except asyncio.CancelledError:
                 pass
         if self.engine is not None:
@@ -3808,7 +4486,13 @@ async def _prepare_migration(gateway: "Gateway", cfg: cfg_mod.Config, config_pat
 def main() -> None:
     args = _parse_args()
     resolved_config_path = cfg_mod.resolve_config_path(args.config)
-    cfg = cfg_mod.load_config(resolved_config_path)
+    try:
+        cfg = cfg_mod.load_config(resolved_config_path)
+    except FileNotFoundError as exc:
+        # A typo'd --config path is an operator mistake, not a crash: one line
+        # that says which path and what to do, not a traceback.
+        print(f"netrex: {exc}", file=sys.stderr)
+        raise SystemExit(2)
     if args.port is not None:
         cfg.web.port = args.port
     if args.debug:
@@ -3889,6 +4573,7 @@ def main() -> None:
                          report_config=report_cfg,
                          dns_apply=gateway._apply_dns_now,
                          schedule_apply=gateway._apply_schedules_now,
+                         clock_monitor=gateway.clock_monitor,
                          schedule_sites_apply=gateway._apply_schedule_sites_now,
                          vpn_apply=gateway._apply_vpn_now,
                          vpn_status_getter=gateway._vpn_status,
@@ -3898,8 +4583,11 @@ def main() -> None:
                          lan_interface_getter=gateway._lan_interface,
                          guest_vlan_sync=gateway._sync_guest_vlan,
                          dns_mode_sync=gateway._apply_dns_mode_now,
+                         dhcp_pool_sync=gateway._sync_dhcp_pool,
+                         dhcp_defaults=gateway._dhcp_defaults(),
                          lan_networks_getter=gateway._lan_networks,
                          lan_binding_repair=lambda: gateway._reconcile_lan_bindings("manual"),
+                         rogue_forget=gateway._forget_rogue,
                          shaping_state_getter=gateway._shaping_state,
                          stop_new_sync=gateway._apply_stop_new_now,
                          decline_random_sync=gateway._apply_decline_random_now,
@@ -3917,9 +4605,12 @@ def main() -> None:
                          web_config=cfg.web,
                          waf_config=cfg.waf,
                          ipv6_probe=lambda: gateway.ipv6_probe,
+                         ipv6_state_getter=gateway._ipv6_state,
+                         ipv6_apply=gateway._apply_ipv6_toggle,
                          ipv6_map_getter=gateway._device_ipv6_map,
                          ipv6_direct_getter=lambda: sorted(gateway._ipv6_direct_macs),
-                         migration=gateway.migration)
+                         migration=gateway.migration,
+                         backup_manager=gateway.backup_manager)
         # TLS (web.tls_certfile / web.tls_keyfile): uvicorn terminates HTTPS
         # itself — a self-signed cert is fine (one-time trust step in the
         # browser). When TLS is on, secure_cookies is forced True by the app.

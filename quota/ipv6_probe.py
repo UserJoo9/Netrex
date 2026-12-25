@@ -98,6 +98,10 @@ class Ipv6Probe:
         self.last_probe_time: float = 0.0
         self.last_probe_status: str = "not_checked"
         self.last_probe_details: str = ""
+        # Last status written to the log at INFO. An unchanged verdict (the
+        # normal case on an IPv4-only line: "isp_no_ipv6" every interval,
+        # forever) is logged at DEBUG instead of repeating at INFO.
+        self._last_logged_status: str = ""
 
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
@@ -193,7 +197,16 @@ class Ipv6Probe:
         else:
             self.last_probe_status = "isp_no_ipv6"
 
-        log.info(
+        # INFO on the first verdict and on every change; an unchanged
+        # verdict repeats only at DEBUG. On an IPv4-only line the steady
+        # "isp_no_ipv6" result is the designed state, not news — logging it
+        # at INFO every interval buried real events. A break (active ->
+        # unreachable) is a change, so it still logs at INFO.
+        level = (logging.INFO if self.last_probe_status != self._last_logged_status
+                 else logging.DEBUG)
+        self._last_logged_status = self.last_probe_status
+        log.log(
+            level,
             "IPv6 Probe completed: status=%s, global_ip=%s, active=%s, reason=%s",
             self.last_probe_status,
             global_ip or "none",
@@ -212,13 +225,37 @@ class Ipv6Probe:
 
         return status
 
+    def mode(self) -> str:
+        """Presentation state for the dashboard, derived from the verdict.
+
+        ``off``            local ULA broadcast disabled by the admin
+        ``dual_stack``     ISP IPv6 works; clients may use it
+        ``local_only``     ULA on, ISP has no IPv6 — IPv4-only by design,
+                           a neutral state, not a fault
+        ``wan_unreachable`` a global IPv6 address exists (or worked until
+                           now) but external IPv6 is unreachable — a fault
+        ``checking``       enabled, first probe has not finished yet
+        """
+        dhcp = getattr(self.cfg, "dhcp", None) if self.cfg else None
+        if dhcp is not None and not getattr(dhcp, "ipv6_enable", True):
+            return "off"
+        if self.wan_ipv6_active:
+            return "dual_stack"
+        if self.last_probe_status in ("has_ip_unreachable", "active_degraded"):
+            return "wan_unreachable"
+        if self.last_probe_status == "isp_no_ipv6":
+            return "local_only"
+        return "checking"
+
     def get_status(self) -> dict[str, Any]:
         """Return a dictionary representing current IPv6 dual-stack status."""
         dhcp = getattr(self.cfg, "dhcp", None) if self.cfg else None
         prefix = getattr(dhcp, "ipv6_prefix", "fd00:da7a:2::/64") if dhcp else "fd00:da7a:2::/64"
         gateway = getattr(dhcp, "ipv6_gateway", "fd00:da7a:2::1") if dhcp else "fd00:da7a:2::1"
+        enabled = bool(getattr(dhcp, "ipv6_enable", True)) if dhcp else True
         return {
-            "lan_ipv6_enabled": True,
+            "lan_ipv6_enabled": enabled,
+            "ipv6_mode": self.mode(),
             "lan_prefix": prefix,
             "lan_gateway": gateway,
             "lan_mode": "SLAAC + DHCPv6 (RFC 4862)",

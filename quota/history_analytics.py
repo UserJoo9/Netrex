@@ -298,6 +298,7 @@ async def get_live_traffic_analytics(
     users: dict[int, str] | None = None,
     selected_device_id: int | None = None,
     ip6_by_mac: dict[str, str] | None = None,
+    hostnames: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compile real-time bandwidth consumption ranking, top consumer, and active apps per device."""
     now_ts = time.time()
@@ -312,9 +313,17 @@ async def get_live_traffic_analytics(
     live_ts = float(getattr(live, "ts", 0.0) or 0.0)
     snapshot_stale = bool(live_ts) and (now_ts - live_ts) > max(45.0, 3 * window_s)
 
+    # Display separation only: the gateway box is a stored device record,
+    # not a household device, so the all-devices list excludes it (an
+    # explicit selection of it still shows it). Its traffic stays in the
+    # accounting totals elsewhere; it has no client lease here, so the
+    # live totals below are unchanged by the exclusion.
+    from quota.display import is_gateway_mac
+    from quota.vendor import vendor_for
     target_devices = [
         d for d in devices
-        if selected_device_id is None or d.id == selected_device_id
+        if (selected_device_id is not None and d.id == selected_device_id)
+        or (selected_device_id is None and not is_gateway_mac(d.mac))
     ]
 
     device_results = []
@@ -379,6 +388,9 @@ async def get_live_traffic_analytics(
         device_results.append({
             "id": dev.id,
             "name": dev.name,
+            "hostname": (hostnames or {}).get(
+                (dev.mac or "").lower().strip(), ""),
+            "vendor": "" if is_gateway_mac(dev.mac) else vendor_for(dev.mac),
             "ip": ip,
             "ip6": (ip6_by_mac or {}).get((dev.mac or "").lower(), ""),
             "mac": dev.mac,
@@ -439,5 +451,10 @@ async def get_live_traffic_analytics(
         "window_s": window_s,
         "top_consumer": top_consumer,
         "devices": device_results,
+        # Records vs shown: every stored device row (gateway and
+        # blacklisted included) vs the rows listed above. A surface that
+        # shows the record total must label it "records".
+        "device_records": len(devices),
+        "devices_shown": len(device_results),
     }
 
