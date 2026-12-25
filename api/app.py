@@ -1341,7 +1341,12 @@ def create_app(
             raise HTTPException(403, "unknown requester")
         if dev.user_id != body.user_id:
             raise HTTPException(403, "not your user")
-        await service.mark_milestone_notified(body.user_id, body.milestone)
+        try:
+            await service.mark_milestone_notified(body.user_id, body.milestone)
+        except ValueError as exc:
+            # An unknown milestone is a bad request, not a server fault: the
+            # service validates it and raises ValueError.
+            raise HTTPException(400, str(exc))
         return {"ok": True}
 
     _daily_edit_times: dict[int, list[float]] = {}
@@ -4630,7 +4635,12 @@ def create_app(
             mac = dev.mac
         user = await database.get_user(dev.user_id) if dev and dev.user_id else None
 
-        is_guest = bool((user and user.guest) or (dev and dev.guest))
+        # Guests are a property of the PERSON, not the device row (``Device``
+        # has no ``guest`` field). Reading it off the device raised
+        # AttributeError -> a 500 for every client that resolves to a known
+        # device, which is every device on a real box: the portal could not
+        # tell anyone whether they were waiting for approval.
+        is_guest = bool(user and user.guest)
         is_blocked = bool(
             (snapshot and host in snapshot.pending_guests) or
             (dev and dev.block_state != _db.BLOCK_OK) or

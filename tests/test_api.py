@@ -4080,3 +4080,78 @@ def test_adopted_rogue_leaves_the_live_list(tmp_path):
         assert forgotten == ["de:ad:be:ef:00:01"], \
             "the scan cache must be cleared too, or the next tick puts it back"
     _get_loop().run_until_complete(database.close())
+
+
+def test_guest_status_does_not_crash_for_a_known_device(tmp_path):
+    """The portal status must answer for a device that HAS a lease.
+
+    REGRESSION: the route read ``guest`` off the Device row, which has no such
+    field (guests are people), so every request from a known device raised
+    AttributeError and returned 500 — the captive portal could not tell anyone
+    whether they were waiting for approval, on any real box. Found by the
+    coverage sweep as soon as a device was resolvable from the client address.
+    """
+    import sqlite3
+    database = _db.Database(tmp_path / "gueststatus.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder)
+    with TestClient(app, client=("192.168.2.44", 51234)) as c:
+        _login(c)
+        r = c.post("/api/devices", json={"mac": "aa:bb:cc:00:55:01",
+                                         "name": "Portal probe",
+                                         "quota_mode": "fixed", "fixed_gb": 5})
+        assert r.status_code == 201, r.text
+        user_id = r.json()["user_id"]
+        # the lease is what the portal resolves a person by (dnsmasq owns this
+        # table in production; here the test writes it the same shape)
+        conn = sqlite3.connect(tmp_path / "gueststatus.db")
+        conn.execute("INSERT INTO leases (mac, ip, lease_start, lease_end) "
+                     "VALUES (?,?,?,?)",
+                     ("aa:bb:cc:00:55:01", "192.168.2.44", time.time(),
+                      time.time() + 3600))
+        conn.commit()
+        conn.close()
+        # a NORMAL household device: this is the case that crashed, because
+        # the short-circuit only reached ``dev.guest`` when the person was not
+        # a guest — i.e. for every ordinary device on the box
+        r = c.get("/api/guest/status")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["ip"] == "192.168.2.44"
+        assert body["mac"] == "aa:bb:cc:00:55:01", body
+        assert body["is_guest"] is False
+        assert body["status"] in ("approved", "pending", "blocked", "ok")
+    _get_loop().run_until_complete(database.close())
+
+
+def test_milestone_notify_rejects_an_unknown_milestone(tmp_path):
+    """An unknown milestone is a 400, never a 500.
+
+    REGRESSION: the service validates the milestone and raises ValueError; the
+    route did not catch it, so a bad value surfaced as an internal error.
+    """
+    database = _db.Database(tmp_path / "milestone.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder)
+
+    async def _seed():
+        dev = await database.upsert_device("aa:bb:cc:00:55:02", "Milestone probe",
+                                           _db.QUOTA_FIXED, 5.0)
+        await database.upsert_lease(dev.mac, "192.168.2.45", 24)
+        return dev
+
+    dev = _get_loop().run_until_complete(_seed())
+    with TestClient(app, client=("192.168.2.45", 51235)) as c:
+        r = c.post("/api/milestone/notify",
+                   json={"user_id": dev.user_id, "milestone": 90})
+        assert r.status_code == 400, r.text
+        assert "milestone" in r.json()["detail"]
+        # a real milestone still works
+        r = c.post("/api/milestone/notify",
+                   json={"user_id": dev.user_id, "milestone": 75})
+        assert r.status_code == 200, r.text
+    _get_loop().run_until_complete(database.close())
