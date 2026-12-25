@@ -35,8 +35,9 @@
 > **Quota Manager is now Netrex.** Same project, same features, same settings — just a new name. Existing gateways update normally from the dashboard or apt.
 
 <p align="center">
-  <img src="docs/screenshots/overview-en.png" alt="Netrex dashboard — overview" width="100%">
+  <img src="docs/screenshots/overview-en.png" alt="Netrex overview: the monthly bundle, live traffic, and who is using what" width="100%">
 </p>
+<p align="center"><sub><b>Overview</b> — the bundle and how much of it is left, live traffic, and the people using the most, all on one page.</sub></p>
 
 <table>
   <tr>
@@ -46,17 +47,24 @@
   </tr>
 </table>
 
-<p align="center">
-  <img src="docs/screenshots/people-en.png" alt="People and devices" width="100%">
-</p>
-
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/schedule-en.png" alt="Internet schedule"></td>
-    <td width="50%"><img src="docs/screenshots/network-en.png" alt="Network and speed limits"></td>
+    <td width="50%" valign="top"><img src="docs/screenshots/people-en.png" alt="People and devices"><br>
+      <b>People &amp; devices</b><br>Every person with their allowance and how much is left, and every device with its own usage, speed limit and history. A phone that changes its Wi-Fi address stays one device.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/quota-en.png" alt="Quota"><br>
+      <b>Quota</b><br>The package you bought, when it renews, and how it is split between people. Count in GB or GiB so the number matches what your provider shows you.</td>
   </tr>
   <tr>
-    <td colspan="2"><img src="docs/screenshots/security-en.png" alt="Security and firewall"></td>
+    <td width="50%" valign="top"><img src="docs/screenshots/internet-en.png" alt="Internet"><br>
+      <b>Internet</b><br>Your line: PPPoE or behind the router, the public address, renewals, and the option to avoid a public address this box has already had.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/network-en.png" alt="Network"><br>
+      <b>Network</b><br>DHCP and the address pool it hands out, static reservations, the guest network and its vouchers, the backup line, and speed limits.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/security-en.png" alt="Security"><br>
+      <b>Security</b><br>The firewall, ad and content blocking, DNS, passkeys and 2FA for signing in, and who tried to get in.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/insights-en.png" alt="Insights"><br>
+      <b>Insights</b><br>Live traffic and the history behind it: per person, per device, per day, and the sites that used the most.</td>
   </tr>
 </table>
 
@@ -71,6 +79,9 @@ Every person gets a monthly allowance (a fixed number of GB, or an equal share o
 - Block, kick or pause any device in one tap
 - Block ads and adult/gambling sites for the whole house
 - Built-in VPN, firewall, file sharing between devices, and remote access from anywhere (Tailscale)
+- Choose the address pool your DHCP hands out, and count usage in GB or GiB
+- A phone that rotates its Wi-Fi address stays one device; devices gone for 30 days move to an archive instead of cluttering the list
+- Guest network on its own VLAN with vouchers, and a backup internet line that takes over when the main one dies
 - Works in **English and Arabic**, light and dark, on phone and desktop
 
 ## How it works
