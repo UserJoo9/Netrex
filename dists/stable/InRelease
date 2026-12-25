@@ -4,39 +4,39 @@ Hash: SHA512
 Architectures: all
 Codename: stable
 Components: main
-Date: Mon, 14 Dec 2026 22:29:38 +0000
+Date: Fri, 25 Dec 2026 21:37:11 +0000
 Label: Quota Manager
 Origin: Quota Manager
 Suite: stable
 MD5Sum:
- c85dbd45fd4aade13f9c398072d32bcd              148 Release
- 7203f0d43dd634dd3bf4f92cbe5369f0            49667 main/binary-all/Packages
- 1f6b2e5f1cd434f36a2132915a342dc0             8345 main/binary-all/Packages.gz
+ 5e868a8609314587110dd2d3b24cd022              148 Release
+ 4ccc517d15495fcd544b7fbdb21e02c0            51955 main/binary-all/Packages
+ 43fa91f75cb7989693f0a3055a0dfd9a             8725 main/binary-all/Packages.gz
 SHA1:
- f0c5cad7873223c885ae010dc26caf5532a7ec68              148 Release
- ebb54fb66a3da8e844962777b97685e365472bf5            49667 main/binary-all/Packages
- 1994ccb5cb43371b1c3c6d3ae367c16ae0daf53d             8345 main/binary-all/Packages.gz
+ c8d9e7e99ba751d17ba472b595082b4e68c93d57              148 Release
+ 60093fee9b3984a9e5830c39ecb4207b9c7331d8            51955 main/binary-all/Packages
+ fd73ddc58e9b5bd522c47caa1bf3782bdb68e55f             8725 main/binary-all/Packages.gz
 SHA256:
- 01c3105c0f67c93a41eb34ee089b6b6f9ef47a856646e948bf42d6238ed12562              148 Release
- 4f81a6fad33f204d1ec31fcb4a461fe3ed88f57c639a9163d8390ff0c4f2f7b5            49667 main/binary-all/Packages
- 22dec7b83b93644ffb716b76d289bc66c8ac1d66ab87fc511d31d2460680d1ff             8345 main/binary-all/Packages.gz
+ 46f20e191ccf24549daa12ad405279ad32d1a1e73aa08fb66bf294afef7a7e9b              148 Release
+ c15542ee7863a56d5b0c734fd619defd73ee0768e0d07a93f54a07e7c61634d5            51955 main/binary-all/Packages
+ 8622c1ddd118e0196dab1279352a781cc9a31567446096d1609c9ebfe38d142d             8725 main/binary-all/Packages.gz
 SHA512:
- 6e3dafeaedf8a50c1a75f13daaa6cb90e6fac0d3d8a0f7fa38a5a18f02427168860ac7bb2ba61346ac47ec5557b3c2f39797fd3bcd559de8ba7fbbc7dfc81bc6              148 Release
- 05b36d8ea385fffcb7cf44cdcbc8e08c413a0726b55c8a5957a0dbbf69af943d628f0a714eb15fedce49ad29565b6029fc08398f3f161e884e3a44cbd2f510b5            49667 main/binary-all/Packages
- d8db3a9e3248086e87fcc14eb70ab5a36c3169718d53f2fe258d59966cebf89e80a8186f172d9649082e5d882991b237e25f08c458a6cfdc975fc8671c397a4a             8345 main/binary-all/Packages.gz
+ 8497b78859a30c1b96f67eb50d142cf9dd1940956a136853641ca66b6c9793c4bf7cf44f6c0b07b6f590ac7e388a3cfc07c32309af536194031143cdd4eb0899              148 Release
+ c201ef37ee60d9c38805359691d460c219011ec7e4d3cd7a9e2a0043c78034b7ae0e45baab4e05886183d1b2fe0b5a1fa89bce41f3153c93f535d85cb5d9795b            51955 main/binary-all/Packages
+ d2a9c44b663038564fdc274a3037f3d983d42b513f2475d5489ec270a5bf5d81b08ffbf3027e747a542f5757bcf0d760085df9d0f99d7a27b84a92a2e158a2a1             8725 main/binary-all/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEESu78Dvvp7eMq+CUSN9CBZLuxUT8FAmsgbdIACgkQN9CBZLux
-UT/ULA/9EtNw0uJgVI4K4eeIazf88/RZNbdiVfIsuQnQqDH4K3U/viRJZwd4sW+g
-iv1Mflhh1o37x/FvV+1XRvx1t+QJ++WViwJWLeO8G8FGldA/d/WX/VS+KO0s7s7I
-RUQtNWbwktRXfIsfdzt8PdK3KTQV14k4N0aGtMh68etL5PLxcJ+vbWxMWgPeUYx3
-WDBF71P8HX9Cl7zbO4PDWccFI9aurR/IJrzEqqXnVT+8u/jMv7FVE69B20c0zhBQ
-5r9+02WAyy/vuhA0x12Xcc2MqRZqOSiULiqsKBhrrldj3Ld433aOE/5T/BlZLiIR
-2KpojprB8YFtOH7PteAVtvP9j+Hs0CSNrarrP8d3q3SKruOGNS0S9GnvF/rKqGU8
-94cduio8AX4YmAL5vyOyLCfWRIkxvHrg+TCLfYs6cCyulcKBSZLOFGl0TShOmPtw
-eXOiFbMUFX/n6Cnm3aKGCxGRTd/3QgDuQJds2Yv2XTvE0ZUC0/7kSwWiV+Pkk+ge
-PoiXvhs6q2SSNaRVfdiONMxdcpWQF9iKts7zQqR2UB/ZFNJa1toNmNk5bvKzuQVS
-LPBl4uRYe48u2/Lyn/JysEVYzTmyAhbwfDGjFPF7xnUEBiz4YQe/ohCjbTtgakjp
-pCuuIQ//0QCQpL3NiCeCjH9l2syF/gLH3/2OPCEUJsVhNmhgM9Y=
-=PaV3
+iQIyBAEBCgAdFiEESu78Dvvp7eMq+CUSN9CBZLuxUT8FAmsu4gcACgkQN9CBZLux
+UT98tw/3T7HHcnXvDq1jnkNHzqmSaN/d3NOwiLKTmobAa5lbSnqW0GGwJBfEcWzk
+tE/6GTuLCwJGXXwf3e41HhNDIMmDQo9PzmiIlHsyelSSpDP3xKbxIrI8zcAwTNBz
+k9xsqxEThmKhANAs0pmQFPZX7rLNuQRaN+YtvCjt6fR9ARMhPgHAvOXSX9Mm8GOc
+j0mN+hP4Ey+7S9hSwXHC5ULvHzTZEOa2DgCUZ34V2xlIgvVRFyDTLjxQg6tJxOZ7
+qbAnFEsKV1H+uDJPnvRSF7bFDUGSbiRUUdyAxsFnMO4Cy3fPyrih21mng5qKdpMG
+qXHlYTy3V8TnoUIRP8bwzkqvsB3DEnTcDaR39W15hvSMJ8Abv6GsqQzDSnmEm5eJ
+5dGhYO+nM8mzxusFNz/wlQ1XDqmoMegZtaPOvlDJCxCFJ+Y9ashFZ5WfCHLJt/yg
+k95Q8xZ1XNr60u1SanR1c3XTB0VSUuIod0BSLvFoaqrkUDivLcT17Qis8oyp6Ooe
+gsICQRsi77PpteTdK2immcDdtoLZbwvmqSksp4NbdTbvHS+G3tH5EP4BZ6WR3IvY
+DtLCvpYwjCTyulY7HYBC7Qxq+Op3G2G4A3iTm7/Cr5kmh/6KTNlNY+9uqbZ0bG8h
+jAs4OwyRAI2okflv6Y0WA2WR4brSrfgVieII9B9q9MnWCZg7lg==
+=UQaX
 -----END PGP SIGNATURE-----
