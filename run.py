@@ -2207,6 +2207,19 @@ class Gateway:
                     r.mac, r.ip, source="arp", state="unmanaged")
         self._known_rogue_macs = seen
 
+    def _forget_rogue(self, mac: str) -> None:
+        """Drop an adopted host from the cached unmanaged list.
+
+        The list is rebuilt by the 60 s LAN scan, so without this an adopted
+        host kept coming back on the next 15 s tick (from this cache) and the
+        People card kept offering it as unmanaged until the scan ran.
+        """
+        mac_l = (mac or "").strip().lower()
+        if not mac_l:
+            return
+        self._rogues = [r for r in self._rogues
+                        if (getattr(r, "mac", "") or "").lower() != mac_l]
+
     async def _sync_static_hosts(self) -> None:
         """Keep adopted static-IP devices bound to their IP.
 
@@ -3825,6 +3838,24 @@ class Gateway:
         return dict(self._last_vpn_status)
 
     async def _renew_wan_ip(self) -> dict[str, object]:
+        """Renew the public IP without ever leaving the tab stuck on "searching".
+
+        The hunt below can be cut short by anything that raises (a restart
+        wrapper, a cancelled task). Its ``searching`` flag is only cleared on
+        the happy path, and nothing else writes it until the next renewal, so
+        a mid-way death used to leave the WAN card saying "searching for a new
+        address…" indefinitely.
+        """
+        try:
+            return await self._renew_wan_ip_hunt()
+        finally:
+            if self._last_ip_search.get("searching"):
+                self._last_ip_search = {**self._last_ip_search,
+                                        "searching": False,
+                                        "gave_up": True}
+                await self._publish_ip_search()
+
+    async def _renew_wan_ip_hunt(self) -> dict[str, object]:
         """Restart the box's PPPoE dial to renew the public IP (the WAN-tab
         Restart button + the auto-renew schedule). The dial runs through the
         ``quota-wan-ppp`` systemd unit; restarting it tears the session down
@@ -3913,11 +3944,33 @@ class Gateway:
                 await self.service.mark_wan_renew()
             except Exception:  # noqa: BLE001
                 log.exception("wan renew: failed to record renewal time")
+            # The "Last: …" line on the card reads the snapshot too: publish
+            # the new time now instead of leaving the old one there for a tick.
+            try:
+                renew = await self.service.get_wan_renew_config()
+                self._publish_wan_field("renew_last", renew.get("last") or "")
+            except Exception:  # noqa: BLE001 — cosmetic
+                log.debug("wan renew: could not publish the new time",
+                          exc_info=True)
             self._last_wan_renew = dict(result)
             self._last_wan_renew["ip"] = ip
             self._last_wan_renew["attempts"] = attempts
             log.info("wan renew: %s", result)
             return self._last_wan_renew
+
+    def _publish_wan_field(self, key: str, value: object) -> None:
+        """Write one WAN-tab field into the live snapshot.
+
+        Same reason as ``_publish_ip_search``: the tab reads the snapshot,
+        which is rebuilt only every 15 s, so a just-finished action would
+        otherwise show its previous value for a tick.
+        """
+        try:
+            status = self.holder.get().wan_status
+        except Exception:  # noqa: BLE001 — cosmetic, never fail the caller
+            return
+        if isinstance(status, dict) and status:
+            status[key] = value
 
     async def _publish_ip_search(self) -> None:
         """Push the hunt's state into the live WAN snapshot.
@@ -4527,6 +4580,7 @@ def main() -> None:
                          dhcp_defaults=gateway._dhcp_defaults(),
                          lan_networks_getter=gateway._lan_networks,
                          lan_binding_repair=lambda: gateway._reconcile_lan_bindings("manual"),
+                         rogue_forget=gateway._forget_rogue,
                          shaping_state_getter=gateway._shaping_state,
                          stop_new_sync=gateway._apply_stop_new_now,
                          decline_random_sync=gateway._apply_decline_random_now,

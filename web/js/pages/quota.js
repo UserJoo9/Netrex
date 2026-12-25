@@ -6,15 +6,18 @@ import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
 import { dailyMasterCard, freeModeCard } from "../components/dailyPlan.js";
 import { deviceLabel, personLabel } from "../core/display.js";
+import { draftForUnit } from "../core/quotaDraft.js";
 
-let draft = null, topup = "", armedReset = false, armedDel = null, busy = false;
+let draft = null, draftUnit = "", topup = "", armedReset = false, armedDel = null, busy = false;
 const DAY = 86400;
 
 export default function quota(ctx) {
   const d = ctx.dashboard;
   if (!d) return h("div", { class: "page" }, h("div", { class: "skeleton", style: { height: "260px" } }));
   const b = d.bundle, users = d.users || [];
-  if (!draft) draft = { total_gb: b.base_total_gb ?? b.total_gb, reset_day: b.reset_day ?? 0, period_type: b.period_type === "end_of_month" ? "end_of_month" : "renew_day" };
+  // Kept while the person types; re-seeded when the payload's unit changed
+  // (see core/quotaDraft.js — a kept draft would save a pre-conversion number).
+  ({ draft, draftUnit } = draftForUnit(draft, draftUnit, b));
   const run = (fn, ok) => async () => {
     if (busy) return; busy = true;
     try { await fn(); toast(ok || t("q.saved")); await ctx.refresh(); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } finally { busy = false; ctx.touch(); }

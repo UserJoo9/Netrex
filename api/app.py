@@ -441,6 +441,7 @@ def create_app(
     upnp_action: Optional[Callable[..., Any]] = None,
     migration: Optional[Any] = None,
     backup_manager: Optional[Any] = None,
+    rogue_forget: Optional[Callable[[str], object]] = None,
 ) -> FastAPI:
     web_cfg: WebConfig = web_config or WebConfig()
     tailscale = tailscale_manager or TailscaleManager()
@@ -2174,6 +2175,8 @@ def create_app(
             st["configured"] = body.topology
             st["pending"] = body.topology
             st["applies_on_restart"] = True
+            _publish_wan_status(source="dashboard", configured=body.topology,
+                                pending=body.topology, applies_on_restart=True)
             return st
         try:
             # Firewall WAN-transition pre-apply: program the TARGET posture
@@ -2203,6 +2206,12 @@ def create_app(
         st["applies_on_restart"] = True
         st["restart_scheduled"] = bool(result.get("restart_scheduled"))
         st["script_output"] = result.get("script_output", "")
+        # Same reason as the no-manager path above: the mode switch and the
+        # "pending, applies on restart" line are read from the snapshot, so
+        # an unpublished apply showed the OLD mode again a second later.
+        _publish_wan_status(source="dashboard", configured=body.topology,
+                            pending=body.topology, applies_on_restart=True,
+                            restart_scheduled=st["restart_scheduled"])
         return st
 
     # -- firewall ------------------------------------------------------------
@@ -2894,6 +2903,20 @@ def create_app(
             status["renew_last"] = result.get("last") or ""
         return result
 
+    def _publish_wan_status(**fields: Any) -> None:
+        """Write WAN-tab fields into the live snapshot right away.
+
+        The tab reads the mode, the schedule and the line state out of the
+        maintenance snapshot, which is rebuilt only every 15 s. A save that
+        only touched the database therefore reloaded the PRE-save values and
+        the control snapped back (the 0.6.7 auto-renew report). The same fix
+        applies to the mode switch: a successful apply that is not published
+        here comes back as the old mode until the next tick.
+        """
+        status = getattr(holder.get(), "wan_status", None)
+        if isinstance(status, dict) and status:
+            status.update(fields)
+
     def _publish_ip_reputation(payload: dict[str, Any]) -> None:
         """Make a just-saved switch visible without waiting for the next tick.
 
@@ -3313,6 +3336,29 @@ def create_app(
             raise HTTPException(400, "this device's IPv4 address is unknown yet - wait for the next scan") from None
         return mac, ip
 
+    def _forget_rogue(mac: str) -> None:
+        """Drop a host from the unmanaged list the moment it is adopted.
+
+        That list is rebuilt by the 60 s LAN scan (and re-published from the
+        gateway's cache on every 15 s tick), so a freshly adopted host stayed
+        on the People card with its "Manage" button — and clicking it again
+        answered 409 "this device is already managed" right after the action
+        had worked. Both the live snapshot and the gateway's cache are cleared
+        here; the scan would otherwise put it back until it next runs.
+        """
+        mac_l = (mac or "").strip().lower()
+        if not mac_l:
+            return
+        if rogue_forget is not None:
+            try:
+                rogue_forget(mac_l)
+            except Exception:  # noqa: BLE001 — cosmetic, never fail the adopt
+                log.exception("could not drop the adopted host from the scan cache")
+        live = holder.get()
+        rogue = getattr(live, "rogue", None)
+        if isinstance(rogue, list):
+            rogue[:] = [r for r in rogue if (getattr(r, "mac", "") or "").lower() != mac_l]
+
     @app.post("/api/rogue/adopt", status_code=201, dependencies=[Depends(_require_auth)])
     async def adopt_rogue(body: RogueAction) -> dict[str, Any]:
         """Turn an unmanaged static-IP host into a managed device.
@@ -3332,6 +3378,7 @@ def create_app(
             f"Unmanaged device adopted: {body.name.strip() or mac} ({ip}) - "
             f"quota unassigned (0 GB, awaiting admin)", "info", dev.id)
         _schedule_shaping_sync()
+        _forget_rogue(mac)
         return {"id": dev.id, "mac": dev.mac, "user_id": dev.user_id, "ip": ip}
 
     @app.post("/api/rogue/allow", dependencies=[Depends(_require_auth)])

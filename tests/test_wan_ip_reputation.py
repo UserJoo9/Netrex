@@ -224,3 +224,79 @@ def test_api_toggle_and_clear_are_visible_immediately(tmp_path):
             assert live["enabled"] is True, "clearing history must not disarm the switch"
     finally:
         loop.run_until_complete(database.close())
+
+
+def test_a_hunt_that_dies_midway_stops_saying_searching(tmp_path, monkeypatch):
+    """A hunt cut short must not leave the WAN card saying "searching…".
+
+    REGRESSION: the ``searching`` flag is written into the live snapshot while
+    the box re-dials, and only the happy path cleared it. Anything that raised
+    mid-hunt (a restart wrapper, a cancelled task) left the card on
+    "searching for a new address…" until the NEXT renewal — hours away on a
+    schedule, and the tab looked stuck.
+    """
+    gw, loop = _gw(tmp_path)
+    try:
+        loop.run_until_complete(gw.service.set_ip_reputation_config(True))
+        loop.run_until_complete(gw.service.remember_wan_ip("41.8.8.8"))
+        calls = []
+
+        def _dial():
+            calls.append(1)
+            if len(calls) > 1:
+                raise RuntimeError("systemctl restart quota-wan-ppp failed")
+            return {"restarted": True, "state": "active", "detail": "dialed"}
+
+        gw._pppoe_restart = _dial
+        monkeypatch.setattr(
+            run_mod, "detect_ppp",
+            lambda name="ppp0": {"state": "up", "local": "41.8.8.8", "peer": ""})
+        from quota.engine import EngineSnapshot
+        gw.holder.swap(EngineSnapshot(wan_status={
+            "topology": "wan", "configured": "wan", "ppp0": "up",
+            "ip_reputation": {"enabled": True, "stored": 1, "max_attempts": 6,
+                              "attempts": 0, "last_ip": "", "fresh": False,
+                              "searching": False, "gave_up": False}}))
+        with pytest.raises(RuntimeError):
+            loop.run_until_complete(gw._renew_wan_ip())
+
+        assert gw._last_ip_search["searching"] is False, \
+            "a dead hunt must not leave the tab on 'searching'"
+        live = gw.holder.get().wan_status["ip_reputation"]
+        assert live["searching"] is False and live["gave_up"] is True
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_manual_renew_shows_the_new_time_immediately(tmp_path, monkeypatch):
+    """The "Last: …" line reads the snapshot, so a renewal publishes its time.
+
+    REGRESSION (same class as the schedule snap-back): the renewal time is
+    written to the DB, and the snapshot only re-read it on the next 15 s tick,
+    so the card kept showing the previous renewal right after a manual renew.
+    """
+    gw, loop = _gw(tmp_path)
+    try:
+        gw._pppoe_restart = lambda: {"restarted": True, "state": "active",
+                                     "detail": "dialed"}
+        monkeypatch.setattr(
+            run_mod, "detect_ppp",
+            lambda name="ppp0": {"state": "up", "local": "41.4.4.4", "peer": ""})
+        from quota.engine import EngineSnapshot
+        gw.holder.swap(EngineSnapshot(wan_status={
+            "topology": "wan", "configured": "wan", "ppp0": "up",
+            "renew_enabled": True, "renew_minutes": 30, "renew_last": "",
+            "ip_reputation": {"enabled": False, "stored": 0, "max_attempts": 6,
+                              "attempts": 0, "last_ip": "", "fresh": False,
+                              "searching": False, "gave_up": False}}))
+        loop.run_until_complete(gw._renew_wan_ip())
+
+        stored = loop.run_until_complete(
+            gw.database.get_setting("wan_ip_renew_last", ""))
+        assert stored, "the renewal time is still persisted"
+        assert gw.holder.get().wan_status["renew_last"] == stored, \
+            "the card must show the new time without waiting for the tick"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()

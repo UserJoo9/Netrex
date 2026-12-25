@@ -790,3 +790,21 @@ def test_vpn_list_never_claims_empty_before_the_server_answered():
     assert c["ok"] is True and c["n"] == 1 and c["err"]
     page = (UI / "js" / "pages" / "vpn.js").read_text(encoding="utf-8")
     assert "vpn.nodesOk" in page and "vpn.routingOk" in page
+
+
+def test_quota_form_reseeds_when_the_unit_changes():
+    """A unit switch converts every stored quota number, so the editable total
+    must be re-seeded from the fresh payload.
+
+    REGRESSION: the form seeded its draft once and only re-seeded after a save.
+    Switching GiB -> GB left the field showing the OLD number, so the next Save
+    wrote 250 GB where the box held 250 GiB — a silent ~7% shrink. The rule
+    itself is covered by web/js/core/quotaDraft.test.mjs; this guards the call
+    site, which is the part a page edit can silently drop.
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    src = root.joinpath("web/js/pages/quota.js").read_text(encoding="utf-8")
+    assert "draftForUnit(draft, draftUnit, b)" in src
+    assert "if (!draft) draft =" not in src, \
+        "a one-shot seed keeps the pre-switch number in the form"

@@ -4004,3 +4004,79 @@ def test_wan_renew_save_is_visible_immediately(tmp_path):
         live = c.get("/api/wan").json()
         assert live["renew_enabled"] is False and live["renew_minutes"] == 30
     _get_loop().run_until_complete(database.close())
+
+
+def test_wan_apply_is_visible_immediately(tmp_path):
+    """The mode switch must not snap back after a successful apply.
+
+    REGRESSION (0.6.7 class): POST /api/wan wrote the preference and returned
+    the new ``configured`` value, but the WAN tab reads the mode from the
+    maintenance snapshot, which is rebuilt only every 15 s. The page reloads
+    /api/wan right after the apply, so it read the PRE-apply snapshot and the
+    switch flipped back to the old mode until the next tick.
+    """
+    database = _db.Database(tmp_path / "wan-apply.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    holder.swap(EngineSnapshot(wan_status={
+        "topology": "lan", "configured": "lan", "source": "config",
+        "pending": None, "ppp0": "n/a", "ppp_ip": "", "ppp_peer": "",
+    }))
+    app = create_app(database, service, holder)
+    with TestClient(app) as c:
+        _login_wan(c)   # the WAN gate refuses a factory-default password
+        r = c.post("/api/wan", json={"topology": "wan"})
+        assert r.status_code == 200, r.text
+        assert r.json()["configured"] == "wan"
+
+        live = c.get("/api/wan").json()
+        assert live["configured"] == "wan", "the switch must stay on after applying"
+        assert live["pending"] == "wan"
+        assert live["source"] == "dashboard"
+        # the WS-pushed copy of the same status agrees
+        assert c.get("/api/dashboard").json()["wan"]["configured"] == "wan"
+        # the effective mode is still the old one: it changes on the restart
+        assert live["topology"] == "lan"
+
+        # and going back to LAN is visible just the same
+        assert c.post("/api/wan", json={"topology": "lan"}).status_code == 200
+        assert c.get("/api/wan").json()["configured"] == "lan"
+    _get_loop().run_until_complete(database.close())
+
+
+def test_adopted_rogue_leaves_the_live_list(tmp_path):
+    """Adopting an unmanaged host must remove it from the list at once.
+
+    REGRESSION: the list is rebuilt by the 60 s LAN scan and re-published from
+    the gateway cache on every 15 s tick, so a just-adopted host stayed on the
+    People card with its "Manage" button — and that second click answered 409
+    "this device is already managed" right after the first click had worked.
+    """
+    database = _db.Database(tmp_path / "rogue.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    rogue = RogueHost(ip="192.168.1.77", mac="de:ad:be:ef:00:01", vendor="X")
+    holder.swap(EngineSnapshot(
+        rogue=[rogue],
+        wan_status={"topology": "lan", "configured": "lan", "source": "config"}))
+    forgotten = []
+    app = create_app(database, service, holder,
+                     rogue_forget=forgotten.append)
+    with TestClient(app) as c:
+        _login(c)
+        before = c.get("/api/dashboard").json()["rogue"]
+        assert [r["mac"] for r in before] == ["de:ad:be:ef:00:01"]
+
+        r = c.post("/api/rogue/adopt",
+                   json={"mac": "de:ad:be:ef:00:01", "ip": "192.168.1.77",
+                         "name": "adopted"})
+        assert r.status_code == 201, r.text
+
+        assert c.get("/api/dashboard").json()["rogue"] == [], \
+            "the adopted host must not stay listed as unmanaged"
+        assert "de:ad:be:ef:00:01" in [d["mac"] for d in c.get("/api/devices").json()]
+        assert forgotten == ["de:ad:be:ef:00:01"], \
+            "the scan cache must be cleared too, or the next tick puts it back"
+    _get_loop().run_until_complete(database.close())
