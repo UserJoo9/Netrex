@@ -6,6 +6,14 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [0.7.1] — 2026-12-26
+
+### Fixed
+- **The buttons that used to fail with "Failed to fetch" now finish and show the real result.** Renewing the IP, installing an update, switching between WAN and LAN, testing the line, connecting a VPN, repairing the LAN binding, connecting Tailscale and probing IPv6 each ran their whole work inside one web request — installing an update could sit there for ten minutes. The phone's browser gave up long before that, so the page showed the browser's own error while the work carried on unseen (a renewal usually finished fine and you never knew). Every one of them now starts immediately, keeps working in the background, and the page follows it to the real result.
+- **Plain messages instead of the browser's wording.** A lost connection now says "Cannot reach the router — check you are on its network and try again", and a slow answer says the action may still have gone through and to check the page. Both are in Arabic and English.
+- **Restart, power off, factory reset and turning on HTTPS no longer report a failure.** The box stops answering as it goes down, which is the expected result, not an error.
+- **A double tap can no longer start the same action twice** — two dials, two installs — and if the gateway restarts while an action is running, the page says the outcome is unknown instead of showing nothing.
+
 ## [0.7.0] — 2026-12-25
 
 ### Added
