@@ -2903,12 +2903,16 @@ def test_updates_round_trip(tmp_path, signed_release):
             signed_release["SHA256SUMS.sig"] = signature
             r = c.post("/api/updates/install")
             assert r.status_code == 200, r.text
-            assert r.json()["ok"] is True
+            body = r.json()
+            # The install is STARTED detached (the package restarts this
+            # service), so the endpoint reports "installing" and the outcome is
+            # settled by the reconcile after the restart — see test_updater.py.
+            assert body["ok"] is True and body["installing"] is True
             assert installed and installed[0][0] == "systemd-run"
             st = c.get("/api/updates").json()
-            assert st["available"] is False  # latest cleared after install
-            assert st["last_install"]
-            assert st["last_attempt"]["result"] == "success"
+            assert st["installing"] is True
+            assert st["install_pending"]["version"] == "0.3.1"
+            assert st["available"] is True   # not "installed" until it is
     finally:
         _get_loop().run_until_complete(database.close())
 
