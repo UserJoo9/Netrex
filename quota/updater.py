@@ -137,6 +137,12 @@ def guard_snapshot(script: str = INSTALLED_GUARD, timeout: float = 240.0) -> boo
         return False
 
 
+#: the transient unit the package install runs in (see _run_install_command)
+INSTALL_UNIT = "quota-update-install"
+#: returned by the install command when the package was started DETACHED
+DETACHED = "__detached__"
+
+
 class UpdateVerificationError(ValueError):
     """The release could not be authenticated."""
 
@@ -557,6 +563,7 @@ class Updater:
 
     async def state(self) -> dict[str, Any]:
         """The Admin-tab / snapshot view of the updater (never raises)."""
+        await self.reconcile_install()
         s = await self._get_state()
         current = self.current_version
         latest = s.get("latest_version", "")
@@ -577,7 +584,12 @@ class Updater:
             "error": "" if not enabled else s.get("error", ""),
             "changelog": s.get("changelog", []) if available else [],
             "checking": self._checking,
-            "installing": self._installing or self._install_scheduled,
+            "installing": bool(self._installing or self._install_scheduled
+                               or s.get("install_pending")),
+            #: the version a detached install is working on (empty otherwise)
+            "install_pending": (s.get("install_pending") or {}
+                                if isinstance(s.get("install_pending"), dict)
+                                else {}),
             "last_install": s.get("last_install", ""),
             # the last install attempt (auto or manual): when, which version,
             # success/failure, and the sanitized reason — so a box that
@@ -730,6 +742,95 @@ class Updater:
         finally:
             self._checking = False
 
+    # --- detached install bookkeeping ---------------------------------------
+    async def _set_pending_install(self, version: str) -> None:
+        """Remember which version is installing, before it starts, so the box
+        can report the outcome after the restart it causes."""
+        try:
+            s = await self._get_state()
+            s["install_pending"] = {"version": version, "unit": INSTALL_UNIT,
+                                    "at": _now_iso()}
+            await self.database.set_setting("updates_state", json.dumps(s))
+        except Exception:  # noqa: BLE001 — never block the install itself
+            log.exception("could not persist the pending install marker")
+
+    async def _clear_pending_install(self, updates: dict[str, Any] | None = None) -> None:
+        try:
+            s = await self._get_state()
+            if s.pop("install_pending", None) is not None or updates:
+                if updates:
+                    s.update(updates)
+                await self.database.set_setting("updates_state", json.dumps(s))
+        except Exception:  # noqa: BLE001
+            log.exception("could not clear the pending install marker")
+
+    def _install_unit_state(self) -> dict[str, str]:
+        """The transient install unit's own state (empty when unreadable)."""
+        try:
+            rc, out = self._run_command(
+                ["systemctl", "show", f"--unit={INSTALL_UNIT}", "--no-pager",
+                 "--property=LoadState,ActiveState,Result,ExecMainStatus"],
+                timeout=15.0)
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if rc != 0:
+            return {}
+        fields: dict[str, str] = {}
+        for line in (out or "").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() and value.strip():
+                fields[key.strip()] = value.strip()
+        return fields
+
+    async def reconcile_install(self) -> None:
+        """Settle an install that was started detached, after the restart.
+
+        Called from :meth:`state` (so the Updates tab resolves it on the first
+        load after the box comes back) and safe to call repeatedly: with no
+        marker it costs nothing. The running version is the ground truth — the
+        guard may restart the box before the unit reports — so a box already on
+        the target version counts as installed.
+        """
+        try:
+            s = await self._get_state()
+            pending = s.get("install_pending")
+            if not isinstance(pending, dict) or not pending.get("version"):
+                return
+            version = str(pending["version"])
+            info = await asyncio.to_thread(self._install_unit_state)
+            if not info.get("ActiveState"):
+                # No readable unit (no systemd, or systemctl failed): we know
+                # nothing, so keep the marker and try again on the next load.
+                return
+            active = info.get("ActiveState", "")
+            if active in ("active", "activating", "reloading", "deactivating"):
+                return                      # still installing: keep the marker
+            result = info.get("Result", "")
+            status = info.get("ExecMainStatus", "")
+            running = self.current_version
+            installed = bool(parse_version(running)) and \
+                parse_version(running) >= parse_version(version)
+            if installed:
+                await self._clear_pending_install({"last_install": _now_iso(),
+                                                   "latest_version": ""})
+                await self._record_attempt(version, "success", "", "manual")
+                try:
+                    await self.database.add_event(
+                        f"Update v{version} installed — now running {running}",
+                        "info")
+                except Exception:  # noqa: BLE001
+                    log.exception("could not log the installed update")
+                log.info("update %s installed (now %s)", version, running)
+                return
+            reason = _sanitize_reason(
+                f"install unit {result or 'gone'} (exit {status or '?'})"
+                f" — check journalctl -u {INSTALL_UNIT}")
+            await self._clear_pending_install()
+            await self._record_attempt(version, "failure", reason, "manual")
+            await self._attempt_event(version, reason)
+        except Exception:  # noqa: BLE001 — the card must never break on this
+            log.exception("could not reconcile the pending install")
+
     async def install_latest(self, trigger: str = "manual",
                              force: bool = False) -> dict[str, Any]:
         """Download, authenticate, and install the latest release package.
@@ -777,6 +878,19 @@ class Updater:
                     log.exception("pre-update snapshot failed")
                 ok, out = await asyncio.to_thread(
                     self._install_verified, release, latest, self.install_kind)
+                if ok and (out or "").strip() == DETACHED:
+                    # Started, not finished: the package restarts this service
+                    # as part of installing, so the outcome is reported by
+                    # reconcile_install() on the next load, never from here.
+                    await self._set_pending_install(latest)
+                    try:
+                        await self.database.add_event(
+                            f"Update to v{latest} is installing — the gateway "
+                            "restarts when it finishes", "info")
+                    except Exception:  # noqa: BLE001
+                        log.exception("could not log the started update")
+                    return {"ok": True, "started": True, "installing": True,
+                            "version": latest}
                 if not ok:
                     log.error("update install failed: %s",
                               _sanitize_reason((out or "")[-2000:], 2000))
@@ -915,7 +1029,10 @@ class Updater:
         if actual.hexdigest() != expected:
             raise UpdateVerificationError("Downloaded package failed SHA-256 verification")
         ok, out = self._install_package(kind, str(package))
-        if ok:
+        # A detached install has only STARTED: apt/dpkg still have to read this
+        # file after we return (and after this service is restarted), so the
+        # staging directory stays until the next attempt purges it.
+        if ok and (out or "").strip() != DETACHED:
             _purge_stage_dirs()
         return ok, out
 
@@ -949,14 +1066,26 @@ class Updater:
         return self._run_install_command(cmd, env)
 
     def _run_install_command(self, cmd: list[str], env: list[str]) -> tuple[bool, str]:
-        argv = ["systemd-run", "--unit=quota-update-install", "--collect",
-                "--quiet", "--wait", "--property=Type=oneshot", *env, *cmd]
+        """Start the package install in a transient unit and return at once.
+
+        ``--no-block`` is the point of this function. The package's own
+        post-install script stops this service, and systemd's default
+        ``KillMode=control-group`` then SIGTERMs every process in our cgroup —
+        including the ``systemd-run --wait`` client that used to sit here. That
+        client died with signal 15 while apt was still unpacking, so the panel
+        reported "the installer was interrupted (signal 15)" for an install
+        that was actually running (and usually finished). Starting the unit
+        detached takes our process out of the kill path entirely; the outcome
+        is settled after the restart by :meth:`reconcile_install`.
+        """
+        argv = ["systemd-run", f"--unit={INSTALL_UNIT}", "--collect",
+                "--quiet", "--no-block", "--property=Type=oneshot", *env, *cmd]
         try:
-            rc, out = self._run_command(argv, timeout=600.0)
+            rc, out = self._run_command(argv, timeout=60.0)
         except (OSError, subprocess.SubprocessError):
             rc, out = 1, "systemd-run unavailable"
         if rc == 0:
-            return True, out
+            return True, DETACHED
         if rc < 0 or rc in (130, 143):
             # The client was killed (the package's prerm stopped this service)
             # while the installer unit may still be running: not a result.

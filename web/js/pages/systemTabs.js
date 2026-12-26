@@ -149,7 +149,10 @@ export function updatesTab(ctx) {
   if (u.missing) return h("div", { class: "empty" }, h("b", {}, t("upd.unavail")));
   const off = !u.enabled;
   const run = (key, fn, ok) => async () => { if (upd.busy) return; upd.busy = key; ctx.touch(); try { const r = await fn(); if (r && typeof r === "object" && "current_version" in r) { upd.u = r; upd.at = Date.now(); } if (r && typeof r === "object" && r.ok === false) { const k = "upd.err." + r.reason; throw new Error(t(k) !== k ? t(k) : (r.reason || "install failed")); }; if (ok) toast(ok); } catch (e) { fail(e); } finally { upd.busy = ""; await loadUpd(ctx, true); } };
-  const status = off ? t("upd.st.off") : u.checking ? t("upd.st.checking") : u.error ? (/timeout|timed ?out/i.test(u.error) ? t("upd.st.timeout") : t("upd.st.error")) : u.available ? t("upd.st.available") : u.latest_version ? t("upd.st.latest") : "—";
+  // An install handed off to the box (detached, the package restarts this
+  // service) reports "installing vX" until the reconcile after the restart.
+  const pendingV = (u.install_pending && u.install_pending.version) || "";
+  const status = off ? t("upd.st.off") : u.installing ? (pendingV ? `${t("upd.installing")} v${pendingV}` : t("upd.installing")) : u.checking ? t("upd.st.checking") : u.error ? (/timeout|timed ?out/i.test(u.error) ? t("upd.st.timeout") : t("upd.st.error")) : u.available ? t("upd.st.available") : u.latest_version ? t("upd.st.latest") : "—";
   const details = () => openDialog({ title: t("upd.details"), sub: `v${u.current_version} → v${u.latest_version}`, submitLabel: t("common.close"), infoOnly: true,
     content: (u.changelog || []).length ? (u.changelog || []).map((c) => h("div", { class: "field" }, h("b", {}, c.title), h("div", { class: "cl-body" }, ...mdLite(c.body)))) : [h("div", { class: "empty" }, t("upd.nolog"))], onSubmit: async () => true });
   const confirmInstall = () => openDialog({ title: `${t("upd.install")} v${u.latest_version}`, sub: t("upd.pre.title"), submitLabel: `${t("upd.install")} v${u.latest_version}`,

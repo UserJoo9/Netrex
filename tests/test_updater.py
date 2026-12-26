@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -217,7 +218,7 @@ def test_auto_install_fires_after_check(signed_release):
 
         async def add_event(self, message, level="info", when=None):
             await super().add_event(message, level, when)
-            if message == "Update v0.3.1 installed — gateway restarting":
+            if message.startswith("Update to v0.3.1 is installing"):
                 self.done.set()
 
     db = InstallDb()
@@ -232,8 +233,10 @@ def test_auto_install_fires_after_check(signed_release):
     st = run(check_and_wait())
 
     assert len(installed) == 1
-    assert st["available"] is False
-    assert st["last_install"]
+    # The install is handed off (the package restarts this service), so the
+    # card reports "installing" until the reconcile after the restart.
+    assert st["installing"] is True
+    assert st["install_pending"]["version"] == "0.3.1"
 
 
 def test_install_requires_available_update():
@@ -497,6 +500,8 @@ def _test_release_updater(assets, db=None, kind="deb"):
         Path(dest).write_bytes(assets[url.rsplit("/", 1)[-1]])
 
     def install(argv, timeout=15):
+        if argv[0] == "systemctl":      # unit state: unknown in these tests
+            return 1, ""
         assert argv[0] == "systemd-run"
         assert Path(argv[-1]).is_file()
         installations.append(Path(argv[-1]))
@@ -547,16 +552,24 @@ def test_unverified_update_never_reaches_installer(signed_release, damage, monke
     assert not run(up.state())["last_install"]
 
 
-def test_valid_signed_package_reaches_installer_and_temp_files_are_removed(signed_release):
+def test_valid_signed_package_reaches_the_installer_detached(signed_release):
+    """The verified package reaches the installer and the staged file is KEPT.
+
+    A detached install has only started when we return: apt/dpkg still read
+    that file afterwards, and the package restarts this service in between.
+    Deleting it here is what made dpkg fail with "failed to read archive"; the
+    next attempt purges stale staging directories instead.
+    """
     up, installations = _test_release_updater(signed_release)
     run(up.check_now())
 
     result = run(up.install_latest())
 
-    assert result == {"ok": True, "version": "0.3.1"}
+    assert result == {"ok": True, "started": True, "installing": True,
+                      "version": "0.3.1"}
     assert [path.name for path in installations] == ["netrex_0.3.1_all.deb"]
-    assert not installations[0].parent.exists()
-    assert run(up.state())["last_install"]
+    assert installations[0].parent.exists()          # kept for dpkg
+    assert run(up.state())["install_pending"]["version"] == "0.3.1"
 
 
 def test_release_script_signs_all_four_packages(tmp_path, release_signer):
@@ -854,3 +867,124 @@ def test_malformed_last_attempt_normalizes_on_read(tmp_path):
     attempt = run(Updater(db, current_version="0.2.0").state())["last_attempt"]
     assert attempt["trigger"] == ""
     assert "https://" not in attempt["reason"]
+
+
+# -- detached install + post-restart reconciliation ---------------------------
+#
+# Reported on 0.7.0: the in-app update said "Install failed: the installer was
+# interrupted (signal 15) while it was running". The package's own post-install
+# stops this service; systemd's default KillMode=control-group SIGTERMs every
+# process in the cgroup, which included the ``systemd-run --wait`` client — the
+# install kept running in its transient unit while the panel reported a failure.
+
+def _pending(version="0.7.2"):
+    return json.dumps({"install_pending": {"version": version,
+                                           "unit": updater.INSTALL_UNIT,
+                                           "at": "2026-12-26T10:00:00+00:00"}})
+
+
+def test_install_is_started_detached_never_waited():
+    """--wait put our own client in the kill path. The unit must be started
+    with --no-block so nothing of ours is alive to be killed."""
+    calls = []
+    up = Updater("x", run_command=lambda argv, timeout=15: calls.append(argv) or (0, ""))
+    ok, out = up._install_deb("/tmp/q.deb")
+    assert ok is True
+    assert out == updater.DETACHED
+    argv = calls[0]
+    assert argv[0] == "systemd-run"
+    assert "--no-block" in argv
+    assert "--wait" not in argv
+    assert f"--unit={updater.INSTALL_UNIT}" in argv
+
+
+def test_install_latest_marks_pending_and_reports_installing():
+    db = FakeDb()
+    up = Updater(db, current_version="0.7.1", snapshot=lambda: True,
+                 guard_root=Path("/nonexistent-guard-root"))
+
+    async def _state():
+        return {"available": True, "latest_version": "0.7.2"}
+
+    async def _release():
+        return {"tag_name": "v0.7.2"}
+
+    up.state = _state
+    up._fetch_release = _release
+    up._install_verified = lambda *a, **k: (True, updater.DETACHED)
+    res = run(up.install_latest())
+    assert res == {"ok": True, "started": True, "installing": True,
+                   "version": "0.7.2"}
+    pending = json.loads(db.settings["updates_state"])["install_pending"]
+    assert pending["version"] == "0.7.2"
+    assert pending["unit"] == updater.INSTALL_UNIT
+    assert any("installing" in e for e in db.events)
+
+
+def _reconcile(db, unit_output, current_version):
+    up = Updater(db, current_version=current_version,
+                 run_command=lambda argv, timeout=15: (0, unit_output))
+    run(up.reconcile_install())
+    return up
+
+
+def test_reconcile_reports_installed_after_the_restart():
+    """The unit is gone and the box runs the target version: installed."""
+    db = FakeDb()
+    db.settings["updates_state"] = _pending()
+    _reconcile(db, "LoadState=not-found\nActiveState=inactive\n", "0.7.2")
+    s = json.loads(db.settings["updates_state"])
+    assert "install_pending" not in s
+    assert s["last_attempt"]["result"] == "success"
+    assert any("0.7.2" in e and "installed" in e for e in db.events)
+
+
+def test_reconcile_reports_a_failed_unit_with_its_journal_hint():
+    db = FakeDb()
+    db.settings["updates_state"] = _pending()
+    _reconcile(db,
+               "LoadState=loaded\nActiveState=failed\nResult=exit-code\n"
+               "ExecMainStatus=100\n", "0.7.1")
+    s = json.loads(db.settings["updates_state"])
+    assert "install_pending" not in s
+    attempt = s["last_attempt"]
+    assert attempt["result"] == "failure"
+    assert "journalctl -u quota-update-install" in attempt["reason"]
+    assert "100" in attempt["reason"]
+    assert any("could not be installed" in e for e in db.events)
+
+
+def test_reconcile_keeps_the_marker_while_the_unit_runs():
+    db = FakeDb()
+    db.settings["updates_state"] = _pending()
+    _reconcile(db, "LoadState=loaded\nActiveState=activating\n", "0.7.1")
+    s = json.loads(db.settings["updates_state"])
+    assert s["install_pending"]["version"] == "0.7.2"
+    assert not any("installed" in e for e in db.events)
+
+
+def test_state_shows_the_pending_install_and_does_not_break_on_it():
+    db = FakeDb()
+    db.settings["updates_state"] = _pending()
+    up = Updater(db, current_version="0.7.1",
+                 run_command=lambda argv, timeout=15:
+                     (0, "LoadState=loaded\nActiveState=activating\n"),
+                 fetch_json=lambda *a, **k: {})
+    st = run(up.state())
+    assert st["installing"] is True
+    assert st["install_pending"]["version"] == "0.7.2"
+
+
+def test_state_survives_an_unreadable_unit():
+    """No systemd, no systemctl: the card must still render."""
+    db = FakeDb()
+    db.settings["updates_state"] = _pending()
+
+    def boom(*a, **k):
+        raise OSError("systemctl missing")
+
+    up = Updater(db, current_version="0.7.1", run_command=boom,
+                 fetch_json=lambda *a, **k: {})
+    st = run(up.state())
+    assert st["install_pending"]["version"] == "0.7.2"
+    assert st["installing"] is True
