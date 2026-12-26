@@ -1,0 +1,139 @@
+import { h } from "../core/dom.js";
+import { t, num, iso } from "../core/i18n.js";
+import { api } from "../core/api.js";
+import { runJob } from "../core/jobs.js";
+import { chip, sw } from "../components/ui.js";
+import { toast } from "../components/toast.js";
+import wanCard from "./internetWan.js";
+
+const x = { v6: null, ts: null, loading: false, at: 0, failAt: 0 };
+let armedOut = false, busy = false;
+
+const tsTtl = () => (x.ts && ["installing", "needs_login", "starting"].includes(x.ts.state) ? 3000 : 30000);
+
+async function load(ctx, force) {
+  if (x.loading || (!force && x.v6 && Date.now() - x.at < tsTtl())) return;
+  x.loading = true;
+  try {
+    const [v6, ts] = await Promise.all([api.get("/api/network/ipv6/status"), api.get("/api/tailscale")]);
+    x.v6 = v6; x.ts = ts; x.at = Date.now();
+  } catch { x.failAt = Date.now(); } finally { x.loading = false; ctx.touch(); }
+}
+const kv = (rows) => h("div", { class: "kv" }, rows.filter(Boolean).map(([k, v, mono]) => h("div", {}, h("span", { class: "k" }, k), h("span", { class: "v" + (mono ? " mono" : "") }, v))));
+
+
+const TS_CHIP = { connected: "ok", needs_login: "warn", starting: "warn", installing: "warn", error: "danger" };
+const tsLink = (href, label) => h("a", { class: "btn primary sm", href, target: "_blank", rel: "noopener noreferrer" }, label);
+async function copyText(text) { try { await navigator.clipboard.writeText(text); toast(t("i.ts.copied")); } catch { toast(text); } }
+
+function tailscaleCard(ts, run, ctx) {
+  const head = (st) => h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("i.ts")), h("span", { class: "sub" }, t("i.ts.d"))),
+    st ? chip(TS_CHIP[st] || "", t("i.ts.st." + st)) : null);
+  if (!ts) return h("section", { class: "card c6" }, head(null), h("div", { class: "skeleton", style: { height: "140px" } }));
+  // runJob returns the finished payload whether the server answered inline or
+  // handed the work to a job (Tailscale connect waits on its daemon).
+  const st = ts.state, call = (path, body, ok) => run(async () => { x.ts = await runJob(path, body); }, ok);
+  const out = async (ev) => {
+    if (!armedOut) { armedOut = true; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { armedOut = false; }, 4000); return; }
+    armedOut = false; await call("/api/tailscale/disconnect", { logout: true })();
+  };
+  let body;
+  if (st === "not_installed") {
+    body = [h("p", { class: "sub" }, t("i.ts.install.d")),
+      ts.message ? h("div", { class: "banner warn", role: "alert" }, t("i.ts.fail")) : null,
+      h("div", { class: "fa" }, h("button", { type: "button", class: "btn primary sm", onclick: call("/api/tailscale/install") }, t(ts.message ? "i.ts.retry" : "i.ts.install"))),
+      ts.message ? h("details", {}, h("summary", { class: "sub" }, t("i.ts.details")),
+        h("p", { class: "sub" }, t("i.ts.install.manual")),
+        h("code", { class: "mono", style: { "word-break": "break-all" } }, ts.install_command || ""),
+        h("pre", { class: "logs", style: { "max-height": "140px" } }, [ts.message, ...(ts.install_log || [])].join("\n"))) : null];
+  } else if (st === "installing") {
+    const n = Math.min(ts.install_step || 0, 4);
+    body = [h("p", { class: "sub" }, t("i.ts.installing")),
+      h("div", { class: "bar", role: "progressbar", "aria-valuemin": 0, "aria-valuemax": 4, "aria-valuenow": n }, h("i", { style: { width: Math.max(8, n * 25) + "%" } })),
+      h("ul", { class: "ts-steps", style: { "list-style": "none", margin: 0, padding: 0, display: "flex", "flex-direction": "column", gap: "6px", "font-size": "13px" } },
+        [1, 2, 3, 4].map((i) => h("li", { style: { color: i <= n ? "var(--text)" : "var(--text-2)" } }, (i <= n ? "✓ " : i === n + 1 ? "… " : "· ") + t("i.ts.step." + i))))];
+  } else if (st === "needs_login") {
+    body = ts.auth_url
+      ? [h("div", { class: "banner info", role: "status" }, h("b", {}, t("i.ts.login")), " ", t("i.ts.login.d")), h("div", { class: "fa" }, tsLink(ts.auth_url, t("i.ts.login.btn")))]
+      : [h("p", { class: "sub" }, t("i.ts.wait")), h("div", { class: "fa" }, h("button", { type: "button", class: "btn primary sm", onclick: call("/api/tailscale/connect") }, t("i.ts.connect")))];
+  } else if (st === "connected") {
+    body = [kv([[t("i.ts.addr"), ts.url || ts.ip, true], ts.url_name ? [t("i.ts.name"), ts.url_name, true] : null, [t("i.ts.version"), ts.version || "–", true], [t("i.ts.peers"), num(ts.peers || 0, 0)]]),
+      h("p", { class: "sub" }, t("i.ts.how")),
+      (ts.peer_list && ts.peer_list.length)
+        ? h("div", { class: "kv" }, ts.peer_list.map((p) => h("div", {}, h("span", { class: "k" }, (p.name || "?") + (p.os ? " · " + p.os : "")),
+            h("span", { class: "v" }, p.online ? t("i.ts.peer.on") + (p.path ? " · " + t("i.ts.peer." + p.path) : "") : t("i.ts.peer.off")))))
+        : h("div", { class: "banner info", role: "status" }, t("i.ts.nodev")),
+      (ts.peer_list && ts.peer_list.length && !ts.peers_online) ? h("div", { class: "banner warn", role: "status" }, t("i.ts.noonline")) : null,
+      (ts.health && ts.health.length) ? h("details", {}, h("summary", { class: "sub" }, t("i.ts.details")), h("pre", { class: "logs", style: { "max-height": "120px" } }, ts.health.join("\n"))) : null,
+      ts.wan_exposed ? h("div", { class: "banner warn", role: "status" }, t("i.ts.fw.on"), " ", h("a", { href: "#/security" }, t("i.ts.fw.link"))) : null,
+      h("div", { class: "fa" },
+        h("button", { type: "button", class: "btn primary sm", onclick: () => copyText(ts.url || ts.ip) }, t("i.ts.copy")),
+        h("button", { type: "button", class: "btn ghost sm", onclick: call("/api/tailscale/disconnect", { logout: false }, t("i.ts.off")) }, t("i.ts.disconnect")),
+        h("button", { type: "button", class: "btn danger sm", onclick: out }, t("i.ts.logout")))];
+  } else if (st === "starting") {
+    body = [h("p", { class: "sub" }, t("i.ts.starting"))];
+  } else {
+    body = [h("p", { class: "sub" }, st === "daemon_down" ? t("i.ts.down") : t("i.ts.stopped")),
+      ts.message ? h("div", { class: "banner warn", role: "alert" }, ts.message) : null,
+      h("div", { class: "fa" }, h("button", { type: "button", class: "btn primary sm", onclick: call("/api/tailscale/connect") }, t("i.ts.connect")))];
+  }
+  return h("section", { class: "card c6" }, head(st), h("div", { style: { display: "flex", "flex-direction": "column", gap: "12px" } }, body.filter(Boolean)));
+}
+
+export default function internet(ctx) {
+  const d = ctx.dashboard;
+  if (!d) return h("div", { class: "page" }, h("div", { class: "skeleton", style: { height: "260px" } }));
+  if (Date.now() - x.failAt > 10000 && (!x.v6 || Date.now() - x.at > tsTtl())) load(ctx);
+  const run = (fn, ok) => async () => {
+    if (busy) return; busy = true;
+    try { await fn(); if (ok) toast(ok); await ctx.refresh(); await load(ctx, true); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } finally { busy = false; ctx.touch(); }
+  };
+  const v6 = x.v6;
+  // P0-4 (b): the VPN share is IPv4-only — the v6 card says so while the
+  // share switch is on. The dashboard snapshot carries the switch state
+  // (same payload the Network page reads as d.vpn_share).
+  const shareOn = !!(d.vpn_share && d.vpn_share.enabled);
+  const probe = run(async () => { await runJob("/api/network/ipv6/probe"); }, t("i.v6.probed"));
+  const ts = x.ts;
+  // ipv6_mode: dual_stack (ISP IPv6 works) | local_only (ULA on, IPv4-only
+  // line — the designed state, shown neutrally) | wan_unreachable (a global
+  // address exists but external IPv6 is dead — a real fault, shown as warn)
+  // | off (admin turned the local broadcast off) | checking.
+  const v6Mode = v6 ? (v6.ipv6_mode || (v6.wan_ipv6_active ? "dual_stack" : "checking")) : "";
+  const v6Chip = !v6 ? null
+    : v6Mode === "dual_stack" ? chip("ok", t("i.v6.active"))
+    : v6Mode === "local_only" ? chip("", t("i.v6.localonly"))
+    : v6Mode === "wan_unreachable" ? chip("warn", t("i.v6.broken"))
+    : v6Mode === "off" ? chip("", t("i.v6.off"))
+    : chip("", t("i.v6.inactive"));
+  const toggleV6 = run(async () => {
+    x.v6 = await api.post("/api/network/ipv6/toggle", { enabled: !v6.lan_ipv6_enabled });
+  }, v6 && v6.lan_ipv6_enabled ? t("i.v6.toggled.off") : t("i.v6.toggled.on"));
+
+  return h("div", { class: "page" }, h("div", { class: "grid" },
+    wanCard(ctx),
+    h("section", { class: "card c6" },
+      h("header", { class: "card-h" }, h("h3", {}, t("i.v6")), v6 ? h("div", { style: { display: "flex", gap: "8px", "flex-wrap": "wrap" } }, v6Chip, shareOn && v6Mode !== "off" ? chip("warn", t("i.v6.notunneled")) : null) : null),
+      v6 ? [h("div", { class: "row-sw", style: { margin: "10px 0" } },
+          h("div", {}, h("b", {}, t("i.v6.local.on")), h("span", {}, t("i.v6.local.d"))),
+          sw(!!v6.lan_ipv6_enabled, t("i.v6.local.on"), toggleV6)),
+        v6Mode === "local_only" ? h("p", { class: "sub" }, t("i.v6.localonly.d")) : null,
+        v6Mode === "off" ? h("p", { class: "sub" }, t("i.v6.off.d")) : null,
+        v6Mode === "off" ? null : kv([[t("i.v6.prefix"), v6.lan_prefix || "–", true], [t("i.v6.gw"), v6.lan_gateway || "–", true], [t("i.v6.mode"), v6.lan_mode || "–"], [t("i.v6.addr"), v6.wan_ipv6_address ? iso(v6.wan_ipv6_address) : "–", true],
+        [t("i.v6.direct"), num(v6.direct_devices || 0, 0)], [t("i.v6.last"), v6.last_probe_time ? new Date(v6.last_probe_time * 1000).toLocaleString("en-GB") : t("i.v6.never")]]),
+        v6Mode !== "off" && v6Mode !== "local_only" && v6.last_probe_details ? h("p", { class: "sub", style: { "margin-top": "10px" } }, probeDetail(v6.last_probe_details)) : null,
+        v6Mode === "off" ? null : h("div", { class: "fa", style: { "margin-top": "14px" } }, h("button", { type: "button", class: "btn ghost sm", onclick: probe }, t("i.v6.probe")))]
+        : h("div", { class: "skeleton", style: { height: "140px" } })),
+    tailscaleCard(ts, run, ctx)));
+}
+
+// The probe result text comes from the backend in English; show it in the UI language.
+function probeDetail(text) {
+  const s = String(text);
+  if (/^All IPv6 external probe targets unreachable$/.test(s)) return t("i.v6.det.none");
+  let m = /^TCP connect succeeded to (.+)$/.exec(s);
+  if (m) return t("i.v6.det.tcp").replace("{t}", m[1]);
+  m = /^ping -6 succeeded to (.+)$/.exec(s);
+  if (m) return t("i.v6.det.ping").replace("{t}", m[1]);
+  return s;
+}

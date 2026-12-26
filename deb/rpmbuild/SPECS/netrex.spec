@@ -1,0 +1,98 @@
+# RPM spec for Netrex (Fedora / RHEL family). 0.7.1 and deb/stage
+# are substituted by the release workflow; the payload is the same staged tree
+# the .deb ships (/opt/quota-manager).
+# The payload ships the bundled sing-box binary; the .deb is "all" the same way.
+%global _binaries_in_noarch_packages_terminate_build 0
+%global debug_package %{nil}
+%global __strip /bin/true
+
+Name:           netrex
+Version:        0.7.1
+Release:        1
+Summary:        Fair-split metered-internet quota gateway
+License:        Apache-2.0
+URL:            https://github.com/UserJoo9/Netrex
+BuildArch:      noarch
+Obsoletes:      quota-manager < 0.6.0
+AutoReqProv:    no
+Requires:       python3 >= 3.10
+Requires:       python3-pip
+Requires:       dnsmasq
+Requires:       nftables
+Requires:       iproute
+Requires:       kmod
+Requires:       ppp
+Requires:       ca-certificates
+Suggests:       miniupnpd
+Suggests:       miniupnpc
+Requires:       /usr/bin/gpgv
+
+%description
+Split a metered internet bundle fairly across users and devices. The package
+configures the network stack (dnsmasq + nftables + tc), installs the Python
+runtime into /opt/quota-manager and runs the gateway as a systemd service.
+
+%prep
+
+%build
+
+%install
+mkdir -p %{buildroot}/opt
+cp -a deb/stage/opt/quota-manager %{buildroot}/opt/quota-manager
+
+%files
+%defattr(-,root,root,-)
+/opt/quota-manager
+%ghost %attr(644,root,root) /opt/quota-manager/.install-kind
+%ghost %attr(755,root,root) /opt/quota-manager/.venv
+
+# Upgrade ($1 >= 2): the OLD application is still on disk here. Save it so the
+# update guard can put it back if the new version does not bring the gateway up.
+%pre
+if [ "${1:-0}" -ge 2 ] && [ -d /opt/quota-manager/quota ]; then
+    G=/opt/quota-manager/scripts/update_guard.sh
+    if [ -f "$G" ]; then
+        timeout 180 bash "$G" snapshot code >/dev/null 2>&1 || true
+    else
+        P=/var/lib/quota-gateway/rollback/pending
+        rm -rf "$P" 2>/dev/null
+        mkdir -p "$P" 2>/dev/null && chmod 700 /var/lib/quota-gateway/rollback "$P" 2>/dev/null
+        if tar -czf "$P/app.tar.gz" -C /opt/quota-manager \
+                --exclude=./.venv --exclude=./data --exclude=./logs . 2>/dev/null; then
+            V="$(sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' /opt/quota-manager/quota/version.py 2>/dev/null | head -1)"
+            printf 'txn=%s\ncode=ok\nfrom_version=%s\n' "$(date +%s)" "$V" > "$P/meta.env"
+        else
+            rm -rf "$P"
+        fi
+    fi
+fi
+exit 0
+
+%post
+bash /opt/quota-manager/scripts/post_install.sh rpm || true
+
+# On upgrade the NEW %post runs before the OLD %preun, so act only on a real
+# erase ($1 = 0); an upgrade must not stop/disable the freshly started service.
+%preun
+if [ "$1" -eq 0 ]; then
+    systemctl stop netrex quota-gateway 2>/dev/null || true
+    systemctl disable netrex quota-gateway 2>/dev/null || true
+fi
+exit 0
+
+# The OLD quota-manager package is erased by this transaction and its %preun
+# (written before the rename) stops + disables the service AFTER our %post has
+# started it. %posttrans runs once the whole transaction is done, so bring the
+# gateway back up here. Harmless on a normal install/upgrade (already running).
+%posttrans
+systemctl daemon-reload 2>/dev/null || true
+# netrex.service (quota-gateway is its alias); an old unit only knows the old name
+systemctl enable netrex 2>/dev/null || systemctl enable quota-gateway 2>/dev/null || true
+systemctl start netrex 2>/dev/null || systemctl start quota-gateway 2>/dev/null || true
+exit 0
+
+%postun
+if [ "$1" -eq 0 ]; then
+    systemctl daemon-reload 2>/dev/null || true
+fi
+exit 0
