@@ -6,6 +6,12 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [0.7.2] — 2026-12-26
+
+### Fixed
+- **The in-app update no longer fails with "the installer was interrupted (signal 15)" while it is installing.** Installing a new version stops the gateway service as part of the install, and the system then kills everything that belongs to that service — including the part of the app that was waiting to tell you how it went. So the update showed a failure for an install that was running fine, and you had no way to know. The install is now started in a way that survives that stop, and the Updates card shows the real outcome after the box comes back: "installed, now on <version>", or the actual reason with the exact log line to check if it really failed. Nothing to do by hand any more — the update button is enough.
+- Everything from 0.7.1 is included here. **0.7.1 was withdrawn before release**, so 0.7.0 → 0.7.2 is the upgrade path: the eight long actions that used to run inside one web request now start immediately and finish in the background (renew IP, install update, WAN/LAN switch, test line, VPN connect, LAN repair, Tailscale, IPv6 probe); network failures show a plain Arabic or English sentence instead of the browser's "Failed to fetch"; restart, power off, factory reset and turning on HTTPS no longer count the box going down as a failure; a double tap cannot start the same action twice.
+
 ## [0.7.1] — 2026-12-26
 
 ### Fixed
