@@ -345,6 +345,8 @@ export default {
   "i.renew.d": "Re-dials the line to get a fresh IP. Internet drops for a few seconds.",
   "i.renew.btn": "Renew now",
   "i.renewed": "Renewing the line…",
+  "i.renew.lost": "The box did not answer the request — wait a moment and try again.",
+  "i.renew.timeout": "Still no answer from the line after five minutes — check the WAN tab before retrying.",
   "i.auto": "Automatic renewal",
   "i.auto.on": "Renew on a schedule",
   "i.auto.min": "Every (minutes, min 5)",

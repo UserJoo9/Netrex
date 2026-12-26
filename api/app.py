@@ -2853,6 +2853,37 @@ def create_app(
             raise HTTPException(
                 500, f"PPPoE test could not run ({type(exc).__name__}: {exc})")
 
+    # --- WAN renew runs in the BACKGROUND ---------------------------------
+    # A renewal is not a request/response: one dial is a stop + wait + start,
+    # and with avoid-reputation on the gateway redials until it lands on an
+    # address it has not seen (up to six dials, 180 s). Holding the HTTP
+    # request open for that long is what produced the 0.7.0 bug report
+    # "فشل الإجراء: Failed to fetch" — the browser gave up on the fetch long
+    # before the gateway finished, and all the UI could show was the raw
+    # network error. POST now starts the job and answers at once; the UI
+    # polls GET /api/wan/renew for the outcome.
+    renew_job: dict[str, Any] = {"task": None, "ok": None, "result": {},
+                                 "error": ""}
+
+    async def _run_renew() -> None:
+        renew_job["ok"] = None
+        renew_job["result"] = {}
+        renew_job["error"] = ""
+        try:
+            result = await wan_renew()  # type: ignore[misc]
+            renew_job["result"] = {
+                "restarted": bool(result.get("restarted")),
+                "state": result.get("state", "unknown"),
+                "detail": result.get("detail", "")}
+            renew_job["ok"] = True
+            log.info("WAN renew finished: %s", renew_job["result"])
+        except Exception as exc:  # noqa: BLE001 — reported to the UI, never lost
+            renew_job["ok"] = False
+            renew_job["error"] = f"WAN renew failed: {exc}"
+            log.error("WAN renew failed: %s", exc)
+        finally:
+            renew_job["task"] = None
+
     @app.post("/api/wan/renew", dependencies=[Depends(_require_auth)])
     async def renew_wan() -> dict[str, Any]:
         """Renew the WAN public IP NOW (the WAN-tab Restart button).
@@ -2866,7 +2897,10 @@ def create_app(
         Rejects 409 while ppp0 is down (the internet isn't working — nothing
         to renew into) or when WAN mode isn't active (no PPPoE line), and 503
         when no renew callback is wired (degraded boot / tests without a
-        gateway).
+        gateway). Otherwise it starts the job and returns
+        ``{"started": bool, "running": True}`` immediately; poll GET
+        /api/wan/renew for the result. A second POST while one is running
+        does not start another.
         """
         if wan_renew is None:
             raise HTTPException(503, "no WAN renew callback wired (degraded boot)")
@@ -2877,14 +2911,26 @@ def create_app(
         if st.get("ppp0") != "up":
             raise HTTPException(409, "ppp0 is down — the internet isn't "
                                      "working, nothing to renew")
-        try:
-            result = await wan_renew()
-        except Exception as exc:  # noqa: BLE001
-            log.error("WAN renew failed: %s", exc)
-            raise HTTPException(500, f"WAN renew failed: {exc}")
-        return {"restarted": bool(result.get("restarted")),
-                "state": result.get("state", "unknown"),
-                "detail": result.get("detail", "")}
+        task = renew_job["task"]
+        if task is not None and not task.done():
+            return {"started": False, "running": True}
+        renew_job["task"] = asyncio.create_task(_run_renew())
+        return {"started": True, "running": True}
+
+    @app.get("/api/wan/renew", dependencies=[Depends(_require_auth)])
+    async def renew_wan_status() -> dict[str, Any]:
+        """Poll the background renewal started by POST /api/wan/renew.
+
+        ``running`` stays true while the dial/hunt is in flight; when it
+        settles, ``ok`` is true and ``result`` holds the restart outcome, or
+        ``ok`` is false and ``error`` says why. Safe to poll from a phone on
+        the same line — it never touches the dial itself.
+        """
+        task = renew_job["task"]
+        return {"running": task is not None and not task.done(),
+                "ok": renew_job["ok"],
+                "result": renew_job["result"],
+                "error": renew_job["error"]}
 
     @app.post("/api/wan/renew-config", dependencies=[Depends(_require_auth)])
     async def set_wan_renew(body: WanRenewConfig) -> dict[str, Any]:

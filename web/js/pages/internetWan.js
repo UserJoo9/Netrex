@@ -252,7 +252,24 @@ export default function wanCard(ctx) {
     if (s.busy) return; s.busy = true;
     try { await fn(); if (ok) toast(ok); await ctx.refresh(); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } finally { s.busy = false; ctx.touch(); }
   };
-  const renew = () => { if (s.armed !== "renew") { arm(ctx, "renew"); return; } s.armed = ""; return run(() => api.post("/api/wan/renew"), t("i.renewed"))(); };
+  // The dial is minutes, not milliseconds: with avoid-reputation on the gateway redials until it lands on a
+  // fresh address (up to six dials, 180 s). Keeping the fetch open for that long is what showed the raw
+  // "Failed to fetch" (0.7.0 report) — the browser gave up before the gateway finished. Start it, then poll:
+  // a dropped poll just means the line is redialing, so keep waiting instead of reporting a failure.
+  const renewNow = async () => {
+    try { await api.post("/api/wan/renew", {}); }
+    catch (e) { throw new Error(t("i.renew.lost")); }
+    for (let i = 0; i < 150; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      let st = null;
+      try { st = await api.get("/api/wan/renew"); } catch (e) { continue; }
+      if (!st || st.running) continue;
+      if (st.ok === false) throw new Error(String(st.error || t("dr.failed")));
+      if (st.ok === true) return;
+    }
+    throw new Error(t("i.renew.timeout"));
+  };
+  const renew = () => { if (s.armed !== "renew") { arm(ctx, "renew"); return; } s.armed = ""; return run(renewNow, t("i.renewed"))(); };
   const rep = w.ip_reputation || { enabled: false, stored: 0, attempts: 0, last_ip: "", searching: false, gave_up: false };
   const saveRep = run(async (on) => { await api.post("/api/wan/ip-reputation", { enabled: on }); ctx.touch(); }, t("q.saved"));
   const clearRep = run(async () => { await api.post("/api/wan/ip-reputation/clear", {}); ctx.touch(); }, t("i.rep.cleared"));

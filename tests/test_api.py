@@ -1625,6 +1625,47 @@ def test_wan_test_pppoe_failure_is_500(tmp_path):
     _get_loop().run_until_complete(database.close())
 
 
+def _renew_wait(c, timeout=5.0):
+    """Poll GET /api/wan/renew until the background job settles."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = c.get("/api/wan/renew").json()
+        if not st["running"]:
+            return st
+        time.sleep(0.02)
+    raise AssertionError("renew job did not settle within %.1fs" % timeout)
+
+
+def test_wan_renew_second_post_does_not_start_twice(tmp_path):
+    """Two clicks (or a double tap on a phone) start ONE dial: the second POST
+    reports the job already running instead of tearing the line down twice."""
+    database = _db.Database(tmp_path / "wan-renew-twice.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    holder.swap(EngineSnapshot(wan_status={
+        "topology": "wan", "configured": "wan", "source": "dashboard",
+        "pending": "wan", "ppp0": "up", "ppp_ip": "1.2.3.4", "ppp_peer": "",
+    }))
+    calls: list[int] = []
+
+    async def _renew():
+        calls.append(1)
+        await asyncio.sleep(0.5)
+        return {"restarted": True, "state": "active", "detail": ""}
+
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder, wan_renew=_renew)
+    with TestClient(app) as c:
+        c.post("/api/login", json={"password": "admin"})
+        assert c.post("/api/wan/renew").json() == {"started": True,
+                                                   "running": True}
+        assert c.post("/api/wan/renew").json() == {"started": False,
+                                                   "running": True}
+        assert _renew_wait(c)["ok"] is True
+    assert calls == [1]
+    _get_loop().run_until_complete(database.close())
+
+
 def test_wan_renew_restarts_pppoe(tmp_path):
     """v24: POST /api/wan/renew invokes the wired renew callback (the gateway's
     _renew_wan_ip) and returns its restart result. Only allowed while WAN mode
@@ -1649,8 +1690,11 @@ def test_wan_renew_restarts_pppoe(tmp_path):
         c.post("/api/login", json={"password": "admin"})
         r = c.post("/api/wan/renew")
         assert r.status_code == 200, r.text
-        assert r.json() == {"restarted": True, "state": "active",
-                            "detail": "dialed"}
+        assert r.json() == {"started": True, "running": True}
+        st = _renew_wait(c)
+        assert st["ok"] is True, st
+        assert st["result"] == {"restarted": True, "state": "active",
+                                "detail": "dialed"}
     assert calls == [True]
     _get_loop().run_until_complete(database.close())
 
@@ -1716,8 +1760,10 @@ def test_wan_renew_requires_callback(tmp_path):
     _get_loop().run_until_complete(database.close())
 
 
-def test_wan_renew_failure_is_500(tmp_path):
-    """A callback that raises (e.g. systemctl missing) -> HTTP 500 with the cause."""
+def test_wan_renew_failure_is_reported(tmp_path):
+    """A callback that raises (e.g. systemctl missing) settles the job with
+    ok=false and the cause in ``error`` — the UI shows that text, never a raw
+    network failure."""
 #     import asyncio
     database = _db.Database(tmp_path / "wan-renew-fail.db")
     service = QuotaService(database, timezone="Africa/Cairo")
@@ -1735,9 +1781,11 @@ def test_wan_renew_failure_is_500(tmp_path):
     with TestClient(app) as c:
         c.post("/api/login", json={"password": "admin"})
         r = c.post("/api/wan/renew")
-        assert r.status_code == 500
-        assert "WAN renew failed" in r.json()["detail"]
-        assert "systemctl not found" in r.json()["detail"]
+        assert r.status_code == 200, r.text
+        st = _renew_wait(c)
+        assert st["ok"] is False, st
+        assert "WAN renew failed" in st["error"]
+        assert "systemctl not found" in st["error"]
     _get_loop().run_until_complete(database.close())
 
 
