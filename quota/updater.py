@@ -319,6 +319,23 @@ def _run_command(argv: list[str], timeout: float = 15.0) -> tuple[int, str]:
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
+def _classify_failure(exc: BaseException) -> str:
+    """Turn an install failure into something the panel can say in a sentence.
+
+    A dropped connection is reported to the card as ``net``, which it renders
+    as "Could not reach the update source. Check the internet connection." in
+    the user's language; anything else keeps its sanitized message so a real
+    cause is never hidden behind a friendly line.
+    """
+    text = _sanitize_reason(exc) or ""
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)) or \
+            re.search(r"urlopen|timed out|connection (refused|reset)|"
+                      r"name or service not known|temporary failure in name "
+                      r"resolution|network is unreachable", text, re.I):
+        return "net"
+    return text or exc.__class__.__name__
+
+
 def _sanitize_reason(text: Any, limit: int = 300) -> str:
     """A short, displayable failure summary: whitespace collapsed, links and
     credential-looking values removed. Installer / network errors can carry a
@@ -922,7 +939,7 @@ class Updater:
                     log.exception("could not log the installed update")
                 return {"ok": True, "version": latest}
             except Exception as exc:  # noqa: BLE001
-                reason = _sanitize_reason(exc) or exc.__class__.__name__
+                reason = _classify_failure(exc)
                 log.error("update install failed: %s",
                           _sanitize_reason(exc, 500))
                 if latest:

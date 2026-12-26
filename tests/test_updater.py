@@ -1009,3 +1009,45 @@ def test_state_survives_an_unreadable_unit():
     st = run(up.state())
     assert st["install_pending"]["version"] == "0.7.2"
     assert st["installing"] is True
+
+
+def test_a_dropped_connection_is_reported_as_a_sentence_not_a_traceback():
+    """Driving the failure case in a real guest showed the card printing
+    "<urlopen error [Errno 111] Connection refused>" — meaningless to the person
+    holding the phone. A network failure now reports the "net" reason, which the
+    panel renders as a translated sentence."""
+    import urllib.error
+
+    db = FakeDb()
+    up = Updater(db, current_version="0.7.1", snapshot=lambda: True,
+                 guard_root=Path("/nonexistent-guard-root"))
+
+    async def _state():
+        return {"available": True, "latest_version": "0.7.2"}
+
+    async def _release():
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    up.state = _state
+    up._fetch_release = _release
+    res = run(up.install_latest())
+    assert res == {"ok": False, "reason": "net"}, res
+    assert json.loads(db.settings["updates_state"])["last_attempt"]["reason"] == "net"
+
+
+def test_a_real_install_error_keeps_its_message():
+    db = FakeDb()
+    up = Updater(db, current_version="0.7.1", snapshot=lambda: True,
+                 guard_root=Path("/nonexistent-guard-root"))
+
+    async def _state():
+        return {"available": True, "latest_version": "0.7.2"}
+
+    async def _release():
+        raise updater.UpdateVerificationError("Release is missing a unique *deb asset")
+
+    up.state = _state
+    up._fetch_release = _release
+    res = run(up.install_latest())
+    assert res["ok"] is False
+    assert "missing a unique" in res["reason"]
