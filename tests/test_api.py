@@ -20,6 +20,7 @@ def _get_loop():
 
 from fastapi.testclient import TestClient
 
+import api.app as _api_app
 from api.app import create_app
 from core.config import ReportConfig
 from quota import db as _db
@@ -1625,6 +1626,115 @@ def test_wan_test_pppoe_failure_is_500(tmp_path):
     _get_loop().run_until_complete(database.close())
 
 
+def test_job_handoff_and_result(tmp_path, monkeypatch):
+    """Work that outlives the grace window is handed off as a job, and the job
+    reports the result the synchronous endpoint used to return."""
+    monkeypatch.setattr(_api_app, "_JOB_GRACE_S", 0.01)
+    database = _db.Database(tmp_path / "job-handoff.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    holder.swap(EngineSnapshot(wan_status={
+        "topology": "wan", "configured": "wan", "source": "dashboard",
+        "pending": "wan", "ppp0": "up", "ppp_ip": "1.2.3.4", "ppp_peer": "",
+    }))
+
+    async def _renew():
+        await asyncio.sleep(0.3)
+        return {"restarted": True, "state": "active", "detail": "slow dial"}
+
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder, wan_renew=_renew)
+    with TestClient(app) as c:
+        _login(c)
+        ack = c.post("/api/wan/renew").json()
+        assert ack == {"started": True, "running": True, "job": "wan-renew"}
+        st = _job_wait(c, "wan-renew")
+        assert st["ok"] is True, st
+        assert st["result"] == {"restarted": True, "state": "active",
+                                "detail": "slow dial"}
+    _get_loop().run_until_complete(database.close())
+
+
+def test_job_failure_reaches_the_poller(tmp_path, monkeypatch):
+    """A job that fails after the hand-off keeps its message: the panel shows
+    the gateway's reason, not a browser network error."""
+    monkeypatch.setattr(_api_app, "_JOB_GRACE_S", 0.01)
+    database = _db.Database(tmp_path / "job-fail.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    holder.swap(EngineSnapshot(wan_status={
+        "topology": "wan", "configured": "wan", "source": "dashboard",
+        "pending": "wan", "ppp0": "up", "ppp_ip": "1.2.3.4", "ppp_peer": "",
+    }))
+
+    async def _renew():
+        await asyncio.sleep(0.2)
+        raise RuntimeError("pppd is not installed")
+
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder, wan_renew=_renew)
+    with TestClient(app) as c:
+        _login(c)
+        c.post("/api/wan/renew")
+        st = _job_wait(c, "wan-renew")
+        assert st["ok"] is False, st
+        assert "pppd is not installed" in st["error"]
+    _get_loop().run_until_complete(database.close())
+
+
+def test_update_install_is_a_job(tmp_path, monkeypatch):
+    """Installing an update is an apt run with a ten-minute timeout — it must
+    never be one held-open fetch."""
+    monkeypatch.setattr(_api_app, "_JOB_GRACE_S", 0.01)
+    database = _db.Database(tmp_path / "job-update.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+
+    class _Updater:
+        calls = 0
+
+        async def install_latest(self):
+            _Updater.calls += 1
+            await asyncio.sleep(0.2)
+            return {"ok": True, "current_version": "0.7.0",
+                    "latest_version": "0.7.1"}
+
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder, updater=_Updater())
+    with TestClient(app) as c:
+        _login(c)
+        ack = c.post("/api/updates/install").json()
+        assert ack == {"started": True, "running": True,
+                       "job": "update-install"}
+        st = _job_wait(c, "update-install")
+        assert st["ok"] is True, st
+        assert st["result"]["latest_version"] == "0.7.1"
+    assert _Updater.calls == 1
+    _get_loop().run_until_complete(database.close())
+
+
+def test_jobs_endpoint_requires_auth(tmp_path):
+    database = _db.Database(tmp_path / "job-auth.db")
+    service = QuotaService(database, timezone="Africa/Cairo")
+    holder = SnapshotHolder()
+    _get_loop().run_until_complete(database.connect())
+    app = create_app(database, service, holder)
+    with TestClient(app) as c:
+        assert c.get("/api/jobs/wan-renew").status_code == 401
+    _get_loop().run_until_complete(database.close())
+
+
+def _job_wait(c, name, timeout=5.0):
+    """Poll GET /api/jobs/<name> until a handed-off job settles."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = c.get("/api/jobs/" + name).json()
+        if not st["running"]:
+            return st
+        time.sleep(0.02)
+    raise AssertionError("job %s did not settle within %.1fs" % (name, timeout))
+
+
 def _renew_wait(c, timeout=5.0):
     """Poll GET /api/wan/renew until the background job settles."""
     deadline = time.time() + timeout
@@ -1636,9 +1746,11 @@ def _renew_wait(c, timeout=5.0):
     raise AssertionError("renew job did not settle within %.1fs" % timeout)
 
 
-def test_wan_renew_second_post_does_not_start_twice(tmp_path):
+def test_wan_renew_second_post_does_not_start_twice(tmp_path, monkeypatch):
     """Two clicks (or a double tap on a phone) start ONE dial: the second POST
     reports the job already running instead of tearing the line down twice."""
+    # No grace wait: the first POST must hand off so the second can find it.
+    monkeypatch.setattr(_api_app, "_JOB_GRACE_S", 0.01)
     database = _db.Database(tmp_path / "wan-renew-twice.db")
     service = QuotaService(database, timezone="Africa/Cairo")
     holder = SnapshotHolder()
@@ -1658,9 +1770,11 @@ def test_wan_renew_second_post_does_not_start_twice(tmp_path):
     with TestClient(app) as c:
         c.post("/api/login", json={"password": "admin"})
         assert c.post("/api/wan/renew").json() == {"started": True,
-                                                   "running": True}
+                                                   "running": True,
+                                                   "job": "wan-renew"}
         assert c.post("/api/wan/renew").json() == {"started": False,
-                                                   "running": True}
+                                                   "running": True,
+                                                   "job": "wan-renew"}
         assert _renew_wait(c)["ok"] is True
     assert calls == [1]
     _get_loop().run_until_complete(database.close())
@@ -1690,11 +1804,10 @@ def test_wan_renew_restarts_pppoe(tmp_path):
         c.post("/api/login", json={"password": "admin"})
         r = c.post("/api/wan/renew")
         assert r.status_code == 200, r.text
-        assert r.json() == {"started": True, "running": True}
-        st = _renew_wait(c)
-        assert st["ok"] is True, st
-        assert st["result"] == {"restarted": True, "state": "active",
-                                "detail": "dialed"}
+        # The callback answers inside the grace window, so the fast path returns
+        # the result itself; only work that outlives it hands off to the job.
+        assert r.json() == {"restarted": True, "state": "active",
+                            "detail": "dialed"}
     assert calls == [True]
     _get_loop().run_until_complete(database.close())
 
@@ -1781,11 +1894,9 @@ def test_wan_renew_failure_is_reported(tmp_path):
     with TestClient(app) as c:
         c.post("/api/login", json={"password": "admin"})
         r = c.post("/api/wan/renew")
-        assert r.status_code == 200, r.text
-        st = _renew_wait(c)
-        assert st["ok"] is False, st
-        assert "WAN renew failed" in st["error"]
-        assert "systemctl not found" in st["error"]
+        assert r.status_code == 500
+        assert "WAN renew failed" in r.json()["detail"]
+        assert "systemctl not found" in r.json()["detail"]
     _get_loop().run_until_complete(database.close())
 
 

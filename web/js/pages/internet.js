@@ -1,6 +1,7 @@
 import { h } from "../core/dom.js";
 import { t, num, iso } from "../core/i18n.js";
 import { api } from "../core/api.js";
+import { runJob } from "../core/jobs.js";
 import { chip, sw } from "../components/ui.js";
 import { toast } from "../components/toast.js";
 import wanCard from "./internetWan.js";
@@ -29,7 +30,9 @@ function tailscaleCard(ts, run, ctx) {
   const head = (st) => h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("i.ts")), h("span", { class: "sub" }, t("i.ts.d"))),
     st ? chip(TS_CHIP[st] || "", t("i.ts.st." + st)) : null);
   if (!ts) return h("section", { class: "card c6" }, head(null), h("div", { class: "skeleton", style: { height: "140px" } }));
-  const st = ts.state, call = (path, body, ok) => run(async () => { x.ts = await api.post(path, body); }, ok);
+  // runJob returns the finished payload whether the server answered inline or
+  // handed the work to a job (Tailscale connect waits on its daemon).
+  const st = ts.state, call = (path, body, ok) => run(async () => { x.ts = await runJob(path, body); }, ok);
   const out = async (ev) => {
     if (!armedOut) { armedOut = true; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { armedOut = false; }, 4000); return; }
     armedOut = false; await call("/api/tailscale/disconnect", { logout: true })();
@@ -90,7 +93,7 @@ export default function internet(ctx) {
   // share switch is on. The dashboard snapshot carries the switch state
   // (same payload the Network page reads as d.vpn_share).
   const shareOn = !!(d.vpn_share && d.vpn_share.enabled);
-  const probe = run(async () => { await api.post("/api/network/ipv6/probe"); }, t("i.v6.probed"));
+  const probe = run(async () => { await runJob("/api/network/ipv6/probe"); }, t("i.v6.probed"));
   const ts = x.ts;
   // ipv6_mode: dual_stack (ISP IPv6 works) | local_only (ULA on, IPv4-only
   // line — the designed state, shown neutrally) | wan_unreachable (a global

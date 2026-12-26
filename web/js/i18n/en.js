@@ -26,6 +26,8 @@ export default {
   "pp.of": "of", "pp.unlimited": "Unlimited", "pp.nodevices": "No devices",
   "dr.block": "Block", "dr.unblock": "Unblock", "dr.kick": "Kick", "dr.blacklist": "Blacklist",
   "err.pw.bad": "Current password is incorrect.", "err.code.bad": "Wrong or expired code — check your device clock.", "err.http": "The server answered with an error ({n}).",
+  "err.net": "Cannot reach the router — check you are on its network and try again.",
+  "err.slow": "The router took too long to answer. The action may still have gone through — give it a moment, then check this page.",
   "upd.err.403": "Could not reach the update source (access refused, 403). Try again later.", "upd.err.net": "Could not reach the update source. Check the internet connection.",
   "fw.lan.note": "In LAN mode, rules whose source is your local network have no effect — local devices are always allowed. Use blocks/lists or WAN mode to restrict them.",
   "dns.cat.adblock-ultra.n": "🔥 Ultra Ad-Blocker (HaGeZi PRO + AdGuard)", "dns.cat.adblock-ultra.d": "Aggressive multi-engine blocklist: web banners, video pre-rolls, mobile app ads, popups, smart-TV telemetry and tracking networks.",

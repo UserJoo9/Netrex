@@ -29,7 +29,7 @@ function shareDialog(ctx, d) {
       h("label", { class: "row-sw", for: "dk-rw", style: { padding: "10px 0", cursor: "pointer" } }, h("div", {}, h("b", {}, t("dk.rw")), h("span", {}, t("dk.rw.d"))), rw),
       h("div", { class: "warnbox", role: "note" }, t("dk.risk"))],
     onSubmit: async () => {
-      const r = await api.post("/api/disks/share", { uuid: d.uuid, name: name.value.trim(), writable: rw.checked });
+      const r = await api.slow.post("/api/disks/share", { uuid: d.uuid, name: name.value.trim(), writable: rw.checked });
       dk.data = r; dk.at = Date.now(); ctx.touch();
       if ((r.problems || []).length) toast(r.problems.join(" · "), "bad"); else toast(t("dk.shared"));
       return true;
@@ -53,7 +53,7 @@ function networkDialog(ctx) {
       h("label", { class: "row-sw", for: "dk-nrw", style: { padding: "10px 0", cursor: "pointer" } }, h("div", {}, h("b", {}, t("dk.rw")), h("span", {}, t("dk.rw.d"))), rw),
       h("div", { class: "warnbox", role: "note" }, t("dk.risk"))],
     onSubmit: async () => {
-      const r = await api.post("/api/disks/share", { source: "network", remote: remote.value.trim(), name: name.value.trim(), user: user.value.trim(), password: pass.value, writable: rw.checked });
+      const r = await api.slow.post("/api/disks/share", { source: "network", remote: remote.value.trim(), name: name.value.trim(), user: user.value.trim(), password: pass.value, writable: rw.checked });
       dk.data = r; dk.at = Date.now(); ctx.touch();
       if ((r.problems || []).length) toast(r.problems.join(" · "), "bad"); else toast(t("dk.shared"));
       return true;
@@ -88,7 +88,7 @@ function accessDialog(ctx, s) {
       h("div", { class: "field" }, h("label", {}, t("dk.acc.devices")), h("span", { class: "sub" }, t("dk.acc.devices.h"))),
       rows.length ? h("div", { style: { "max-height": "320px", overflow: "auto" } }, rows) : h("div", { class: "empty" }, t("dk.acc.nodev"))],
     onSubmit: async () => {
-      const r = await api.put("/api/disks/share/" + encodeURIComponent(s.name), { access: mode.value, writable: rw.checked, devices: devMode });
+      const r = await api.slow.put("/api/disks/share/" + encodeURIComponent(s.name), { access: mode.value, writable: rw.checked, devices: devMode });
       dk.data = r; dk.at = Date.now(); ctx.touch();
       if ((r.problems || []).length) toast(r.problems.join(" · "), "bad"); else toast(t("dk.acc.saved"));
       return true;
@@ -105,7 +105,7 @@ export default function disksCard(ctx) {
   const free = ((d && d.disks) || []).filter((x) => !shared.has(x.uuid));
   const ready = d && d.samba && d.cifs !== false;
   const install = async () => { dk.busy = true; ctx.touch(); try { dk.data = await api.post("/api/disks/install-samba"); dk.at = Date.now(); toast(t("dk.installing")); } catch (e) { fail(e); } finally { dk.busy = false; ctx.touch(); } };
-  const unshare = async (s) => { try { dk.data = await api.del("/api/disks/share/" + encodeURIComponent(s.name)); dk.at = Date.now(); toast(t("dk.unshared")); } catch (e) { fail(e); } finally { ctx.touch(); } };
+  const unshare = async (s) => { try { dk.data = await api.slow.del("/api/disks/share/" + encodeURIComponent(s.name)); dk.at = Date.now(); toast(t("dk.unshared")); } catch (e) { fail(e); } finally { ctx.touch(); } };
   const path = (s) => `\\\\${host()}\\${s.name}`;
   return h("section", { class: "card c12" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("dk.title")), h("span", { class: "sub" }, t("dk.d"))),

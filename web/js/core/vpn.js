@@ -1,5 +1,6 @@
 // VPN data layer: one cache + the exact endpoints the classic dashboard uses.
 import { api } from "./api.js";
+import { runJob } from "./jobs.js";
 // nodesOk / routingOk are true only once the server has really answered; "no nodes"
 // is shown only then (a failed or pending request is never an empty list).
 export const vpn = { status: null, nodes: [], routing: { users: [], devices: [] }, settings: { allow_insecure: false }, logs: [], loaded: false, loading: false, nodesOk: false, routingOk: false, nodesErr: "", routingErr: "" };
@@ -29,7 +30,9 @@ export async function loadAll() {
   finally { vpn.loading = false; }
 }
 export const vpnApi = {
-  connect: (node_id) => api.post("/api/vpn/connect", { node_id }),
+  // connect verifies the tunnel (30 s budget) — a job, so the panel is not
+  // holding one fetch open while the tunnel is built.
+  connect: (node_id) => runJob("/api/vpn/connect", { node_id }),
   disconnect: () => api.post("/api/vpn/disconnect"),
   ping: (id) => api.post(`/api/vpn/nodes/${id}/ping`),
   addNode: (name, raw) => api.post("/api/vpn/nodes", { name: name || null, raw }),

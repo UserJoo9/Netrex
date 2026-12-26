@@ -4,6 +4,7 @@
 import { h, icon } from "../core/dom.js";
 import { t, iso, privacyHidden } from "../core/i18n.js";
 import { api } from "../core/api.js";
+import { runJob } from "../core/jobs.js";
 import { sw, chip } from "../components/ui.js";
 import { toast } from "../components/toast.js";
 
@@ -27,7 +28,7 @@ async function repairLan(ctx) {
   if (s.repairing) return;
   s.repairing = true; s.repairError = ""; ctx.touch();
   try {
-    const result = await api.post("/api/wan/repair-lan");
+    const result = await runJob("/api/wan/repair-lan");
     s.binding = result.lan_binding || null;
     s.repairResult = s.binding;
     clearTimeout(s.bindingTimer);
@@ -231,7 +232,7 @@ export default function wanCard(ctx) {
 
   const runTest = async () => {
     if (s.testing) return; s.testing = true; s.msg = null; ctx.touch();
-    try { s.msg = verdict(await api.post("/api/wan/test", { pppoe_user: s.user.trim(), pppoe_password: s.pass, wan_if: s.wanIf.trim() }), w.platform); }
+    try { s.msg = verdict(await runJob("/api/wan/test", { pppoe_user: s.user.trim(), pppoe_password: s.pass, wan_if: s.wanIf.trim() }), w.platform); }
     catch (e) { s.msg = { ok: false, text: `${t("wan.t.err")}: ${e.message}` }; } finally { s.testing = false; ctx.touch(); }
   };
 
@@ -241,7 +242,7 @@ export default function wanCard(ctx) {
     try {
       const body = { topology: target };
       if (target === "wan") { body.pppoe_user = s.user.trim(); body.pppoe_password = s.pass; body.wan_if = s.wanIf.trim(); }
-      await api.post("/api/wan", body);
+      await runJob("/api/wan", body);
       // The switch IS the mode: after a successful apply it shows the mode just applied (off after going back to LAN),
       // even while the gateway restarts and /api/wan cannot be read yet.
       s.on = target === "wan"; s.dirty = false; s.pass = ""; toast(t(target === "wan" ? "wan.applied.wan" : "wan.applied.lan")); track(ctx, target);

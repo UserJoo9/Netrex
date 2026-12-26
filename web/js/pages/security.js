@@ -200,10 +200,10 @@ function firewallTab(ctx) {
   const httpsBusy = { v: false };
   const enforce = async (ev) => { if (httpsBusy.v) return;
     if (fw.armed !== "https-on") { fw.armed = "https-on"; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { if (fw.armed === "https-on") { fw.armed = null; ctx.touch(); } }, 4000); return; }
-    fw.armed = null; httpsBusy.v = true; try { const r = await api.post("/api/security/enforce-https"); toast(r.message || t("fw.https.restart")); await load(ctx, true); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); } finally { httpsBusy.v = false; } };
+    fw.armed = null; httpsBusy.v = true; try { const r = await api.post("/api/security/enforce-https"); toast(r.message || t("fw.https.restart")); await load(ctx, true); } catch (e) { if (e.network || e.timeout) toast(t("fw.https.restart")); else toast(`${t("dr.failed")}: ${e.message}`, "bad"); } finally { httpsBusy.v = false; } };
   const removeHttps = async (ev) => {
     if (fw.armed !== "https") { fw.armed = "https"; ev.currentTarget.classList.add("armed"); ev.currentTarget.textContent = t("dr.confirm"); setTimeout(() => { if (fw.armed === "https") fw.armed = null; }, 4000); return; }
-    fw.armed = null; try { const r = await api.post("/api/security/remove-https"); toast(r.message || t("fw.https.removed")); await load(ctx, true); } catch (e) { toast(`${t("dr.failed")}: ${e.message}`, "bad"); }
+    fw.armed = null; try { const r = await api.post("/api/security/remove-https"); toast(r.message || t("fw.https.removed")); await load(ctx, true); } catch (e) { if (e.network || e.timeout) toast(t("fw.https.removed")); else toast(`${t("dr.failed")}: ${e.message}`, "bad"); }
   };
 
   return h("div", { class: "grid" },

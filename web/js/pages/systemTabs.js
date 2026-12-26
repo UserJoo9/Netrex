@@ -1,6 +1,7 @@
 import { h, icon } from "../core/dom.js";
 import { t, iso } from "../core/i18n.js";
 import { api } from "../core/api.js";
+import { runJob } from "../core/jobs.js";
 import { sw, chip } from "../components/ui.js";
 import { openDialog } from "../components/dialog.js";
 import { toast } from "../components/toast.js";
@@ -152,7 +153,7 @@ export function updatesTab(ctx) {
   const details = () => openDialog({ title: t("upd.details"), sub: `v${u.current_version} → v${u.latest_version}`, submitLabel: t("common.close"), infoOnly: true,
     content: (u.changelog || []).length ? (u.changelog || []).map((c) => h("div", { class: "field" }, h("b", {}, c.title), h("div", { class: "cl-body" }, ...mdLite(c.body)))) : [h("div", { class: "empty" }, t("upd.nolog"))], onSubmit: async () => true });
   const confirmInstall = () => openDialog({ title: `${t("upd.install")} v${u.latest_version}`, sub: t("upd.pre.title"), submitLabel: `${t("upd.install")} v${u.latest_version}`,
-    content: preUpdateBody(u), onSubmit: async () => { run("install", () => api.post("/api/updates/install"), t("upd.installing"))(); return true; } });
+    content: preUpdateBody(u), onSubmit: async () => { run("install", () => runJob("/api/updates/install"), t("upd.installing"))(); return true; } });
   const res = updateResult(u);
   const resBox = res ? h("div", { class: "banner " + res.kind, role: "status" }, h("b", {}, t("upd.res.title") + " "), res.text, res.extra ? h("div", {}, res.extra) : null,
     !res.acked && res.kind !== "info" ? h("div", { class: "fa", style: { "margin-top": "8px" } }, h("button", { type: "button", class: "btn sm", onclick: run("ack", () => api.post("/api/updates/ack")) }, t("upd.res.dismiss"))) : null) : null;
@@ -378,7 +379,11 @@ function powerOffDialog(ctx) {
     onSubmit: async () => {
       pw.busy = true; ctx.touch();
       try {
-        const r = await api.post("/api/system/off", { poweroff: box.checked });
+        let r = null;
+        // The box stops answering as it goes down; that IS the success case, so a
+        // network error here must not be reported as a failure.
+        try { r = await api.post("/api/system/off", { poweroff: box.checked }); }
+        catch (e) { if (!e.network && !e.timeout) throw e; }
         pw.done = r && r.poweroff ? "machine" : "gateway"; toast(t("pw.done." + pw.done));
       } finally { pw.busy = false; ctx.touch(); }
       return true;
@@ -387,7 +392,11 @@ function powerOffDialog(ctx) {
 function restartDialog(ctx, machine) {
   openDialog({ title: t(machine ? "pw.rb.title" : "pw.rs.title"), sub: t(machine ? "pw.rb.sub" : "pw.rs.sub"), submitLabel: t(machine ? "pw.rb.go" : "pw.rs.go"),
     content: [h("p", { class: "sub" }, t("pw.rs.note"))],
-    onSubmit: async () => { await api.post("/api/system/restart", { machine }); toast(t(machine ? "pw.rb.done" : "pw.rs.done")); return true; } });
+    onSubmit: async () => {
+      try { await api.post("/api/system/restart", { machine }); }
+      catch (e) { if (!e.network && !e.timeout) throw e; }   // the box dropping the call is the point
+      toast(t(machine ? "pw.rb.done" : "pw.rs.done")); return true;
+    } });
 }
 function resetDialog(ctx) {
   const keep = h("input", { type: "checkbox", id: "pw-keep", checked: true });
@@ -400,7 +409,8 @@ function resetDialog(ctx) {
       h("div", { class: "field" }, h("label", {}, t("pw.fr.type")), word)],
     onSubmit: async () => {
       if (word.value.trim() !== "RESET") throw new Error(t("pw.fr.type"));
-      await api.post("/api/system/factory-reset", { keep_users: keep.checked, confirm: "RESET" });
+      try { await api.post("/api/system/factory-reset", { keep_users: keep.checked, confirm: "RESET" }); }
+      catch (e) { if (!e.network && !e.timeout) throw e; }   // it wipes and restarts: the call dies with it
       toast(t("pw.fr.done")); setTimeout(() => location.reload(), 15000); return true;
     } });
 }

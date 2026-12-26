@@ -392,6 +392,88 @@ def _firewall_validation_detail(exc: RequestValidationError) -> dict[str, Any] |
     return None
 
 
+# --- long actions run as background jobs ---------------------------------
+# Some panel actions are not request/response. Installing an update shells out
+# to apt through systemd-run with a ten-minute timeout; switching WAN/LAN mode
+# redials the line (two minutes); a VPN connect verifies a tunnel (thirty
+# seconds); a PPPoE test dials a throwaway session. A phone browser gives up on
+# a fetch long before any of those finish, and all the panel could show was the
+# browser's own "Failed to fetch" — the first report of that was the WAN renew
+# button while the renewal was still running fine.
+#
+# So every action whose work can outlive a fetch starts a job and is followed
+# through GET /api/jobs/<name>. The POST still waits a couple of seconds for
+# the fast path, so a quick action answers in one round trip exactly as before;
+# only work that is genuinely slow is handed off.
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOB_GRACE_S = 2.0
+
+
+async def _job_run(name: str, work: Any) -> None:
+    job = _JOBS[name]
+    try:
+        result = work()
+        if hasattr(result, "__await__"):
+            result = await result
+        job["result"] = result
+        job["ok"] = True
+    except HTTPException as exc:
+        job["ok"] = False
+        job["status"] = exc.status_code
+        job["detail"] = exc.detail
+        job["error"] = (exc.detail if isinstance(exc.detail, str)
+                        else str(exc.detail))
+        log.warning("job %s failed: %s", name, exc.detail)
+    except Exception as exc:  # noqa: BLE001 — reported to the UI, never lost
+        job["ok"] = False
+        job["status"] = 500
+        job["error"] = str(exc) or type(exc).__name__
+        log.exception("job %s crashed", name)
+    finally:
+        job["task"] = None
+
+
+def _job_snapshot(name: str) -> dict[str, Any]:
+    job = _JOBS.get(name) or {}
+    task = job.get("task")
+    return {"name": name,
+            "running": task is not None and not task.done(),
+            "ok": job.get("ok"),
+            "error": job.get("error", ""),
+            "result": job.get("result")}
+
+
+async def _start_job(name: str, work: Any) -> dict[str, Any]:
+    job = _JOBS.get(name)
+    if job and job.get("task") is not None and not job["task"].done():
+        return {"started": False, "running": True, "job": name}
+    _JOBS[name] = {"task": None, "ok": None, "error": "", "result": None,
+                   "status": 200, "started_at": time.time()}
+    _JOBS[name]["task"] = asyncio.get_running_loop().create_task(
+        _job_run(name, work))
+    return {"started": True, "running": True, "job": name}
+
+
+async def _run_job_or_ack(name: str, work: Any) -> dict[str, Any]:
+    """Run ``work`` as a job, answering with its result when it settles inside
+    the grace window (the one-round-trip fast path callers always had) and
+    with the hand-off ack the panel follows when it does not."""
+    ack = await _start_job(name, work)
+    if not ack["started"]:
+        return ack
+    job = _JOBS[name]
+    deadline = time.monotonic() + _JOB_GRACE_S
+    while job.get("task") is not None and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    if job.get("task") is None:
+        if job.get("ok"):
+            result = job.get("result")
+            return result if isinstance(result, dict) else {"result": result}
+        raise HTTPException(job.get("status") or 500,
+                            job.get("detail", job.get("error") or "failed"))
+    return ack
+
+
 def create_app(
     database: _db.Database,
     service: QuotaService,
@@ -2117,22 +2199,28 @@ def create_app(
     async def repair_lan_bindings() -> dict[str, Any]:
         if lan_binding_repair is None:
             raise HTTPException(503, "LAN binding repair is unavailable")
-        try:
-            result = lan_binding_repair()
-            if hasattr(result, "__await__"):
-                result = await result
-        except RuntimeError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001 — return an actionable repair failure
-            log.exception("manual LAN binding repair failed")
-            raise HTTPException(500, f"LAN binding repair failed: {exc}") from exc
-        if isinstance(result, dict) and result.get("state") != "healthy":
-            code = 409 if not result.get("active") else 503
-            raise HTTPException(code, detail={
-                "message": result.get("reason") or "LAN binding repair is incomplete",
-                "lan_binding": result,
-            })
-        return {"lan_binding": result}
+        async def _work() -> dict[str, Any]:
+            try:
+                result = lan_binding_repair()
+                if hasattr(result, "__await__"):
+                    result = await result
+            except RuntimeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001 — actionable repair failure
+                log.exception("manual LAN binding repair failed")
+                raise HTTPException(
+                    500, f"LAN binding repair failed: {exc}") from exc
+            if isinstance(result, dict) and result.get("state") != "healthy":
+                code = 409 if not result.get("active") else 503
+                raise HTTPException(code, detail={
+                    "message": result.get("reason") or "LAN binding repair is incomplete",
+                    "lan_binding": result,
+                })
+            return {"lan_binding": result}
+
+        # Rebinding rewrites the LAN address and restarts the services that
+        # listen on it — a job like the mode switch it repairs.
+        return await _run_job_or_ack("lan-repair", _work)
 
     @app.post("/api/wan", dependencies=[Depends(_require_auth)])
     async def set_wan(body: WanUpdate) -> dict[str, Any]:
@@ -2183,41 +2271,47 @@ def create_app(
             _publish_wan_status(source="dashboard", configured=body.topology,
                                 pending=body.topology, applies_on_restart=True)
             return st
-        try:
-            # Firewall WAN-transition pre-apply: program the TARGET posture
-            # BEFORE topology.sh brings ppp0 up, so there is no window where a
-            # LAN-posture firewall sits on a live public interface (the default
-            # deny lands first; the scheduled restart then rebuilds everything).
-            if firewall_wan_preapply is not None and body.topology == "wan":
-                await firewall_wan_preapply("wan")
-            result = await topology_manager.apply(
-                body.topology,
-                pppoe_user=body.pppoe_user or "",
-                pppoe_password=body.pppoe_password or "",
-                wan_if=body.wan_if or "")
-        except RuntimeError as exc:
-            log.error("WAN apply failed: %s", exc)
-            raise HTTPException(500, f"topology apply failed: {exc}")
-        except HTTPException:
-            raise
-        except Exception as exc:  # noqa: BLE001 — never a bare "Internal Server Error"
-            log.exception("WAN apply crashed")
-            raise HTTPException(
-                500, f"topology apply failed unexpectedly ({type(exc).__name__}: "
-                     f"{exc}); nothing was restarted")
-        st["source"] = "dashboard"
-        st["configured"] = body.topology
-        st["pending"] = body.topology
-        st["applies_on_restart"] = True
-        st["restart_scheduled"] = bool(result.get("restart_scheduled"))
-        st["script_output"] = result.get("script_output", "")
-        # Same reason as the no-manager path above: the mode switch and the
-        # "pending, applies on restart" line are read from the snapshot, so
-        # an unpublished apply showed the OLD mode again a second later.
-        _publish_wan_status(source="dashboard", configured=body.topology,
-                            pending=body.topology, applies_on_restart=True,
-                            restart_scheduled=st["restart_scheduled"])
-        return st
+        async def _work() -> dict[str, Any]:
+            try:
+                # Firewall WAN-transition pre-apply: program the TARGET posture
+                # BEFORE topology.sh brings ppp0 up, so there is no window where
+                # a LAN-posture firewall sits on a live public interface (the
+                # default deny lands first; the scheduled restart then rebuilds
+                # everything).
+                if firewall_wan_preapply is not None and body.topology == "wan":
+                    await firewall_wan_preapply("wan")
+                result = await topology_manager.apply(
+                    body.topology,
+                    pppoe_user=body.pppoe_user or "",
+                    pppoe_password=body.pppoe_password or "",
+                    wan_if=body.wan_if or "")
+            except RuntimeError as exc:
+                log.error("WAN apply failed: %s", exc)
+                raise HTTPException(500, f"topology apply failed: {exc}") from exc
+            except HTTPException:
+                raise
+            except Exception as exc:  # noqa: BLE001 — never a bare "Internal Server Error"
+                log.exception("WAN apply crashed")
+                raise HTTPException(
+                    500, f"topology apply failed unexpectedly ({type(exc).__name__}: "
+                         f"{exc}); nothing was restarted") from exc
+            st["source"] = "dashboard"
+            st["configured"] = body.topology
+            st["pending"] = body.topology
+            st["applies_on_restart"] = True
+            st["restart_scheduled"] = bool(result.get("restart_scheduled"))
+            st["script_output"] = result.get("script_output", "")
+            # Same reason as the no-manager path above: the mode switch and the
+            # "pending, applies on restart" line are read from the snapshot, so
+            # an unpublished apply showed the OLD mode again a second later.
+            _publish_wan_status(source="dashboard", configured=body.topology,
+                                pending=body.topology, applies_on_restart=True,
+                                restart_scheduled=st["restart_scheduled"])
+            return st
+
+        # The applier restarts the NIC and redials PPPoE (subprocess timeout
+        # 120 s), so the panel must not sit on one fetch for it either.
+        return await _run_job_or_ack("wan-apply", _work)
 
     # -- firewall ------------------------------------------------------------
 
@@ -2840,49 +2934,24 @@ def create_app(
         """
         if topology_manager is None:
             raise HTTPException(503, "no topology manager wired (degraded boot)")
-        try:
-            return await topology_manager.test_pppoe(
-                pppoe_user=body.pppoe_user or "",
-                pppoe_password=body.pppoe_password or "",
-                wan_if=body.wan_if or "")
-        except RuntimeError as exc:
-            log.error("PPPoE test failed: %s", exc)
-            raise HTTPException(500, f"PPPoE test failed: {exc}")
-        except Exception as exc:  # noqa: BLE001 — never a bare "Internal Server Error"
-            log.exception("PPPoE test crashed")
-            raise HTTPException(
-                500, f"PPPoE test could not run ({type(exc).__name__}: {exc})")
 
-    # --- WAN renew runs in the BACKGROUND ---------------------------------
-    # A renewal is not a request/response: one dial is a stop + wait + start,
-    # and with avoid-reputation on the gateway redials until it lands on an
-    # address it has not seen (up to six dials, 180 s). Holding the HTTP
-    # request open for that long is what produced the 0.7.0 bug report
-    # "فشل الإجراء: Failed to fetch" — the browser gave up on the fetch long
-    # before the gateway finished, and all the UI could show was the raw
-    # network error. POST now starts the job and answers at once; the UI
-    # polls GET /api/wan/renew for the outcome.
-    renew_job: dict[str, Any] = {"task": None, "ok": None, "result": {},
-                                 "error": ""}
+        async def _work() -> dict[str, Any]:
+            try:
+                return await topology_manager.test_pppoe(
+                    pppoe_user=body.pppoe_user or "",
+                    pppoe_password=body.pppoe_password or "",
+                    wan_if=body.wan_if or "")
+            except RuntimeError as exc:
+                log.error("PPPoE test failed: %s", exc)
+                raise HTTPException(500, f"PPPoE test failed: {exc}") from exc
+            except Exception as exc:  # noqa: BLE001 — never a bare "Internal Server Error"
+                log.exception("PPPoE test crashed")
+                raise HTTPException(
+                    500, f"PPPoE test could not run ({type(exc).__name__}: {exc})") from exc
 
-    async def _run_renew() -> None:
-        renew_job["ok"] = None
-        renew_job["result"] = {}
-        renew_job["error"] = ""
-        try:
-            result = await wan_renew()  # type: ignore[misc]
-            renew_job["result"] = {
-                "restarted": bool(result.get("restarted")),
-                "state": result.get("state", "unknown"),
-                "detail": result.get("detail", "")}
-            renew_job["ok"] = True
-            log.info("WAN renew finished: %s", renew_job["result"])
-        except Exception as exc:  # noqa: BLE001 — reported to the UI, never lost
-            renew_job["ok"] = False
-            renew_job["error"] = f"WAN renew failed: {exc}"
-            log.error("WAN renew failed: %s", exc)
-        finally:
-            renew_job["task"] = None
+        # A test dial takes as long as a real one (the script dials ppp200 and
+        # pings through it), so it is a job like the renewal is.
+        return await _run_job_or_ack("wan-test", _work)
 
     @app.post("/api/wan/renew", dependencies=[Depends(_require_auth)])
     async def renew_wan() -> dict[str, Any]:
@@ -2911,26 +2980,38 @@ def create_app(
         if st.get("ppp0") != "up":
             raise HTTPException(409, "ppp0 is down — the internet isn't "
                                      "working, nothing to renew")
-        task = renew_job["task"]
-        if task is not None and not task.done():
-            return {"started": False, "running": True}
-        renew_job["task"] = asyncio.create_task(_run_renew())
-        return {"started": True, "running": True}
+        async def _work() -> dict[str, Any]:
+            try:
+                result = await wan_renew()
+            except Exception as exc:  # noqa: BLE001 — reported to the UI
+                log.error("WAN renew failed: %s", exc)
+                raise HTTPException(500, f"WAN renew failed: {exc}") from exc
+            return {"restarted": bool(result.get("restarted")),
+                    "state": result.get("state", "unknown"),
+                    "detail": result.get("detail", "")}
+
+        return await _run_job_or_ack("wan-renew", _work)
 
     @app.get("/api/wan/renew", dependencies=[Depends(_require_auth)])
     async def renew_wan_status() -> dict[str, Any]:
-        """Poll the background renewal started by POST /api/wan/renew.
+        """Alias for GET /api/jobs/wan-renew, kept for the 0.7.0 panel.
 
         ``running`` stays true while the dial/hunt is in flight; when it
         settles, ``ok`` is true and ``result`` holds the restart outcome, or
         ``ok`` is false and ``error`` says why. Safe to poll from a phone on
         the same line — it never touches the dial itself.
         """
-        task = renew_job["task"]
-        return {"running": task is not None and not task.done(),
-                "ok": renew_job["ok"],
-                "result": renew_job["result"],
-                "error": renew_job["error"]}
+        return _job_snapshot("wan-renew")
+
+    @app.get("/api/jobs/{name}", dependencies=[Depends(_require_auth)])
+    async def job_status(name: str) -> dict[str, Any]:
+        """Follow a background action started by one of the POSTs above.
+
+        ``running`` is true while the work is in flight; when it settles
+        ``ok`` says whether it worked and ``result`` (or ``error``) carries
+        what the synchronous endpoint used to return.
+        """
+        return _job_snapshot(name)
 
     @app.post("/api/wan/renew-config", dependencies=[Depends(_require_auth)])
     async def set_wan_renew(body: WanRenewConfig) -> dict[str, Any]:
@@ -3084,10 +3165,15 @@ def create_app(
     @app.post("/api/tailscale/connect", dependencies=[Depends(_require_auth)])
     async def connect_tailscale() -> dict[str, Any]:
         """Connect; when not signed in yet the answer carries the sign-in link."""
-        snap = await asyncio.to_thread(tailscale.connect)
-        if snap.get("state") == "connected":
-            await database.add_event("Tailscale connected", "info")
-        return await _tailscale_payload(snap)
+        async def _work() -> dict[str, Any]:
+            snap = await asyncio.to_thread(tailscale.connect)
+            if snap.get("state") == "connected":
+                await database.add_event("Tailscale connected", "info")
+            return await _tailscale_payload(snap)
+
+        # tailscale up waits for the daemon to settle (polls with sleeps), so
+        # it is followed as a job like the VPN connect it mirrors.
+        return await _run_job_or_ack("tailscale-connect", _work)
 
     @app.post("/api/tailscale/disconnect", dependencies=[Depends(_require_auth)])
     async def disconnect_tailscale(body: TailscaleDisconnect | None = None) -> dict[str, Any]:
@@ -4976,7 +5062,7 @@ def create_app(
     async def trigger_ipv6_probe() -> dict[str, Any]:
         _p6 = _ipv6_probe()
         if _p6 is not None and hasattr(_p6, "probe_now"):
-            return await _p6.probe_now()
+            return await _run_job_or_ack("ipv6-probe", _p6.probe_now)
         raise HTTPException(503, "IPv6 probe subsystem unavailable")
 
     # -- VPN subsystem (Built-in sing-box + Clash API) -----------------------
@@ -4988,13 +5074,19 @@ def create_app(
 
     @app.post("/api/vpn/connect", dependencies=[Depends(_require_auth)])
     async def connect_vpn(body: VpnConnectRequest) -> dict[str, Any]:
-        ok, msg = await _vpn_manager.connect(body.node_id)
-        if not ok:
-            raise HTTPException(400, msg)
-        await database.add_event(f"VPN connected to node #{body.node_id}", "info")
-        _schedule_vpn_apply()
-        _schedule_shaping_sync()
-        return {"ok": True, "message": msg}
+        async def _work() -> dict[str, Any]:
+            ok, msg = await _vpn_manager.connect(body.node_id)
+            if not ok:
+                raise HTTPException(400, msg)
+            await database.add_event(
+                f"VPN connected to node #{body.node_id}", "info")
+            _schedule_vpn_apply()
+            _schedule_shaping_sync()
+            return {"ok": True, "message": msg}
+
+        # connect() verifies the tunnel inside a 30 s budget — longer than a
+        # phone keeps a fetch alive while the line is being rebuilt.
+        return await _run_job_or_ack("vpn-connect", _work)
 
     @app.post("/api/vpn/disconnect", dependencies=[Depends(_require_auth)])
     async def disconnect_vpn() -> dict[str, Any]:
@@ -5342,8 +5434,14 @@ def create_app(
 
     @app.post("/api/updates/install", dependencies=[Depends(_require_auth)])
     async def install_updates() -> dict[str, Any]:
-        """Download + install the latest .deb right away."""
-        return await _updater_or_404().install_latest()
+        """Download + install the latest .deb right away.
+
+        The install itself is an apt run with a ten-minute timeout, so it is a
+        job: the panel used to hold one fetch open for it and gave up with
+        "Failed to fetch" while apt was still working.
+        """
+        updater = _updater_or_404()          # a real 404 must stay a 404
+        return await _run_job_or_ack("update-install", updater.install_latest)
 
     # -- auth -----------------------------------------------------------------
 
