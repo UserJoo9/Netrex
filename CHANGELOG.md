@@ -6,6 +6,11 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [0.7.3] — 2026-12-26
+
+### Fixed
+- **The Updates card no longer stays on "installing" after a finished update.** 0.7.2 installed correctly and the gateway came back on the new version, but the panel could not read the result back: the command it used to ask the system about the finished install was rejected, so it never cleared the "installing" line and never showed the outcome. Fixed, and pinned with a test that checks the exact command. If you already updated to 0.7.2 and the card still says "installing", this version clears it on the next load.
+
 ## [0.7.2] — 2026-12-26
 
 ### Fixed

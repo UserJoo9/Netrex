@@ -768,7 +768,11 @@ class Updater:
         """The transient install unit's own state (empty when unreadable)."""
         try:
             rc, out = self._run_command(
-                ["systemctl", "show", f"--unit={INSTALL_UNIT}", "--no-pager",
+                # The unit is a POSITIONAL argument: `systemctl show` has no
+                # --unit option (it answers "unrecognized option" and the whole
+                # reconcile silently gave up, leaving the card on "installing"
+                # for ever — caught in a real guest, not by a fake).
+                ["systemctl", "show", "--no-pager", INSTALL_UNIT,
                  "--property=LoadState,ActiveState,Result,ExecMainStatus"],
                 timeout=15.0)
         except (OSError, subprocess.SubprocessError):

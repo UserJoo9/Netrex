@@ -954,6 +954,27 @@ def test_reconcile_reports_a_failed_unit_with_its_journal_hint():
     assert any("could not be installed" in e for e in db.events)
 
 
+def test_reconcile_reads_the_unit_with_a_valid_systemctl_command():
+    """`systemctl show --unit=NAME` is not a valid command — it answers
+    "unrecognized option" and every reconcile silently gave up, so the card
+    stayed on "installing" for ever after a real update. Pin the exact argv."""
+    seen = []
+
+    def run_cmd(argv, timeout=15):
+        seen.append(argv)
+        return 0, "LoadState=not-found\nActiveState=inactive\n"
+
+    db = FakeDb()
+    db.settings["updates_state"] = _pending()
+    up = Updater(db, current_version="0.7.2", run_command=run_cmd)
+    run(up.reconcile_install())
+    argv = seen[0]
+    assert argv[0] == "systemctl" and argv[1] == "show"
+    assert updater.INSTALL_UNIT in argv          # positional, as systemctl wants
+    assert not any(a.startswith("--unit") for a in argv)
+    assert json.loads(db.settings["updates_state"]).get("last_attempt")["result"] == "success"
+
+
 def test_reconcile_keeps_the_marker_while_the_unit_runs():
     db = FakeDb()
     db.settings["updates_state"] = _pending()
