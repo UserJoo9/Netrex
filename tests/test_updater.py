@@ -1051,3 +1051,42 @@ def test_a_real_install_error_keeps_its_message():
     res = run(up.install_latest())
     assert res["ok"] is False
     assert "missing a unique" in res["reason"]
+
+
+def test_a_stale_failure_is_corrected_when_the_box_runs_the_target():
+    """His 0.7.3 box showed a 00:07 failure for an install that had landed
+    (recorded by 0.7.0, whose reporter died in the post-install stop). The
+    running version is the truth: the card must stop showing it."""
+    db = FakeDb()
+    db.settings["updates_state"] = json.dumps({"last_attempt": {
+        "at": "2026-12-26T22:07:29+00:00", "version": "0.7.3",
+        "result": "failure", "reason": "the installer was interrupted (signal 15)",
+        "trigger": "manual"}})
+    up = Updater(db, current_version="0.7.3", fetch_json=lambda *a, **k: {})
+    st = run(up.state())
+    assert st["last_attempt"]["result"] == "success", st["last_attempt"]
+    assert any("installed after all" in e for e in db.events)
+
+
+def test_a_real_failure_is_not_talked_out_of():
+    """A failure for a version this box does NOT run is real and stays."""
+    db = FakeDb()
+    db.settings["updates_state"] = json.dumps({"last_attempt": {
+        "at": "2026-12-26T22:07:29+00:00", "version": "0.7.4",
+        "result": "failure", "reason": "install unit exit-code (exit 100)",
+        "trigger": "manual"}})
+    up = Updater(db, current_version="0.7.3", fetch_json=lambda *a, **k: {})
+    st = run(up.state())
+    assert st["last_attempt"]["result"] == "failure"
+    assert not any("installed after all" in e for e in db.events)
+
+
+def test_a_success_record_is_left_alone():
+    db = FakeDb()
+    db.settings["updates_state"] = json.dumps({"last_attempt": {
+        "at": "2026-12-26T22:07:29+00:00", "version": "0.7.3",
+        "result": "success", "reason": "", "trigger": "manual"}})
+    up = Updater(db, current_version="0.7.3", fetch_json=lambda *a, **k: {})
+    st = run(up.state())
+    assert st["last_attempt"]["result"] == "success"
+    assert not any("installed after all" in e for e in db.events)

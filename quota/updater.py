@@ -803,6 +803,41 @@ class Updater:
                 fields[key.strip()] = value.strip()
         return fields
 
+    async def _resolve_stale_failure(self, s: dict[str, Any]) -> None:
+        """Correct a failure record the box has already outgrown.
+
+        A box updated by an older version carries a failure whose cause was
+        that version's own reporter dying in the post-install service stop
+        ("the installer was interrupted (signal 15)") — while the install
+        actually landed. Nothing revisited it, so the card kept showing a
+        failure for a version the box was already running. The running version
+        is the truth: when it matches or beats the recorded target, the attempt
+        resolves to success. A failure for a version the box does NOT run is a
+        real failure and stays exactly as it is.
+        """
+        attempt = _normalize_attempt(s.get("last_attempt"))
+        if not attempt or attempt.get("result") != "failure":
+            return
+        target = str(attempt.get("version") or "")
+        running = self.current_version
+        if not parse_version(target) or not parse_version(running):
+            return
+        if parse_version(running) < parse_version(target):
+            return                      # genuinely not installed: leave it
+        trigger = attempt.get("trigger") or "manual"
+        log.info("update %s is installed (%s): clearing the stale failure record",
+                 target, running)
+        await self._record_attempt(target, "success", "", trigger,
+                                   updates={"last_install": attempt.get("at", ""),
+                                            "latest_version": ""})
+        try:
+            await self.database.add_event(
+                f"Update v{target} was installed after all — this box runs "
+                f"{running} (the earlier failure was the old reporter dying)",
+                "info")
+        except Exception:  # noqa: BLE001
+            log.exception("could not log the corrected update record")
+
     async def reconcile_install(self) -> None:
         """Settle an install that was started detached, after the restart.
 
@@ -816,6 +851,7 @@ class Updater:
             s = await self._get_state()
             pending = s.get("install_pending")
             if not isinstance(pending, dict) or not pending.get("version"):
+                await self._resolve_stale_failure(s)
                 return
             version = str(pending["version"])
             info = await asyncio.to_thread(self._install_unit_state)

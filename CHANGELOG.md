@@ -6,6 +6,11 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [0.7.4] — 2026-12-27
+
+### Fixed
+- **An old failed update no longer stays on the Updates card after that update actually worked.** A box updated by an earlier version — whose reporting died in the post-install stop — kept showing "the installer was interrupted (signal 15)" for a version it was already running. The card now checks what the box is really running every time it loads: if the running version matches or beats the version that "failed", the record is corrected to installed and the warning disappears. A failure for a version the box is not running is a real failure and stays exactly as it is.
+
 ## [0.7.3] — 2026-12-26
 
 ### Fixed
