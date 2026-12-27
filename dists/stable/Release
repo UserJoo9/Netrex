@@ -1,23 +1,23 @@
 Architectures: all
 Codename: stable
 Components: main
-Date: Sat, 26 Dec 2026 12:21:51 +0000
+Date: Sun, 27 Dec 2026 10:09:13 +0000
 Label: Quota Manager
 Origin: Quota Manager
 Suite: stable
 MD5Sum:
- 7d41ab79a5772696e94ff3f69b35eee0              148 Release
- e456f7462c79c35f529723f1cd0b8426            58819 main/binary-all/Packages
- 19c96ed99e9579bdad24f2a41604e7c6             9797 main/binary-all/Packages.gz
+ 625e790a9783bd04b9635263c87a8a49              148 Release
+ 34d7b432c8e546f9f3ba4c3a06636c3c            61107 main/binary-all/Packages
+ 9e0d7b749876b2e81c202106ce0285ac            10160 main/binary-all/Packages.gz
 SHA1:
- a81acbd44595f5f361db864f2bdf2fb460e8323b              148 Release
- 7cbc8053fc36e5b90eb999f7894f806cc20d4174            58819 main/binary-all/Packages
- 5017fd8a2163ecb7c526db45785be9c262598999             9797 main/binary-all/Packages.gz
+ a18ec0b24d56b56df9723e41dc67eb2a5815d59a              148 Release
+ 53b32362eed326ff15610a81f86d4f78feff0289            61107 main/binary-all/Packages
+ 6c0c359791de1f3edeb221a408d30b8c9c353087            10160 main/binary-all/Packages.gz
 SHA256:
- b46efa824b73dd6d60b3f41d3d9f33b16fb049d336fd277f964cc1c820b8c466              148 Release
- de0e00daf0b7cb17a7eed821d3ac4a98d56e71421146951b9416437116367d66            58819 main/binary-all/Packages
- a77a5bbec43d84227c4ac093c9d76dbe26f6df17b863972c2aa4556b2482d633             9797 main/binary-all/Packages.gz
+ c1e14378b347104128b90efea140e3f8a88342e49d035a93182885da8d541f26              148 Release
+ cd504666f617f0f6a855a3b0a44f3e3200394897d7ab41899b7253d5aef7bf42            61107 main/binary-all/Packages
+ de9ee08e9d1164b41d19813ba8dee5e57fb061db79c039ef9c4dfe612ab2e1bb            10160 main/binary-all/Packages.gz
 SHA512:
- 72df0809a34b81bb39b45e29cad00c12d45742e9b78edc69d1b9518deb6ffa7cc87cc4ef6e84602377bca085a989f13d9ca55086646ce0dbca32f7069580ed22              148 Release
- 294842e73dd88668c6238d06c7bcec25440e1f8583699f4501600cee0e495140f0e3cc5ff0dc8f8d61ff6044c27a2591cc4cbe07100d1ab6653017e00ceee1c9            58819 main/binary-all/Packages
- dc6085e554c04faf0071344b6eaa9bdd41d8e78a570d4f74ad568941302e38b9fb17553a327e0fb175df03f200d1069258f61cd10052e0e83273be488084a63a             9797 main/binary-all/Packages.gz
+ e69c62879ae86223946d7ead8fc3e691f55907f96eecc2c5a1e74a3aee74cd007855809d9d607e86870b5d0401f7d9d2c22e8f0da52459c00318e3ddb807e908              148 Release
+ 69584b94cd6045ba9e647e388fce12b2e2b82fb9affc1bade22fbada234599a8c7f8c0c7684e9703b09efebe7e67527676e5f0d7845820726ee03fd822da8816            61107 main/binary-all/Packages
+ 495f3c88bdadb18560cf07228c117844fc9d478e0a45ca0d30be216c91d70cd13247382c0ade7e6cb61ceb8b85d518abc69746697734129c7d9cd1dadd2a016c            10160 main/binary-all/Packages.gz
