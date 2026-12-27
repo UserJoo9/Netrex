@@ -358,11 +358,11 @@ Suggests: miniupnpd-nftables, miniupnpc
 Breaks: quota-manager (<< 0.6.0)
 Replaces: quota-manager (<< 0.6.0)
 Filename: pool/main/n/netrex/netrex_0.7.4_all.deb
-Size: 50853266
-MD5sum: 24392f4a3a7e44db7f6132125ed381f7
-SHA1: a3ff0677de6289d68abeda6af6267fe23efd6942
-SHA256: 5ea6b2543a05ca2a3a34b2990a43598e0403388d3a6d6294787671ca770a6191
-SHA512: 6fd53eb6f9ff918254941c4d194f5354fe8d05b8fdcebda1c5066f63b7703097e706292d0a55c0d9e678282eab060aa5abc54db7f8d8c32f6803321f2f2f3879
+Size: 50865706
+MD5sum: 4e2b722ceb52793e451eda92082700fd
+SHA1: 92a6676f1760e00d2c5871a2b95d855fd8b5f0c0
+SHA256: f8351e7637db223579be6de3798969c4fe62631148fea67858ccd226fafea8f8
+SHA512: c718450fd2b68744e2893a294ad6d8299ef7ac8de012272fba14be84c07a9dd258cdb4ac1563ab3e7468c70d1d2022be4361329d2fe38f4920d2e54eaaaf1ed6
 Homepage: https://github.com/UserJoo9/Netrex
 Description: Fair-split metered-internet quota gateway
  Split a metered internet bundle fairly across users and devices. A person's
@@ -1209,11 +1209,11 @@ Section: oldlibs
 Maintainer: Youssef Alkhodary <youssef.alkhodary@users.noreply.github.com>
 Depends: netrex (>= 0.7.4)
 Filename: pool/main/q/quota-manager/quota-manager_0.7.4_all.deb
-Size: 674
-MD5sum: 4bc2ab73b91e87e60f62a8e631c3866b
-SHA1: aff7687b0c35e74d3c7315103bb5da07524ea0ba
-SHA256: 1cdbb6febf83b47cbfa54b2a3c90bb844f5b2b9d7f38a0dd9680ff7753108fae
-SHA512: d9595ddce1f0245d1610d85902c91d36dc9f0080a20c7864b6d3cceb284bdd6729e843cdb9a49ca5109a00d4111815654ae1adbc605181ffbd4a12e43cb0fb94
+Size: 676
+MD5sum: 91205bbf6ec888073687d304120961bc
+SHA1: 7182c234eb8ad582d10b422c9dd7de1083dc3397
+SHA256: 32e34dcc364f27af4bc18c796535cc2f363ad98b6f26319bb26589121cc80420
+SHA512: 81884d5971dbae22ffd01bf661b08ab715102ce7754cbc6438567c4c3785f143c24a9ed622ea31a425be31524f7ee3985be8d2d1504590eddf3119574679980e
 Homepage: https://github.com/UserJoo9/Netrex
 Description: transitional package - Quota Manager is now Netrex
  This empty package only exists so that existing installs of quota-manager
