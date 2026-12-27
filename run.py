@@ -4585,6 +4585,7 @@ def main() -> None:
                          dns_mode_sync=gateway._apply_dns_mode_now,
                          dhcp_pool_sync=gateway._sync_dhcp_pool,
                          dhcp_defaults=gateway._dhcp_defaults(),
+                         dhcp_lease_file=lambda: cfg.dhcp.lease_file,
                          lan_networks_getter=gateway._lan_networks,
                          lan_binding_repair=lambda: gateway._reconcile_lan_bindings("manual"),
                          rogue_forget=gateway._forget_rogue,

@@ -381,6 +381,17 @@ class SetupComplete(BaseModel):
     new_password: Optional[str] = Field(None, min_length=12)
 
 
+class WizardStateUpdate(BaseModel):
+    """Guided setup wizard: where the user stopped (every field optional)."""
+
+    #: Index into quota.setup_wizard.STEPS the user is on.
+    step: Optional[int] = Field(None, ge=0, le=8)
+    #: True once the whole walk-through finished.
+    completed: Optional[bool] = None
+    #: Set when the user closed the wizard without finishing (resume later).
+    dismissed: Optional[bool] = None
+
+
 class MilestoneNotify(BaseModel):
     """Milestone-page acknowledge: mark a crossed threshold as notified.
 

@@ -6,6 +6,14 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [Unreleased]
+
+### Added
+- **A setup guide in the panel, from the cable to the first device.** After installing, the panel now walks the user through five steps — plug the cable, turn the router's DHCP off, let Netrex serve, get one device onto the network, done — and checks each step itself instead of taking the user's word for it: the cable's link state, a real DHCP request to see who answers, the DHCP/DNS binding, and the first device's lease. A step only unlocks when its check passes, and when it does not, the sentence names the cause ("another address server is still answering: 192.168.1.1") instead of showing an empty device list. Stopping halfway is fine: the guide reopens where it stopped, from the bolt button in the header, and the empty People page offers it directly.
+
+### Fixed
+- **An empty device list now says the devices have not joined yet** instead of "no search results", so a fresh install is not mistaken for a filter with no matches.
+
 ## [0.7.4] — 2026-12-27
 
 ### Fixed

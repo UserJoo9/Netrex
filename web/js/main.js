@@ -13,6 +13,7 @@ import { refreshDrawer, closeDrawer } from "./components/drawer.js";
 import { privacyHidden, setPrivacyHidden } from "./core/i18n.js";
 import { toast } from "./components/toast.js";
 import { maybeWelcome } from "./components/welcome.js";
+import { maybeSetupWizard, openSetupWizardFromMenu } from "./components/setupWizard.js";
 import { passkeyBlocker, hasLocalPasskey, setLocalPasskey, signInWithPasskey, isCancel } from "./core/passkey.js";
 import overview from "./pages/overview.js";
 import people from "./pages/people.js";
@@ -177,6 +178,7 @@ function renderShell() {
         h("div", { class: "top-l" }, h("button", { type: "button", class: "icon-btn menu-btn", "aria-label": t("common.menu"), onclick: () => store.set({ navOpen: !s.navOpen }) }, icon("menu")),
           h("div", {}, h("h1", {}, t("nav." + route.id)), h("p", {}, sub))),
         h("div", { class: "top-actions" },
+          h("button", { type: "button", class: "icon-btn", "aria-label": t("wiz.open"), title: t("wiz.open"), onclick: () => openSetupWizardFromMenu(refresh) }, icon("bolt")),
           h("div", { class: "seg", role: "group", "aria-label": t("common.language") },
             h("button", { type: "button", class: lang === "ar" ? "on" : "", "aria-pressed": String(lang === "ar"), onclick: () => setLangTo("ar") }, "ع"),
             h("button", { type: "button", class: lang === "en" ? "on" : "", "aria-pressed": String(lang === "en"), onclick: () => setLangTo("en") }, "EN")),
@@ -241,6 +243,7 @@ async function boot() {
   reportBrowserTime();
   await refresh();
   maybeWelcome(refresh);
+  maybeSetupWizard(refresh);
   startLiveShare();
   // Identical snapshots (nothing changed in the last 5 s) are dropped instead of rebuilding the page.
   let lastSnap = "";

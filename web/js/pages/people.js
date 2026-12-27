@@ -6,6 +6,7 @@ import { ov, loadLive } from "../core/overviewData.js";
 import { actions } from "../core/actions.js";
 import { toast } from "../components/toast.js";
 import { openAddUser, openAddDevice } from "../components/peopleDialogs.js";
+import { openSetupWizardFromMenu } from "../components/setupWizard.js";
 import { api } from "../core/api.js";
 import { activeFocus, consumeScroll } from "../core/focus.js";
 import { deviceLabel, personLabel, quotaState } from "../core/display.js";
@@ -57,7 +58,15 @@ export default function people(ctx) {
     const q = query.trim().toLowerCase();
     const users = all.filter((u) => is[filter](u) && (!q || personLabel(u).toLowerCase().includes(q) ||
       (u.devices || []).some((x) => deviceLabel(x).toLowerCase().includes(q) || (x.mac || "").toLowerCase().includes(q) || (x.ip || "").includes(q))));
-    body.replaceChildren(...(users.length ? users.map((u) => row(u)) : [h("div", { class: "empty" }, h("b", {}, t("pp.empty")), h("span", {}, t("pp.empty.sub")))]));
+    // An empty list on a fresh box is where setup actually gets stuck: the
+    // user followed the steps and sees nothing. Say that, and offer the guide
+    // right here instead of the "no search results" message.
+    const fresh = all.length === 0;
+    const empty = h("div", { class: "empty" },
+      h("b", {}, t(fresh ? "pp.none.yet" : "pp.empty")),
+      h("span", {}, t(fresh ? "pp.none.yet.sub" : "pp.empty.sub")),
+      fresh ? h("button", { class: "btn", type: "button", onclick: () => openSetupWizardFromMenu(() => ctx.refresh()) }, t("wiz.open")) : null);
+    body.replaceChildren(...(users.length ? users.map((u) => row(u)) : [empty]));
   };
   function row(u) {
     const st = userStatus(u), devs = [...(u.devices || [])].filter((x) => !x.archived).sort((a, b) => (b.gateway ? 1 : 0) - (a.gateway ? 1 : 0)), isOpen = openIds.has(u.id);

@@ -446,3 +446,21 @@ details.field summary{cursor:pointer;font-weight:600;font-size:13px;margin-botto
 .spin{display:inline-block;flex:none;width:14px;height:14px;border:2px solid var(--line);border-top-color:var(--accent,currentColor);border-radius:50%;animation:wanspin .8s linear infinite}@keyframes wanspin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spin{animation-duration:2.4s}}
 
 .upd-pre{margin:6px 0 0;padding-inline-start:20px;display:grid;gap:8px;font-size:13px;line-height:1.55}
+
+/* Guided setup wizard (web/js/components/setupWizard.js) */
+.wiz-dots{display:flex;gap:8px;align-items:center;justify-content:center;margin:0 0 2px}
+.wiz-dot{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;background:var(--surface-3);color:var(--text-3);border:1px solid var(--line-2)}
+.wiz-dot.on{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+.wiz-dot.done{background:color-mix(in srgb,var(--ok) 18%,transparent);color:var(--ok);border-color:transparent}
+.wiz-head{display:flex;flex-direction:column;gap:3px}
+.wiz-head b{font-size:15.5px}
+.wiz-head .sub{font-size:12.5px;color:var(--text-3)}
+.wiz-say{margin:0;font-size:13.5px;line-height:1.75;color:var(--text-2)}
+.wiz-actions{display:flex;gap:10px;flex-wrap:wrap}
+.wiz-hint{font-size:12.5px;color:var(--text-3);line-height:1.7;padding:10px 12px;border-radius:12px;background:var(--surface-3)}
+.wiz-status{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border-radius:14px;background:var(--surface-3);border:1px solid var(--line);font-size:13px;line-height:1.7}
+.wiz-status.ok{border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
+.wiz-status.warn{border-color:color-mix(in srgb,var(--warn) 45%,transparent)}
+.wiz-status .chip{flex:none;margin-top:2px}
+.wiz-next{display:flex;gap:10px;flex-wrap:wrap}
+.wiz-foot{justify-content:space-between}

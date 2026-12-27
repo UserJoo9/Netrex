@@ -208,6 +208,8 @@ sh /tmp/install_openwrt.sh
 
 ## First setup
 
+The panel now carries a **setup guide** (bolt button in the header) that walks these steps one at a time and checks each one itself — the cable's link, who answers DHCP on the network, and the first device appearing. The steps below are the same thing, written out.
+
 **1. Turn off DHCP on your router.** Open your router's page (usually `http://192.168.1.1`), find *DHCP / LAN* and switch DHCP **off**. Keep **Wi-Fi** and **NAT** on. Also turn off **IPv6 / Router Advertisement** if you see it.
 
 **2. Reconnect your devices** (toggle airplane mode or Wi-Fi) so they get a new address from the gateway.

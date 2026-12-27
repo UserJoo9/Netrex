@@ -63,6 +63,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
                          LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
                          NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, ProfileUpdate, RechargeCreate, SetupComplete,
+                         WizardStateUpdate,
                          StaticLeaseCreate,
                          TopUpRequest, TotpEnableRequest,
                          UpdateSettings, UserCreate, UserUpdate,
@@ -495,6 +496,7 @@ def create_app(
     dns_mode_sync: Optional[Callable[[], object]] = None,
     dhcp_pool_sync: Optional[Callable[[], object]] = None,
     dhcp_defaults: Optional[dict] = None,
+    dhcp_lease_file: Optional[Callable[[], str]] = None,
     lan_networks_getter: Optional[Callable[[], list[str]]] = None,
     shaping_state_getter: Optional[Callable[[], dict]] = None,
     active_ips_getter: Optional[Callable[[], Optional[set[str]]]] = None,
@@ -4276,6 +4278,84 @@ def create_app(
         await service.mark_setup_complete()
         await database.add_event("First-run setup completed", "info")
         return {"ok": True}
+
+    # -- guided setup wizard ---------------------------------------------------
+    #
+    # The setup steps are prose in the README, so a user who follows them and
+    # still sees no devices has no way to tell which step went wrong. Every
+    # step here has a check the box can actually run (cable link, a real DHCP
+    # probe, the dnsmasq binding, a lease from a client), and the state is
+    # stored so a half-finished walk-through resumes where it stopped.
+
+    async def _wizard_state() -> dict[str, Any]:
+        from quota import setup_wizard as sw
+        raw = await database.get_setting(sw.SETTING_KEY, "")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        return sw.normalize_state(parsed)
+
+    async def _wizard_save(state: dict[str, Any]) -> dict[str, Any]:
+        from quota import setup_wizard as sw
+        await database.set_setting(sw.SETTING_KEY, json.dumps(state))
+        return state
+
+    def _wizard_lan() -> tuple[str, str, str]:
+        d = _dhcp_defaults()
+        iface = lan_interface_getter() if lan_interface_getter else ""
+        return (iface or "", d.get("gateway_ip") or "", d.get("subnet") or "")
+
+    async def _wizard_checks() -> dict[str, Any]:
+        from quota import setup_wizard as sw
+        iface, gateway_ip, subnet = _wizard_lan()
+        live = holder.get()
+        binding = (getattr(live, "wan_status", None) or {}).get("lan_binding") or {}
+        devices = [{"name": d.name, "mac": d.mac}
+                   for d in await database.list_devices()]
+        lease_file = dhcp_lease_file() if dhcp_lease_file else None
+        return await asyncio.to_thread(
+            sw.evaluate, iface=iface, gateway_ip=gateway_ip, subnet=subnet,
+            binding=binding, devices=devices, lease_file=lease_file)
+
+    @app.get("/api/wizard", dependencies=[Depends(_require_auth)])
+    async def get_wizard() -> dict[str, Any]:
+        from quota import setup_wizard as sw
+        return {"state": await _wizard_state(),
+                "checks": await _wizard_checks(),
+                "steps": list(sw.STEPS)}
+
+    @app.post("/api/wizard/probe", dependencies=[Depends(_require_auth)])
+    async def wizard_probe() -> dict[str, Any]:
+        """Ask the segment who hands out addresses (a DISCOVER, ~4 s).
+
+        A DISCOVER takes no lease from anyone, so this cannot disturb the
+        network even when another server answers.
+        """
+        from quota import setup_wizard as sw
+        iface, gateway_ip, _subnet = _wizard_lan()
+        probe = await asyncio.to_thread(
+            sw.probe_dhcp, iface, gateway_ip=gateway_ip)
+        return {"probe": probe.as_dict(), "checks": await _wizard_checks()}
+
+    @app.post("/api/wizard/state", dependencies=[Depends(_require_auth)])
+    async def set_wizard_state(body: WizardStateUpdate) -> dict[str, Any]:
+        state = await _wizard_state()
+        if not state.get("started_at"):
+            state["started_at"] = _dt.datetime.now().astimezone().isoformat(
+                timespec="seconds")
+        if body.step is not None:
+            state["step"] = int(body.step)
+        if body.completed is not None:
+            state["completed"] = bool(body.completed)
+            if body.completed:
+                state["dismissed_at"] = ""
+                state["last_step"] = "done"
+        if body.dismissed is not None:
+            state["dismissed_at"] = (
+                _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+                if body.dismissed else "")
+        return {"state": await _wizard_save(state)}
 
     # -- guest mode ------------------------------------------------------------
 
