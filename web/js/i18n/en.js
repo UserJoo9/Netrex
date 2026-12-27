@@ -1673,6 +1673,7 @@ export default {
   "wiz.probe.we": "The router's DHCP is off and Netrex answered. Good.",
   "wiz.probe.foreign": "Another address server is still answering: {servers}. That is your router - turn its DHCP off and check again.",
   "wiz.probe.none": "Nobody answered: the router's DHCP is off and Netrex is not serving. Check the next step.",
+  "wiz.probe.none.butserving": "Nothing else answered, and Netrex is serving addresses. Good.",
   "wiz.probe.unavailable": "This box could not run the check, but you can carry on and watch for devices.",
   "wiz.serving.serving": "Netrex is serving addresses.",
   "wiz.serving.dhcp-down": "The address service is not running. Press repair.",

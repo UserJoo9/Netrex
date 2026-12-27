@@ -51,8 +51,13 @@ function verdict(step) {
       const who = ((p.data || {}).foreign || []).join(", ");
       return { ok: false, tone: "warn", text: fill(t("wiz.probe.foreign"), { servers: iso(who || "?") }) };
     }
-    if (p.code === "probe-unavailable") return { ok: false, tone: "warn", text: t("wiz.probe.unavailable"), degraded: true };
+    if (p.degraded || p.code === "probe-unavailable" || p.code === "probe-unreliable")
+      return { ok: false, tone: "warn", text: t("wiz.probe.unavailable"), degraded: true };
     if (p.code === "no-card") return { ok: false, tone: "warn", text: t("wiz.cable.no-card") };
+    // Nothing answered, but Netrex is serving and the binding is healthy:
+    // our own offer was probably filtered. Do not strand the user here.
+    if (p.code === "nobody-serving" && c.serving && c.serving.ok)
+      return { ok: true, tone: "ok", text: t("wiz.probe.none.butserving") };
     return { ok: false, tone: "warn", text: t("wiz.probe.none") };
   }
   if (step === 2) {

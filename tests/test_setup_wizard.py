@@ -217,12 +217,14 @@ def test_probe_with_no_answer_is_a_failure_not_a_pass():
     assert not check.ok and check.code == "nobody-serving"
 
 
-def test_probe_falls_back_when_port_68_is_taken():
+def test_probe_on_an_ephemeral_port_is_not_trusted():
     sock = FakeSocket([], bind_error=OSError("address in use"))
     check = sw.probe_dhcp("eth1", gateway_ip="192.168.2.1",
                           socket_factory=factory(sock))
-    # bind(68) failed, the ephemeral bind succeeded, and nobody answered.
-    assert check.code == "nobody-serving"
+    # bind(68) failed, so no reply could reach us: never report "nobody
+    # answered" from a probe that was listening on the wrong port.
+    assert check.code == "probe-unreliable"
+    assert check.degraded
     assert sock.bound == ("0.0.0.0", 0)
 
 

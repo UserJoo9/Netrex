@@ -220,10 +220,16 @@ def probe_dhcp(iface: str, *, gateway_ip: str = "", uplink_ip: str = "",
                             iface.encode())
         except (AttributeError, OSError):
             pass                      # non-Linux / no permission: best effort
+        # Servers answer the DHCP client port; anywhere else we would be
+        # listening on a port no reply is sent to. If 68 is taken (another
+        # DHCP client on the box), the probe is not trustworthy and says so
+        # instead of reporting "nobody answered".
+        on_client_port = True
         try:
             sock.bind(("0.0.0.0", 68))
         except OSError:
             sock.bind(("0.0.0.0", 0))
+            on_client_port = False
         xid = random.randrange(1, 2 ** 32)
         sock.sendto(build_discover(xid, mac or _own_mac(iface)),
                     ("255.255.255.255", 67))
@@ -276,6 +282,10 @@ def probe_dhcp(iface: str, *, gateway_ip: str = "", uplink_ip: str = "",
     if mine:
         return Check(True, "we-serve",
                      "no other DHCP server answered, and Netrex did", data)
+    if not on_client_port:
+        return Check(False, "probe-unreliable",
+                     "the DHCP client port (68) is already in use on this box, "
+                     "so an answer could not be received", data, degraded=True)
     return Check(False, "nobody-serving",
                  "nothing answered: the router's DHCP is off and Netrex is "
                  "not handing out addresses", data)
