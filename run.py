@@ -42,9 +42,14 @@ import socket
 import subprocess
 import tempfile
 import time
+from dataclasses import replace
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from quota import lan_interface as _lan_if
+from quota.lan_interface import LanRequest, LanResolutionError, LanSelection
+from quota.startup_health import _SYS_NET
 
 import uvicorn
 
@@ -266,6 +271,43 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument("--debug", action="store_true", help="enable debug logging")
     return p.parse_args()
+
+
+def _resolve_kwargs(run: Callable[[list[str]], tuple[int, str]],
+                    sysfs_net: Optional[Path]) -> dict[str, object]:
+    kwargs: dict[str, object] = {"run": run}
+    if sysfs_net is not None:
+        kwargs["sysfs_net"] = sysfs_net
+    return kwargs
+
+
+def resolve_lan_pinned(cfg: object, request: "LanRequest", *,
+                       wan_interface: str = "",
+                       run: Optional[Callable[[list[str]], tuple[int, str]]] = None,
+                       sysfs_net: Optional[Path] = None) -> "LanSelection":
+    """Resolve the LAN card, honouring the card pinned in the configuration.
+
+    ``dhcp.interface`` / ``shaping.interface`` is the admin's choice, and it
+    used to be ignored: the card was always auto-picked, so on a box with two
+    wired cards the box served DHCP on whichever card it liked, not the one
+    configured. A stale pin (card renamed, cable moved to another port) must
+    never strand the box, so auto-pick stays the fallback.
+    """
+    run = run or _default_run_command
+    # Looked up on the module, not bound here: tests (and anything else) patch
+    # quota.lan_interface.resolve_lan. sysfs_net is only forwarded when the
+    # caller chose one, so a caller's own resolve_lan keeps working.
+    pinned = str(getattr(getattr(cfg, "dhcp", None), "interface", "") or
+                 getattr(getattr(cfg, "shaping", None), "interface", "") or "").strip()
+    uplink = (wan_interface or "").strip()
+    if pinned and pinned != uplink:
+        try:
+            return _lan_if.resolve_lan(replace(request, requested=pinned),
+                                       **_resolve_kwargs(run, sysfs_net))
+        except _lan_if.LanResolutionError as exc:
+            log.warning("configured LAN card %s is unusable (%s); falling back "
+                        "to auto-pick", pinned, exc)
+    return _lan_if.resolve_lan(request, **_resolve_kwargs(run, sysfs_net))
 
 
 class Gateway:
@@ -931,8 +973,6 @@ class Gateway:
             ensure_nat_table, ensure_network_infrastructure)
         from quota.dnsmasq_binding import (FragmentUpdate, describe_binding_problem,
                                        probe_dhcp_binding)
-        from quota.lan_interface import LanRequest, resolve_lan, LanResolutionError
-        from quota.startup_health import _SYS_NET
 
         # -- never sleep: a suspended gateway takes the internet down ---------
         if getattr(self.cfg.engine, "prevent_sleep", True):
@@ -1001,8 +1041,9 @@ class Gateway:
         selection = None
         for attempt in range(5):
             try:
-                selection = resolve_lan(request, run=_default_run_command,
-                                        sysfs_net=_SYS_NET)
+                selection = resolve_lan_pinned(
+                    self.cfg, request, wan_interface=request.wan_interface,
+                    run=_default_run_command, sysfs_net=_SYS_NET)
                 break
             except LanResolutionError as exc:
                 if "no active wired" not in str(exc) or attempt == 4:
@@ -1181,7 +1222,6 @@ class Gateway:
 
     async def _reconcile_lan_bindings(self, reason: str = "tick") -> dict[str, object]:
         """Converge addresses, dnsmasq, config and tc on the same active link."""
-        from quota.lan_interface import LanRequest, LanResolutionError, resolve_lan
         from quota.dnsmasq_binding import (FragmentUpdate, describe_binding_problem,
                                        probe_dhcp_binding)
         from quota.startup_health import ensure_network_infrastructure
@@ -1194,13 +1234,14 @@ class Gateway:
             wan_interface = await self.database.get_setting("wan_if", "")
             self._wan_interface = wan_interface
             selection = await asyncio.to_thread(
-                resolve_lan,
+                resolve_lan_pinned, self.cfg,
                 LanRequest(
                     gateway_ip=self.cfg.dhcp.gateway_ip,
                     uplink_ip=getattr(self.cfg.dhcp, "uplink_ip", "") or "",
                     last_applied=getattr(self.cfg.shaping, "interface", "") or "",
                     wan_interface=wan_interface,
                 ),
+                wan_interface=wan_interface,
                 run=_default_run_command,
             )
         except LanResolutionError as exc:
