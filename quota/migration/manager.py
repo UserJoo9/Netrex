@@ -21,6 +21,7 @@ import shlex
 import socket
 import ssl
 import struct
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -521,6 +522,12 @@ class MigrationManager:
         m = await recv_sealed(r, sealer, b"O", timeout=120)
         if not isinstance(m, dict) or m.get("t") != "released":
             raise MigrationError("old server did not release the network")
+        # The old box has NOT let go yet: it waits for this ack, because
+        # releasing removes the address this channel runs on.
+        try:
+            await send_sealed(w, sealer, {"t": "released_ack"})
+        except Exception:  # noqa: BLE001 - the release still stands
+            log.debug("could not ack the release", exc_info=True)
         s.step("old server released the network: " + ", ".join(m.get("steps", [])))
         s.state = "installing"
         dhcp = getattr(self.cfg, "dhcp", None)
@@ -533,7 +540,8 @@ class MigrationManager:
         ident.epoch = int(m.get("epoch", ident.epoch)) + 1
         ident.network_id = str(m.get("network_id") or ident.network_id)
         ident.takeover = {
-            "peer_addr": s.peer.get("addr"), "peer_port": int(s.peer.get("port") or PAIR_PORT),
+            "peer_addr": m.get("health_addr") or s.peer.get("addr"),
+            "peer_port": int(s.peer.get("port") or PAIR_PORT),
             "peer_pub": C.b64e(s.peer_pub), "session_id": C.b64e(s.secrets.session_id),
             "peer_hostname": s.peer.get("hostname"), "started": time.time(),
             "steps": s.steps[-30:], "summary": s.summary,
@@ -626,6 +634,28 @@ class MigrationManager:
             if not problems or time.monotonic() > deadline:
                 return problems
             await asyncio.sleep(3)
+
+    def _lan_link_local(self) -> str:
+        """The box's IPv6 link-local on the LAN card, which survives release.
+
+        After a hand-over the old box has no IPv4 on the client LAN any more,
+        but every card keeps its fe80:: address - so that is what the new box
+        reports its health to.
+        """
+        iface = (getattr(self.hostnet, "lan_iface", "") or "").strip()
+        try:
+            out = subprocess.run(["ip", "-6", "-o", "addr", "show", "scope", "link"],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or parts[1] != iface:
+                continue
+            addr = parts[3].split("/")[0]
+            if addr:
+                return f"{addr}%{iface}"
+        return ""
 
     async def _report_health(self, tk: dict, healthy: bool, problems: list[str]) -> bool:
         body = C.sign_message(self.store.key(), {
@@ -791,10 +821,20 @@ class MigrationManager:
             self.frozen = False
             raise MigrationError("new box rejected the data: " + str(m.get("error") if isinstance(m, dict) else ""))
         s.step("new box verified the data; releasing the network")
+        # Announce BEFORE letting go: release() removes the LAN address this
+        # channel runs on, so a message sent after it never arrives and the new
+        # box sat waiting for a "released" that was already sent.
+        await send_sealed(w, s.sealer, {"t": "released", "epoch": self.identity.epoch,
+                                        "network_id": self.identity.network_id, "steps": [],
+                                        "health_addr": self._lan_link_local()})
+        try:
+            ack = await recv_sealed(r, s.sealer, b"N", timeout=10)
+            if not isinstance(ack, dict) or ack.get("t") != "released_ack":
+                log.warning("migration[old]: new box did not ack the release")
+        except Exception:  # noqa: BLE001 - never block the handover on the ack
+            log.warning("migration[old]: no release ack from the new box")
         steps = await asyncio.to_thread(self.hostnet.release)
         self.store.set_role(ROLE_STANDBY)
-        await send_sealed(w, s.sealer, {"t": "released", "epoch": self.identity.epoch,
-                                        "network_id": self.identity.network_id, "steps": steps})
         for st in steps:
             s.step("network: " + st)
         s.state = "waiting_health"
