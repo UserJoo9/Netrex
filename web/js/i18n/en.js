@@ -523,6 +523,7 @@ export default {
   "add.done": "Added",
   "add.dev": "Add device",
   "add.dev.sub": "New devices from DHCP appear on their own. Add one by MAC if you need to.",
+  "add.dev.mac.hint": "Six pairs of hex digits, like aa:bb:cc:dd:ee:ff. Dashes are fine, they are converted.",
   "add.dev.name": "Device name",
   "add.dev.owner": "Belongs to",
   "add.dev.newuser": "New person…",

@@ -152,7 +152,10 @@ export default function people(ctx) {
       h("div", { class: "lhead" }, h("span"), h("span", {}, t("pp.col.user")), h("span", {}, t("pp.col.usage")), h("span", {}, t("pp.col.status")), h("span", {}, t("pp.col.access"))),
       body),
     gatewayUser ? h("section", { class: "card list-card", style: { "margin-top": "16px" } },
-      h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("pp.gateway.section")), h("span", { class: "sub" }, t("pp.gateway.not_counted")))),
+      // .list-card has no padding of its own (its rows carry it), so this
+      // header needs the card's padding or it sits flush against the edge.
+      h("header", { class: "card-h", style: { padding: "16px 16px 4px" } },
+        h("div", {}, h("h3", {}, t("pp.gateway.section")), h("span", { class: "sub" }, t("pp.gateway.not_counted")))),
       row(gatewayUser)) : null,
     mergeCard,
     archivedCard,

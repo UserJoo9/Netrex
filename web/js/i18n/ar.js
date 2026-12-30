@@ -522,6 +522,7 @@ export default {
   "add.done": "اتضاف",
   "add.dev": "إضافة جهاز",
   "add.dev.sub": "الأجهزة الجديدة بتظهر لوحدها من الـ DHCP. ضيف جهاز بالـ MAC لو محتاج.",
+  "add.dev.mac.hint": "ستة أزواج من الأرقام والحروف، مثل aa:bb:cc:dd:ee:ff. الشرطات مقبولة وبتتحول لوحدها.",
   "add.dev.name": "اسم الجهاز",
   "add.dev.owner": "تابع لـ",
   "add.dev.newuser": "شخص جديد…",

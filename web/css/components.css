@@ -220,6 +220,10 @@
 .field{display:flex;flex-direction:column;gap:6px}
 .field label{font-size:12px;color:var(--text-3);font-weight:500}
 .input,.select{height:40px;padding:0 12px;border-radius:11px;background:var(--surface-2);border:1px solid var(--line-2);width:100%;font-size:13.5px}
+/* The height belongs to the closed control only: inherited by the popup it made
+   macOS draw one enormous option with the list spilling down the dialog. */
+select.select{line-height:normal}
+select.select option{height:auto;min-height:0;line-height:1.45;padding:6px 10px;background:var(--surface-2);color:var(--text)}
 textarea.input{height:auto;min-height:120px;padding:10px 12px;resize:vertical;font-family:var(--mono);font-size:12.5px;direction:ltr;text-align:left}
 .input:focus,.select:focus{border-color:var(--accent);outline:none;box-shadow:0 0 0 3px var(--accent-soft)}
 .input.ltr{direction:ltr;text-align:left}

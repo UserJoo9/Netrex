@@ -442,3 +442,22 @@ def test_reload_reports_failed_validation(monkeypatch):
     monkeypatch.setattr(dr.subprocess, "run", fake_run)
     assert manager._reload() is False
     assert calls == [["dnsmasq", "--test"]]  # never restarted
+
+
+def test_the_ultra_preset_points_at_a_source_that_still_exists():
+    # HaGeZi stopped publishing hosts/ on 1 August 2026 and the old address
+    # answers 404, which quietly halved the Ultra tier's coverage.
+    from quota.dns_rules import PRESETS
+
+    ultra = PRESETS["adblock-ultra"]
+    assert not any("/hosts/pro.txt" in u for u in ultra.urls)
+    assert any("hagezi" in u and "/adblock/pro.txt" in u for u in ultra.urls)
+    # it mixes adblock and hosts sources, so each file has to be sniffed
+    assert ultra.format == "auto"
+
+
+def test_an_adblock_source_next_to_hosts_sources_still_parses():
+    from quota.dns_rules import compile_source_text
+
+    abp = "||ads.example^\n||tracker.example^$third-party\n"
+    assert compile_source_text(abp, "auto") == {"ads.example", "tracker.example"}

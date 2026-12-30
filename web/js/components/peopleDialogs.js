@@ -30,7 +30,11 @@ export function openAddUser(refresh) {
 }
 
 export function openAddDevice(users, refresh) {
-  const mac = h("input", { class: "input ltr", required: true, placeholder: "aa:bb:cc:dd:ee:ff", spellcheck: "false" });
+  const mac = h("input", { class: "input ltr", required: true, placeholder: "aa:bb:cc:dd:ee:ff",
+    spellcheck: "false", autocomplete: "off", inputmode: "text",
+    pattern: "^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$",
+    title: t("n.mac.bad"),
+    onblur: () => { mac.value = mac.value.trim().toLowerCase().replace(/-/g, ":"); } });
   const name = h("input", { class: "input" });
   const owner = h("select", { class: "select" }, h("option", { value: "" }, t("add.dev.newuser")), users.filter((u) => !u.protected).map((u) => h("option", { value: String(u.id) }, u.name)));
   const uname = h("input", { class: "input", placeholder: t("add.dev.uname.ph") });
@@ -38,7 +42,7 @@ export function openAddDevice(users, refresh) {
   owner.onchange = () => { unameField.hidden = owner.value !== ""; };
   const q = quotaFields(), down = numIn(), up = numIn();
   openDialog({ title: t("add.dev"), sub: t("add.dev.sub"), submitLabel: t("add.submit"),
-    content: [f(t("dr.mac"), mac), f(t("add.dev.name"), name), f(t("add.dev.owner"), owner), unameField, ...q.nodes, h("div", { class: "form-row" }, f(t("dr.limit.down"), down), f(t("dr.limit.up"), up))],
+    content: [f(t("dr.mac"), mac, t("add.dev.mac.hint")), f(t("add.dev.name"), name), f(t("add.dev.owner"), owner), unameField, ...q.nodes, h("div", { class: "form-row" }, f(t("dr.limit.down"), down), f(t("dr.limit.up"), up))],
     onSubmit: async () => {
       const body = { mac: mac.value.trim().toLowerCase().replace(/-/g, ":"), name: name.value.trim(), quota_mode: q.mode.value, limit_down_mbps: nn(down), limit_up_mbps: nn(up) };
       if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(body.mac)) throw new Error(t("n.mac.bad"));

@@ -91,11 +91,14 @@ _register(Preset(
     description=("Aggressive multi-engine blocklist: blocks web banners, video pre-rolls, "
                  "mobile app ads, popups, smart TV telemetry, and tracking networks."),
     urls=[
-        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/hosts/pro.txt",
+        # HaGeZi dropped the hosts/ directory on 1 August 2026 (it answers 404);
+        # the PRO list lives in adblock/ now and is served as ||domain^ rules.
+        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt",
         "https://raw.githubusercontent.com/anudeepND/blacklist/master/adservers.txt",
         "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
     ],
-    format="hosts",
+    # one adblock source next to two hosts sources: sniff each file
+    format="auto",
 ))
 _register(Preset(
     id="ads-tracking",
