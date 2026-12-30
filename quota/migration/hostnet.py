@@ -139,6 +139,36 @@ class HostNetwork:
             except OSError:
                 pass
 
+    def scrub_gateway_elsewhere(self) -> list[str]:
+        """Remove the gateway address from any card that is not the LAN card.
+
+        It is left behind when the LAN card is re-pinned, or when a box took the
+        network on the card it auto-picked and was then pointed at another one.
+        Two cards holding 192.168.2.1 send the box's own traffic to itself: the
+        panel stops answering at that address and every request looks like a
+        dead connection.
+        """
+        steps: list[str] = []
+        if not (self.gateway_ip and self.lan_iface):
+            return steps
+        rc, out = self.run(["ip", "-o", "-4", "addr", "show"])
+        if rc != 0:
+            return steps
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            iface, addr = parts[1].rstrip(":"), parts[3]
+            if iface in ("lo", self.lan_iface):
+                continue
+            if addr.split("/")[0] != self.gateway_ip:
+                continue
+            rc2, _ = self.run(["ip", "addr", "del", addr, "dev", iface])
+            if rc2 == 0:
+                steps.append(f"removed a stale {self.gateway_ip} from {iface}")
+                log.warning("migration: removed a stale %s from %s", self.gateway_ip, iface)
+        return steps
+
     def release(self) -> list[str]:
         steps: list[str] = []
         self.no_redirects()
@@ -158,6 +188,7 @@ class HostNetwork:
     def take(self) -> tuple[bool, list[str]]:
         steps: list[str] = []
         self.no_redirects()
+        steps.extend(self.scrub_gateway_elsewhere())
         owner = "" if self.has_gateway_ip() else probes.arp_probe(self.lan_iface, self.gateway_ip)
         if owner:
             steps.append(f"{self.gateway_ip} is still used by {owner} - not taking it")
@@ -185,6 +216,7 @@ class HostNetwork:
     def ensure_standby(self) -> None:
         """Boot in standby: DHCP must be off and the gateway IP must not be ours."""
         self.no_redirects()
+        self.scrub_gateway_elsewhere()
         if self.write_standby_fragment():
             self.restart_dnsmasq()
         if self.gateway_ip and self.lan_iface and self.has_gateway_ip():
