@@ -1,4 +1,5 @@
 import { h, icon } from "../core/dom.js";
+import { mdLite } from "../core/markdown.js";
 import { t, iso } from "../core/i18n.js";
 import { api } from "../core/api.js";
 import { runJob } from "../core/jobs.js";
@@ -8,21 +9,7 @@ import { toast } from "../components/toast.js";
 import { updateResult, preUpdateBody } from "../components/updateNotice.js";
 import { passkeyBlocker, createPasskey, deviceLabel, setLocalPasskey, isCancel } from "../core/passkey.js";
 
-// Release notes are Markdown; render the few constructs they use as DOM nodes (never innerHTML).
-// Each block gets dir="auto" so English notes read left-to-right even inside the Arabic UI.
-const inlineMd = (txt) => txt.split(/(\*\*[^*]+\*\*|`[^`]+`)/).filter(Boolean).map((p) =>
-  p.startsWith("**") ? h("strong", {}, p.slice(2, -2)) : p.startsWith("`") ? h("code", {}, p.slice(1, -1)) : p);
-export function mdLite(body) {
-  return String(body || "").split("\n").map((raw) => raw.replace(/\s+$/, "")).filter((l) => l.trim()).map((l) => {
-    const head = l.match(/^#{2,4}\s+(.*)$/) || l.match(/^([A-Za-z\u0600-\u06FF ]{2,24}):$/);
-    if (head) return h("div", { class: "cl-h", dir: "auto" }, ...inlineMd(head[1]));
-    const li = l.match(/^\s*[-*]\s+(.*)$/);
-    if (li) return h("div", { class: "cl-li", dir: "auto" }, ...inlineMd(li[1]));
-    return h("div", { class: "cl-p", dir: "auto" }, ...inlineMd(l.trim()));
-  });
-}
-
-
+// Release notes are Markdown; the renderer lives in core/markdown.js.
 const field = (label, control, hint) => h("div", { class: "field" }, h("label", {}, label), control, hint ? h("span", { class: "sub" }, hint) : null);
 const fail = (e) => toast(`${t("dr.failed")}: ${e.message}`, "bad");
 

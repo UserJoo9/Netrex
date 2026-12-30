@@ -6,6 +6,39 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [0.7.5] — 2026-12-30
+
+### Added
+- **The first screen asks what this machine is for.** A fresh install no longer assumes it is the
+  server: it stays completely inert - no gateway address, no DHCP, no promotion - until the person
+  answers two questions on the first page of the panel: their own admin password (no factory
+  default to guess, and no terminal command), and whether this box serves the network or takes
+  over from the box that already does. The takeover choice shows the box it found on the network.
+- **A box that already has a server cannot be made to serve it.** Choosing "this box serves the
+  network" while another box is serving is refused with a plain sentence telling the person to
+  take over from it instead, and the box stays inert.
+
+### Fixed
+- **The hand-off now finishes.** The old box announced the release only after it had already
+  removed the LAN address the connection ran on, so the message never arrived: the new box waited
+  two minutes and gave up while the old box took the network back. It announces first and waits
+  for the new box to confirm, and the health report goes to the old box's link-local address,
+  which survives the hand-over.
+- **A fresh box installed before its cable was plugged in no longer claims the network.** "Fresh"
+  is now an explicit install state, cleared only by a completed take-over or by the person saying
+  this box serves, so a DHCP lease from the old box cannot make it look like an established server.
+- **A new box that dies mid-transfer no longer freezes the old one.** The old box kept serving but
+  blocked admin edits for minutes while it wrote into a socket nobody read; every transfer step is
+  now bounded, and it unfreezes and says the new box stopped answering.
+
+### بالعربي
+- **أول صفحة في الجهاز الجديد بتسألك إنت عايز إيه:** كلمة السر بتاعتك (إنت اللي بتكتبها، مفيش كلمة
+  سر افتراضية ومفيش أوامر)، وهل الجهاز ده هو السيرفر الأساسي ولا فيه سيرفر شغّال هتنقل منه.
+  لحد ما تجاوب، الجهاز مش بيلمس الشبكة خالص.
+- **لو فيه سيرفر شغّال، مينفعش تعمل الجهاز الجديد سيرفر** — بيقولك بالعربي اختار النقل منه بدل كده.
+- **النقل بقى بيكمل للآخر:** البيانات بتنتقل، القديم بيقف، الجديد بيشتغل مكانه.
+- **لو الجديد اتقفل في نص النقل**، القديم بيكمّل شغل الشبكة عادي ومش بيتعلّق.
+
 ## [0.7.4] — 2026-12-27
 
 ### Added

@@ -83,30 +83,28 @@ jobs:
       # CHANGELOG section (from "## [<ver>]" up to the next top-level "## ["
       # header; "###" sub-headings stay). Keeps the release notes in sync with
       # CHANGELOG.md automatically — the file is the single source of truth.
-      - name: Compose release notes (install note + CHANGELOG)
+      - name: Compose release notes from CHANGELOG.md
         id: release_body
         shell: bash
         run: |
           VER="${{ steps.version.outputs.version }}"
-          { printf 'Netrex **v%s**.\n\n' "${VER}"
-            printf 'Install on the gateway laptop:\n\n'
-            printf '```bash\nsudo apt install ./netrex_%s_all.deb\n```\n\n' "${VER}"
-            printf 'Or, with the apt repository configured (see README):\n'
-            printf '```bash\nsudo apt-get update && sudo apt-get install netrex\n```\n\n'
-            printf 'Other distros:\n\n'
-            printf '```bash\n# Fedora / RHEL family\nsudo dnf install ./netrex-%s-1.noarch.rpm\n\n' "${VER}"
-            printf '# Arch / Manjaro\nsudo pacman -U netrex-%s-1-any.pkg.tar.zst\n\n' "${VER}"
-            printf '# Any other systemd distro\ntar xzf netrex-%s.tar.gz && cd netrex-%s && sudo ./install.sh\n```\n\n' "${VER}" "${VER}"
-            printf 'The package configures the network stack, installs the Python\n'
-            printf 'dependencies into `/opt/quota-manager/.venv`, wires the\n'
-            printf '`quota-gateway` systemd service and starts it. See the README for\n'
-            printf 'the post-install router steps (disable DHCP, disable IPv6/RA).\n\n'
-            printf -- '---\n\n'
-            awk -v ver="${VER}" '
+          # The release notes ARE the changelog for this version. The install
+          # instructions used to be pasted into every release body, which made
+          # the notes read like a manual and left no room for what changed;
+          # they live in the README now, with one line pointing at it.
+          section="$(awk -v ver="${VER}" '
               /^## / { if (insec) exit }
               index($0, "## [" ver "]") { insec = 1; next }
               insec { print }
-            ' CHANGELOG.md
+            ' CHANGELOG.md)"
+          if [ -z "${section//[[:space:]]/}" ]; then
+            echo "::error::CHANGELOG.md has no '## [${VER}]' section - write the notes before tagging."
+            exit 1
+          fi
+          { printf 'Netrex **v%s**.\n\n' "${VER}"
+            printf 'Install: see the [README](https://github.com/%s#install) - the packages are attached below.\n\n' "${GITHUB_REPOSITORY}"
+            printf -- '---\n\n'
+            printf '%s\n' "${section}"
           } > "${RUNNER_TEMP}/release_body.md"
           echo "body_path=${RUNNER_TEMP}/release_body.md" >> "$GITHUB_OUTPUT"
 
