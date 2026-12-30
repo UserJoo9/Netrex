@@ -47,6 +47,9 @@ CHUNK = 1024 * 1024
 CODE_TTL = 300.0
 APPROVE_TTL = 600.0
 HEALTH_WAIT = 180.0
+#: a transfer step that makes no progress for this long means the new box is
+#: gone (switched off, unplugged): the old box unfreezes and keeps serving
+TRANSFER_STALL = 45.0
 MAX_FAILED = 3
 FAIL_WINDOW = 600.0
 
@@ -820,11 +823,24 @@ class MigrationManager:
         blob = await asyncio.to_thread(_bundle.build_bundle, src,
                                        source_info=self._my_info())
         chunks = [blob[i:i + CHUNK] for i in range(0, len(blob), CHUNK)] or [b""]
-        await send_sealed(w, s.sealer, {"t": "bundle", "size": len(blob), "chunks": len(chunks)})
-        for c in chunks:
-            await send_sealed(w, s.sealer, c)
-        s.step(f"sent {len(blob) / 1024:.0f} KB to {s.peer['hostname']}")
-        m = await recv_sealed(r, s.sealer, b"N", timeout=300)
+        # Every step of the transfer is bounded: if the new box is switched
+        # off or unplugged mid-transfer, the writes block on a socket nobody
+        # reads and this box would sit frozen (no admin edits) for minutes.
+        # A dead peer has to fail fast so the network comes back here.
+        try:
+            await asyncio.wait_for(
+                send_sealed(w, s.sealer,
+                            {"t": "bundle", "size": len(blob), "chunks": len(chunks)}),
+                timeout=TRANSFER_STALL)
+            for c in chunks:
+                await asyncio.wait_for(send_sealed(w, s.sealer, c), timeout=TRANSFER_STALL)
+            s.step(f"sent {len(blob) / 1024:.0f} KB to {s.peer['hostname']}")
+            m = await recv_sealed(r, s.sealer, b"N", timeout=TRANSFER_STALL)
+        except (asyncio.TimeoutError, OSError, ConnectionError) as exc:
+            self.frozen = False
+            s.step("the new box stopped answering mid-transfer", "error")
+            raise MigrationError(
+                "new box stopped answering - this box keeps the network") from exc
         if not isinstance(m, dict) or not m.get("ok"):
             self.frozen = False
             raise MigrationError("new box rejected the data: " + str(m.get("error") if isinstance(m, dict) else ""))
