@@ -76,6 +76,11 @@ class Identity:
     #: a DHCP lease from the old box creates a device row within seconds, so
     #: "has no devices" cannot stand in for this.
     fresh: bool = False
+    #: what the person said this box is for, on the first-run screen:
+    #: "serve" (this box serves the network) or "takeover" (another box serves
+    #: it and this one will take over). Empty means nobody has answered yet -
+    #: and an unanswered box touches nothing on the network.
+    role_choice: str = ""
 
     def public(self) -> dict:
         d = asdict(self)
@@ -196,6 +201,8 @@ class IdentityStore:
                 takeover=dict(raw.get("takeover") or {}),
                 last_handover=dict(raw.get("last_handover") or {}),
                 fresh=bool(raw.get("fresh", False)),
+                role_choice=str(raw.get("role_choice") or
+                                ("" if raw.get("fresh", False) else "serve")),
             )
             self.created_now = False
         else:

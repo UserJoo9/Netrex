@@ -359,6 +359,13 @@ class ProfileUpdate(BaseModel):
         return clean_admin_name(v)
 
 
+class FirstRun(BaseModel):
+    """What the person says this box is for, on the very first screen."""
+
+    password: str = ""
+    role: str = ""          # "serve" | "takeover"
+
+
 class SetupComplete(BaseModel):
     """First-run welcome panel submission.
 

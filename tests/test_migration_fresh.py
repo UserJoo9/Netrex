@@ -47,6 +47,7 @@ def _manager(tmp_path, *, active: bool, people: int, devices: int = 0):
     # the identity file is new in tmp_path, so load() marks it fresh; these
     # tests are about a box that already owns (or claimed) its network
     mgr.store.identity.fresh = False
+    mgr.store.identity.role_choice = "serve"
     return mgr, hostnet
 
 
@@ -148,6 +149,7 @@ def test_a_leased_device_row_does_not_make_a_fresh_box_unclaimable(tmp_path):
     # the real field bug: empty() saw the old box's lease and refused the handoff
     mgr, hostnet = _manager(tmp_path, active=True, people=0, devices=1)
     mgr.store.identity.fresh = True
+    mgr.store.identity.role_choice = "takeover"
     assert mgr.empty() is False and mgr.fresh() is True
     assert mgr.status()["fresh"] is True
 
@@ -179,6 +181,7 @@ def test_a_claimed_box_with_nothing_to_lose_may_still_receive(tmp_path):
 def test_a_fresh_box_that_finds_a_serving_peer_stands_by(tmp_path, monkeypatch):
     mgr, hostnet = _manager(tmp_path, active=True, people=0)
     mgr.store.identity.fresh = True
+    mgr.store.identity.role_choice = "takeover"
     mgr.store.set_role(ROLE_ACTIVE)
     events: list[tuple[str, str]] = []
 
@@ -223,3 +226,34 @@ def test_a_claimed_box_does_not_re_check(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "run_preflight", record)
     asyncio.run(mgr.fresh_link_check())
     assert called == []
+
+
+# -- an unanswered box does nothing to the network ----------------------------------------------
+
+def test_an_unanswered_box_never_presents_itself_as_the_server(tmp_path):
+    mgr, _ = _manager(tmp_path, active=True, people=0)
+    mgr.store.identity.role_choice = ""
+    assert mgr.may_serve() is False
+    st = mgr.status()
+    assert st["serving"] is False and st["needs_setup"] is True
+
+
+def test_answering_serve_lets_the_box_serve(tmp_path):
+    mgr, _ = _manager(tmp_path, active=True, people=0)
+    mgr.store.identity.role_choice = "serve"
+    assert mgr.may_serve() is True
+    assert mgr.status()["needs_setup"] is False
+
+
+def test_an_unanswered_box_does_not_even_re_check_the_network(tmp_path, monkeypatch):
+    mgr, hostnet = _manager(tmp_path, active=True, people=0)
+    mgr.store.identity.role_choice = ""
+    from quota.migration import preflight as P
+    called = []
+
+    async def probe(*a, **k):
+        called.append(1)
+
+    monkeypatch.setattr(P, "run_preflight", probe)
+    asyncio.run(mgr.fresh_link_check())
+    assert called == [] and hostnet.standby_calls == 0

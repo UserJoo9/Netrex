@@ -234,7 +234,61 @@ function reportBrowserTime() {
 }
 function stopBrowserTime() { if (clockTimer) { clearInterval(clockTimer); clockTimer = null; } }
 
+// -- first run: what is this box for? ----------------------------------------
+// A box nobody has set up yet must not touch the network, so the panel asks
+// before anything else: the admin's own password (no default to guess, no
+// terminal) and whether this machine serves the network or takes it over from
+// the box that already does. Nothing is applied until this is answered.
+async function renderFirstRun() {
+  let st = { needed: false, peers: [] };
+  try { st = await api.get("/api/setup/first-run"); } catch { return false; }
+  if (!st.needed) return false;
+  const serving = (st.peers || []).find((p) => p.serving);
+  const pw = h("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: t("setup.pw"), "aria-label": t("setup.pw") });
+  const pw2 = h("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: t("setup.pw2"), "aria-label": t("setup.pw2") });
+  const err = h("p", { class: "login-err", role: "alert" });
+  let choice = "";
+  const choiceBtn = (id, label, note, badge) => {
+    const el = h("button", { type: "button", class: "fr-choice" },
+      h("b", {}, label), h("span", {}, note), badge ? h("i", {}, badge) : null);
+    el.addEventListener("click", () => {
+      choice = id;
+      for (const c of document.querySelectorAll(".fr-choice")) c.classList.toggle("on", c === el);
+    });
+    return el;
+  };
+  const goBtn = h("button", { class: "btn primary", type: "submit" }, t("setup.submit"));
+  const form = h("form", { class: "login-form" },
+    h("img", { class: "logo-lg", src: "logo.svg", alt: "" }),
+    h("div", {}, h("h1", {}, t("setup.title")), h("p", {}, t("setup.sub"))),
+    pw, pw2,
+    choiceBtn("serve", t("setup.serve"), t("setup.serve.note")),
+    choiceBtn("takeover", t("setup.takeover"), t("setup.takeover.note"),
+      serving ? t("setup.peer").replace("{h}", serving.hostname || serving.addr) : ""),
+    h("p", { class: "muted" }, t("setup.quiet")),
+    err, goBtn);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    err.textContent = "";
+    if (!choice) { err.textContent = t("setup.fail"); return; }
+    if ((pw.value || "").length < 8) { err.textContent = t("setup.short"); return; }
+    if (pw.value !== pw2.value) { err.textContent = t("setup.mismatch"); return; }
+    goBtn.disabled = true; goBtn.textContent = t("setup.wait");
+    try {
+      await api.post("/api/setup/first-run", { password: pw.value, role: choice });
+      location.reload();
+    } catch (ex) {
+      goBtn.disabled = false; goBtn.textContent = t("setup.submit");
+      err.textContent = ex.message || t("setup.fail");
+    }
+  });
+  mount(document.getElementById("root"), h("div", { class: "login" }, form));
+  pw.focus();
+  return true;
+}
+
 async function boot() {
+  try { if (await renderFirstRun()) return; } catch { /* fall through to sign-in */ }
   let me = { authenticated: false };
   try { me = await api.get("/api/me"); } catch { /* server unreachable */ }
   if (!me.authenticated) { loginNotice = me.replaced_by || null; store.set({ authed: false }); return; }

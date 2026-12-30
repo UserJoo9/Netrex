@@ -464,3 +464,12 @@ details.field summary{cursor:pointer;font-weight:600;font-size:13px;margin-botto
 .wiz-status .chip{flex:none;margin-top:2px}
 .wiz-next{display:flex;gap:10px;flex-wrap:wrap}
 .wiz-foot{justify-content:space-between}
+
+/* first-run: the two choices, big enough to read from across the room */
+.fr-choice { display: block; width: 100%; text-align: start; margin: 10px 0; padding: 14px 16px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: inherit;
+  cursor: pointer; font: inherit; }
+.fr-choice b { display: block; font-size: 1.02rem; margin-bottom: 4px; }
+.fr-choice span { display: block; color: var(--muted); font-size: .9rem; line-height: 1.45; }
+.fr-choice i { display: block; margin-top: 6px; font-style: normal; font-size: .82rem; color: var(--accent); }
+.fr-choice.on { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }

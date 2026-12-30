@@ -43,7 +43,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from contextlib import asynccontextmanager
 
-from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate,
+from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate, FirstRun,
                          DeviceUpdate, DnsImportRequest, DnsPresetEnable, DnsRuleGroup,
                          DnsRuleGroupUpdate,
                          DnsQuickRule,
@@ -4253,6 +4253,71 @@ def create_app(
         return {"ok": True}
 
     # -- first-run setup (welcome panel) ---------------------------------------
+
+    # -- first run: what is this box for? ---------------------------------------
+    #
+    # A box nobody has set up yet must not touch the network. It has no
+    # gateway address, hands out no addresses, and never calls itself the
+    # server - because the person has not said yet whether it serves this
+    # network or takes over from the box that already does. The panel asks
+    # this before anything else, together with the admin's own password, so
+    # nothing here needs a terminal.
+    async def _first_run_needed() -> bool:
+        if migration is not None and migration.answered():
+            return False
+        for u in await database.list_users():
+            if not getattr(u, "protected", False):
+                return False
+        return True
+
+    @app.get("/api/setup/first-run")
+    async def first_run_state() -> dict[str, Any]:
+        needed = await _first_run_needed()
+        peers: list[dict[str, Any]] = []
+        if migration is not None:
+            for p in migration.status().get("peers", []) or []:
+                peers.append({"hostname": p.get("hostname") or "",
+                              "addr": p.get("addr") or "",
+                              "serving": bool(p.get("serving"))})
+        return {"needed": needed, "peers": peers,
+                "role_choice": getattr(migration.store.identity, "role_choice", "")
+                if migration is not None else "serve"}
+
+    @app.post("/api/setup/first-run")
+    async def first_run(body: FirstRun) -> dict[str, Any]:
+        if not await _first_run_needed():
+            raise HTTPException(409, "this box is already set up")
+        if body.role not in ("serve", "takeover"):
+            raise HTTPException(400, "choose what this box is for")
+        if not body.password:
+            raise HTTPException(400, "choose an admin password")
+        violations = _passwords.policy_violations(body.password)
+        if violations:
+            raise HTTPException(400, "weak password: " + "; ".join(violations))
+        await database.set_setting("admin_password", _hash_password(body.password))
+        await database.set_setting("admin_password_default", "0")
+        if migration is not None:
+            from quota.migration.identity import ROLE_ACTIVE, ROLE_STANDBY
+            ident = migration.store.identity
+            ident.role_choice = body.role
+            if body.role == "serve":
+                ident.fresh = False
+                migration.store.save()
+                ok, steps = await asyncio.to_thread(migration.take_network_now)
+                if not ok:
+                    migration.store.set_role(ROLE_STANDBY)
+                    await database.add_event(
+                        "تعذر تشغيل هذا الجهاز كخادم: " + "; ".join(steps), "error")
+                    raise HTTPException(500, "could not start serving: " + "; ".join(steps))
+                migration.store.set_role(ROLE_ACTIVE)
+            else:
+                migration.store.set_role(ROLE_STANDBY)
+                await asyncio.to_thread(migration.hostnet.ensure_standby)
+                migration.store.save()
+        await database.add_event(
+            "First run: this box will serve the network" if body.role == "serve"
+            else "First run: this box will take over from another server", "info")
+        return {"ok": True, "role": body.role}
 
     @app.get("/api/setup", dependencies=[Depends(_require_auth)])
     async def get_setup() -> dict[str, Any]:

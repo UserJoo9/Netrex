@@ -219,8 +219,14 @@ class MigrationManager:
         assert self.store.identity is not None
         return self.store.identity
 
+    def answered(self) -> bool:
+        """Has the person said what this box is for? (first-run choice)"""
+        return bool(getattr(self.identity, "role_choice", ""))
+
     def may_serve(self) -> bool:
-        return self.identity.role == ROLE_ACTIVE
+        # An unanswered box never presents itself as the server: the person
+        # has not said yet whether this machine serves or takes over.
+        return self.identity.role == ROLE_ACTIVE and self.answered()
 
     def fresh(self) -> bool:
         """A box that has never served this network (see Identity.fresh)."""
@@ -238,7 +244,7 @@ class MigrationManager:
         back into a standby that can receive the hand-off, without a restart
         and without the admin doing anything.
         """
-        if not self.fresh() or not self.may_serve():
+        if not self.answered() or not self.fresh() or not self.may_serve():
             return
         now = time.monotonic()
         if now - getattr(self, "_fresh_checked_at", 0.0) < self.FRESH_RECHECK_S:
@@ -331,6 +337,8 @@ class MigrationManager:
             "hostname": socket.gethostname(), "key_fp": self.store.fingerprint(),
             "frozen": self.frozen, "serving": self.may_serve(),
             "empty": self.empty(), "fresh": self.fresh(),
+            "role_choice": getattr(self.identity, "role_choice", ""),
+            "needs_setup": not self.answered(),
             "last_handover": ident.last_handover,
             "takeover_pending": bool(ident.takeover),
             "peers": [p.public() for p in sorted(self.disco.live_peers(),

@@ -351,6 +351,7 @@ class Box:
         self.leases.write_text(f"1 aa:bb:cc:00:00:01 192.168.2.10{port % 10} {name} *\n")
         self.store = IdentityStore(self.dir, self.db)
         self.store.load(default_role=ROLE_ACTIVE if active else ROLE_STANDBY)
+        self.store.identity.role_choice = "serve"      # this box has been set up
         if not active:
             self.store.set_role(ROLE_STANDBY)
         self.fake = FakeHost(has_ip=active)

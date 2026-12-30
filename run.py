@@ -4507,15 +4507,26 @@ async def _prepare_migration(gateway: "Gateway", cfg: cfg_mod.Config, config_pat
     fresh = not store.path.exists() and not has_data
     store.load(default_role=ROLE_STANDBY if fresh else ROLE_ACTIVE)
     hostnet = HostNetwork.from_config(cfg, mcfg)
+    if not store.identity.role_choice:
+        # Nobody has said what this box is for yet. It must not touch the
+        # network: no gateway address, no DHCP, no preflight, no promotion.
+        # The panel's first screen asks, and applying the answer starts the
+        # network. Until then the box is a box with a web page on it.
+        log.info("migration: waiting for the first-run choice - not touching the network")
+        store.set_role(ROLE_STANDBY)
+        try:
+            await asyncio.to_thread(hostnet.ensure_standby)
+        except Exception:  # noqa: BLE001 - nothing is applied yet either way
+            log.exception("migration: could not clear the network on an unanswered box")
     # The conflict check also runs on every start of a box that still has
     # nothing of its own: a box installed before its cable was in finds no
     # conflict on the first run and makes itself active, and it would then
     # serve the network (and refuse to receive a handoff) even though another
     # box already serves it. Nothing is lost by standing by here - there is no
     # data to serve.
-    if migration_needs_conflict_check(fresh=fresh or store.identity.fresh,
-                                      role=store.identity.role,
-                                      has_data=has_data):
+    if store.identity.role_choice and migration_needs_conflict_check(
+            fresh=fresh or store.identity.fresh, role=store.identity.role,
+            has_data=has_data):
         has_ip = await asyncio.to_thread(hostnet.has_gateway_ip)
         res = await run_preflight(store, lan_iface=hostnet.lan_iface,
                                   gateway_ip="" if has_ip else hostnet.gateway_ip,
