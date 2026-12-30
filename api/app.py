@@ -4301,6 +4301,20 @@ def create_app(
             ident = migration.store.identity
             ident.role_choice = body.role
             if body.role == "serve":
+                # Before this box takes the network: is another box already
+                # serving it? Taking the gateway address on top of a serving
+                # box is exactly the fight this screen exists to prevent.
+                from quota.migration.preflight import run_preflight
+                probe = await run_preflight(
+                    migration.store, lan_iface=migration.hostnet.lan_iface,
+                    gateway_ip=migration.hostnet.gateway_ip,
+                    version=migration.version, disco_port=migration.disco_port)
+                if probe.conflict:
+                    ident.role_choice = ""      # still unanswered, nothing applied
+                    migration.store.save()
+                    raise HTTPException(
+                        409, "هناك جهاز آخر يخدم الشبكة الآن. اختر «النقل من "
+                             "السيرفر الآخر» بدلًا من أن يخدم الجهازان معًا.")
                 ident.fresh = False
                 migration.store.save()
                 ok, steps = await asyncio.to_thread(migration.take_network_now)
