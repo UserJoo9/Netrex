@@ -2535,6 +2535,11 @@ class Gateway:
         while not self._stop_event.is_set():
             try:
                 started = time.perf_counter()
+                if self.migration is not None:
+                    try:
+                        await self.migration.fresh_link_check()
+                    except Exception:  # noqa: BLE001 - never stall the tick
+                        log.exception("migration: fresh-box re-check failed")
                 await self._maintenance_tick()
                 elapsed = time.perf_counter() - started
                 if elapsed > 1.0:
@@ -4508,7 +4513,8 @@ async def _prepare_migration(gateway: "Gateway", cfg: cfg_mod.Config, config_pat
     # serve the network (and refuse to receive a handoff) even though another
     # box already serves it. Nothing is lost by standing by here - there is no
     # data to serve.
-    if migration_needs_conflict_check(fresh=fresh, role=store.identity.role,
+    if migration_needs_conflict_check(fresh=fresh or store.identity.fresh,
+                                      role=store.identity.role,
                                       has_data=has_data):
         has_ip = await asyncio.to_thread(hostnet.has_gateway_ip)
         res = await run_preflight(store, lan_iface=hostnet.lan_iface,

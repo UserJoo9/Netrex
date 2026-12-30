@@ -69,6 +69,13 @@ class Identity:
     takeover: dict = field(default_factory=dict)
     #: where the network went / came from (shown on the dashboard).
     last_handover: dict = field(default_factory=dict)
+    #: A box that has never served this network. Set when the identity is
+    #: created on a box with no data, cleared only by a completed take-over or
+    #: by the admin claiming the box (finishing setup / building their own
+    #: users). While it is set the box must not present itself as serving:
+    #: a DHCP lease from the old box creates a device row within seconds, so
+    #: "has no devices" cannot stand in for this.
+    fresh: bool = False
 
     def public(self) -> dict:
         d = asdict(self)
@@ -188,6 +195,7 @@ class IdentityStore:
                 network_id=str(raw.get("network_id") or ""),
                 takeover=dict(raw.get("takeover") or {}),
                 last_handover=dict(raw.get("last_handover") or {}),
+                fresh=bool(raw.get("fresh", False)),
             )
             self.created_now = False
         else:
@@ -199,6 +207,7 @@ class IdentityStore:
                 # install defaults to what the caller decided (probe result)
                 role=ROLE_ACTIVE if existing else default_role,
                 network_id=str(uuid.uuid4()),
+                fresh=not existing,
             )
             self.created_now = True
             self.identity = ident
@@ -211,6 +220,15 @@ class IdentityStore:
         assert self.identity is not None
         _atomic_write(self.path, json.dumps(asdict(self.identity), indent=2,
                                             sort_keys=True).encode())
+
+    def mark_serving(self, why: str = "") -> None:
+        """This box now owns the network: it is no longer a fresh install."""
+        assert self.identity is not None
+        if self.identity.fresh:
+            self.identity.fresh = False
+            self.save()
+            log.info("migration: this box claims the network%s",
+                     f" ({why})" if why else "")
 
     def set_role(self, role: str, *, epoch: int | None = None) -> None:
         assert self.identity is not None and role in ROLES

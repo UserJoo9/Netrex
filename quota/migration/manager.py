@@ -204,6 +204,7 @@ class MigrationManager:
         self.session: Session | None = None
         self.frozen = False
         self.cached_counts: dict[str, int] = {}
+        self.disco_port = disco_port
         self.disco = DiscoveryService(store, self._disco_info, port=disco_port)
         self._server: asyncio.base_events.Server | None = None
         self._tls_server: ssl.SSLContext | None = None
@@ -219,6 +220,48 @@ class MigrationManager:
 
     def may_serve(self) -> bool:
         return self.identity.role == ROLE_ACTIVE
+
+    def fresh(self) -> bool:
+        """A box that has never served this network (see Identity.fresh)."""
+        return bool(getattr(self.identity, "fresh", False))
+
+    #: a fresh box re-checks for a serving peer this often once it is up
+    FRESH_RECHECK_S = 45.0
+
+    async def fresh_link_check(self) -> None:
+        """While this box is still fresh, watch for another box serving.
+
+        A box installed before its cable was in sees no conflict on its first
+        run and makes itself active; the cable then goes in and the old box
+        starts handing out addresses. Re-checking here is what turns that box
+        back into a standby that can receive the hand-off, without a restart
+        and without the admin doing anything.
+        """
+        if not self.fresh() or not self.may_serve():
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_fresh_checked_at", 0.0) < self.FRESH_RECHECK_S:
+            return
+        self._fresh_checked_at = now
+        from quota.migration.preflight import run_preflight
+        try:
+            has_ip = await asyncio.to_thread(self.hostnet.has_gateway_ip)
+            res = await asyncio.to_thread(
+                run_preflight, self.store, lan_iface=self.hostnet.lan_iface,
+                gateway_ip="" if has_ip else self.hostnet.gateway_ip,
+                version=self.version, disco_port=self.disco_port)
+        except Exception:  # noqa: BLE001 - a probe failure must not stop serving
+            log.exception("migration: fresh-box conflict re-check failed")
+            return
+        if not res.conflict:
+            return
+        log.warning("migration: another box is serving this network - "
+                    "standing by so it can be taken over")
+        await asyncio.to_thread(self.hostnet.ensure_standby)
+        self.store.set_role(ROLE_STANDBY)
+        await self._event("تعذر تشغيل هذا الجهاز كخادم لأن هناك خادمًا آخر "
+                         "يعمل على الشبكة. الجهاز الآن في وضع الاستعداد "
+                         "ويمكن نقل الشبكة إليه.", "warning")
 
     def empty(self) -> bool:
         """Nothing of this box's own yet: no users, no devices, no usage.
@@ -286,7 +329,7 @@ class MigrationManager:
             "installed_at": ident.installed_at, "network_id": ident.network_id,
             "hostname": socket.gethostname(), "key_fp": self.store.fingerprint(),
             "frozen": self.frozen, "serving": self.may_serve(),
-            "empty": self.empty(),
+            "empty": self.empty(), "fresh": self.fresh(),
             "last_handover": ident.last_handover,
             "takeover_pending": bool(ident.takeover),
             "peers": [p.public() for p in sorted(self.disco.live_peers(),
@@ -315,7 +358,7 @@ class MigrationManager:
     # =========================== NEW BOX side ======================================
     async def connect(self, instance_id: str = "", addr: str = "", port: int = 0) -> dict:
         if self.may_serve():
-            if not self.empty():
+            if not (self.fresh() or self.empty()):
                 raise MigrationError("this box is already serving the network")
             # A box with nothing of its own can still receive a handoff. It
             # stops serving first, so the two boxes never hand out addresses
@@ -554,6 +597,9 @@ class MigrationManager:
         self.identity.takeover = {}
         self.store.save()
         s.state = "done" if healthy else "failed"
+        if healthy:
+            # the hand-off finished: this box owns the network now
+            self.store.mark_serving("take-over completed")
         s.error = "" if healthy else "; ".join(problems)
         await self._event(
             f"Take-over from {tk.get('peer_hostname')}: "

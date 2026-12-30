@@ -308,6 +308,20 @@ def _hash_password(password: str, salt: bytes | None = None,
     return f"{salt.hex()}${iterations}${dk.hex()}"
 
 
+def _claim_box(mgr: Any, why: str) -> None:
+    """The admin is building this box's own network: it now serves it.
+
+    Clears the fresh-install flag, so the box stops offering itself as a
+    hand-off target and starts behaving as the network's server.
+    """
+    if mgr is None:
+        return
+    try:
+        mgr.store.mark_serving(why)
+    except Exception:  # noqa: BLE001 - never fail an admin action on this
+        log.exception("migration: could not record the claim")
+
+
 def _verify_password(password: str, stored: str) -> tuple[bool, bool]:
     """Verify ``password`` against a stored hash.
 
@@ -3573,6 +3587,7 @@ def create_app(
             vpn_bypass=bool(body.vpn_bypass or False),
             shaping_priority=body.shaping_priority or "normal")
         await service.recompute_allowances()
+        _claim_box(migration, "admin added a user")
         await database.add_event(
             f"User added: {body.name or 'unnamed'}", "info", user_id=user.id)
         _schedule_shaping_sync()  # the user's aggregate cap lands in tc now
@@ -4276,6 +4291,9 @@ def create_app(
             await _apply_bundle_values(body.total_gb, body.reset_day,
                                        body.period_type)
         await service.mark_setup_complete()
+        # The admin has now said this box serves their network: it is no
+        # longer a fresh install that may hand itself over.
+        _claim_box(migration, "first-run setup completed")
         await database.add_event("First-run setup completed", "info")
         return {"ok": True}
 

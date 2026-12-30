@@ -34,7 +34,8 @@ function thisBox(d) {
   // A box with nothing of its own that can see another box serving is NOT
   // in service, whatever its role says: it defaulted to active because the
   // first conflict check ran before its cable was in.
-  const contested = !!d.empty && (d.peers || []).some((p) => p.serving);
+  const claimable = !!(d.fresh ?? d.empty);
+  const contested = claimable && (d.peers || []).some((p) => p.serving);
   return h("section", { class: "card c5" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("mg.box")), h("span", { class: "sub" }, d.hostname)),
       chip(contested ? "warn" : serving ? "ok" : "warn",
@@ -57,7 +58,7 @@ function peersCard(ctx, d) {
   const manual = h("input", { class: "input", placeholder: t("mg.manual.ph"), value: mg.addr, oninput: (e) => { mg.addr = e.target.value; } });
   // A fresh box (no users, no devices) may receive a handoff even when its
   // role defaulted to active; the server drops it to standby as it starts.
-  const canReceive = d.role !== "active" || d.empty;
+  const canReceive = d.role !== "active" || claimable;
   return h("section", { class: "card c7" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("mg.found")), h("span", { class: "sub" }, t("mg.found.sub"))),
       h("button", { type: "button", class: "btn ghost sm", disabled: mg.busy, onclick: () => act(ctx, "/api/migration/scan") }, icon("search", 15), t("mg.scan"))),
