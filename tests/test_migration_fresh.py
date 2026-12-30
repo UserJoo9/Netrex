@@ -188,8 +188,10 @@ def test_a_fresh_box_that_finds_a_serving_peer_stands_by(tmp_path, monkeypatch):
     mgr._on_event = on_event
     from quota.migration import preflight as P
 
-    monkeypatch.setattr(P, "run_preflight",
-                        lambda *a, **k: SimpleNamespace(conflict=True))
+    async def conflict(*a, **k):
+        return SimpleNamespace(conflict=True)
+
+    monkeypatch.setattr(P, "run_preflight", conflict)
     asyncio.run(mgr.fresh_link_check())
     assert mgr.identity.role == ROLE_STANDBY
     assert hostnet.standby_calls == 1
@@ -201,8 +203,10 @@ def test_a_fresh_box_with_no_peer_keeps_serving(tmp_path, monkeypatch):
     mgr.store.identity.fresh = True
     from quota.migration import preflight as P
 
-    monkeypatch.setattr(P, "run_preflight",
-                        lambda *a, **k: SimpleNamespace(conflict=False))
+    async def no_conflict(*a, **k):
+        return SimpleNamespace(conflict=False)
+
+    monkeypatch.setattr(P, "run_preflight", no_conflict)
     asyncio.run(mgr.fresh_link_check())
     assert mgr.identity.role == ROLE_ACTIVE
     assert hostnet.standby_calls == 0
@@ -213,6 +217,9 @@ def test_a_claimed_box_does_not_re_check(tmp_path, monkeypatch):
     mgr.store.identity.fresh = False
     from quota.migration import preflight as P
     called = []
-    monkeypatch.setattr(P, "run_preflight", lambda *a, **k: called.append(1))
+    async def record(*a, **k):
+        called.append(1)
+
+    monkeypatch.setattr(P, "run_preflight", record)
     asyncio.run(mgr.fresh_link_check())
     assert called == []

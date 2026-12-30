@@ -246,8 +246,8 @@ class MigrationManager:
         from quota.migration.preflight import run_preflight
         try:
             has_ip = await asyncio.to_thread(self.hostnet.has_gateway_ip)
-            res = await asyncio.to_thread(
-                run_preflight, self.store, lan_iface=self.hostnet.lan_iface,
+            res = await run_preflight(
+                self.store, lan_iface=self.hostnet.lan_iface,
                 gateway_ip="" if has_ip else self.hostnet.gateway_ip,
                 version=self.version, disco_port=self.disco_port)
         except Exception:  # noqa: BLE001 - a probe failure must not stop serving
