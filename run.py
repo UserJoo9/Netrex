@@ -281,6 +281,18 @@ def _resolve_kwargs(run: Callable[[list[str]], tuple[int, str]],
     return kwargs
 
 
+def migration_needs_conflict_check(*, fresh: bool, role: str,
+                                   has_data: bool) -> bool:
+    """Should this start re-run the "who already serves this network?" check?
+
+    A first run does. So does a box that is ACTIVE but still has nothing of
+    its own: it may have become active only because the first check ran
+    before its cable was in, and serving a network another box already runs
+    is worse than standing by with no data to serve.
+    """
+    return bool(fresh or (role == "active" and not has_data))
+
+
 def resolve_lan_pinned(cfg: object, request: "LanRequest", *,
                        wan_interface: str = "",
                        run: Optional[Callable[[list[str]], tuple[int, str]]] = None,
@@ -4486,15 +4498,29 @@ async def _prepare_migration(gateway: "Gateway", cfg: cfg_mod.Config, config_pat
     from quota.version import __version__
 
     store = IdentityStore(Path(cfg.db_path).parent, cfg.db_path)
-    fresh = not store.path.exists() and not db_has_data(store.db_path)
+    has_data = db_has_data(store.db_path)
+    fresh = not store.path.exists() and not has_data
     store.load(default_role=ROLE_STANDBY if fresh else ROLE_ACTIVE)
     hostnet = HostNetwork.from_config(cfg, mcfg)
-    if fresh:
+    # The conflict check also runs on every start of a box that still has
+    # nothing of its own: a box installed before its cable was in finds no
+    # conflict on the first run and makes itself active, and it would then
+    # serve the network (and refuse to receive a handoff) even though another
+    # box already serves it. Nothing is lost by standing by here - there is no
+    # data to serve.
+    if migration_needs_conflict_check(fresh=fresh, role=store.identity.role,
+                                      has_data=has_data):
         has_ip = await asyncio.to_thread(hostnet.has_gateway_ip)
         res = await run_preflight(store, lan_iface=hostnet.lan_iface,
                                   gateway_ip="" if has_ip else hostnet.gateway_ip,
                                   version=__version__, disco_port=mcfg.discovery_port)
-        store.set_role(ROLE_STANDBY if res.conflict else ROLE_ACTIVE)
+        if res.conflict:
+            if store.identity.role == ROLE_ACTIVE:
+                log.warning("migration: another box is serving this network - "
+                            "standing by instead of serving it")
+            store.set_role(ROLE_STANDBY)
+        elif fresh:
+            store.set_role(ROLE_ACTIVE)
 
     async def _counts() -> dict[str, int]:
         users = await gateway.database.list_users()

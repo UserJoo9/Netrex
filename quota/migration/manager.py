@@ -220,6 +220,16 @@ class MigrationManager:
     def may_serve(self) -> bool:
         return self.identity.role == ROLE_ACTIVE
 
+    def empty(self) -> bool:
+        """Nothing of this box's own yet: no users, no devices, no usage.
+
+        A box in this state can still RECEIVE a handoff even if it defaulted
+        to active when it was installed (installed before the cable was in,
+        so the first preflight found nothing and it claimed the network).
+        """
+        return not (self.cached_counts.get("users", 0)
+                    or self.cached_counts.get("devices", 0))
+
     def _disco_info(self) -> dict[str, Any]:
         return {"version": self.version, "pair_port": self.pair_port,
                 "serving": self.may_serve() and not self.frozen,
@@ -276,6 +286,7 @@ class MigrationManager:
             "installed_at": ident.installed_at, "network_id": ident.network_id,
             "hostname": socket.gethostname(), "key_fp": self.store.fingerprint(),
             "frozen": self.frozen, "serving": self.may_serve(),
+            "empty": self.empty(),
             "last_handover": ident.last_handover,
             "takeover_pending": bool(ident.takeover),
             "peers": [p.public() for p in sorted(self.disco.live_peers(),
@@ -304,7 +315,17 @@ class MigrationManager:
     # =========================== NEW BOX side ======================================
     async def connect(self, instance_id: str = "", addr: str = "", port: int = 0) -> dict:
         if self.may_serve():
-            raise MigrationError("this box is already serving the network")
+            if not self.empty():
+                raise MigrationError("this box is already serving the network")
+            # A box with nothing of its own can still receive a handoff. It
+            # stops serving first, so the two boxes never hand out addresses
+            # at the same time while the transfer runs.
+            self.store.set_role(ROLE_STANDBY)
+            try:
+                await asyncio.to_thread(self.hostnet.ensure_standby)
+            except Exception:  # noqa: BLE001 - the handoff must not die here
+                log.exception("could not put this box in standby before the handoff")
+            log.warning("migration: this box stopped serving to receive a handoff")
         if self._busy():
             raise MigrationError("a migration is already in progress")
         peer: Peer | None = self.disco.peers.get(instance_id) if instance_id else None

@@ -1555,6 +1555,8 @@ export default {
   "mg.unknown": "unknown",
   "mg.box": "This server",
   "mg.role.active": "Serving the network",
+  "mg.notinservice": "Not in service yet",
+  "mg.fresh.banner": "Another server is serving this network. This box has nothing of its own yet, so it is not in service - start the handoff below and it takes over when the old server approves.",
   "mg.role.standby": "Standby",
   "mg.standby.note": "Another server runs this network. This box is in standby: DHCP is off and it does not take the gateway address.",
   "mg.frozen": "Handing the network to a new server: changes are paused.",

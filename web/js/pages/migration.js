@@ -31,10 +31,16 @@ const row = (k, v) => h("div", {}, h("span", { class: "k" }, k), h("span", { cla
 
 function thisBox(d) {
   const serving = d.role === "active";
+  // A box with nothing of its own that can see another box serving is NOT
+  // in service, whatever its role says: it defaulted to active because the
+  // first conflict check ran before its cable was in.
+  const contested = !!d.empty && (d.peers || []).some((p) => p.serving);
   return h("section", { class: "card c5" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("mg.box")), h("span", { class: "sub" }, d.hostname)),
-      chip(serving ? "ok" : "warn", serving ? t("mg.role.active") : t("mg.role.standby"))),
-    !serving ? h("div", { class: "banner", role: "status" }, icon("alert", 15), " ", t("mg.standby.note")) : null,
+      chip(contested ? "warn" : serving ? "ok" : "warn",
+        contested ? t("mg.notinservice") : serving ? t("mg.role.active") : t("mg.role.standby"))),
+    contested ? h("div", { class: "banner", role: "status" }, icon("alert", 15), " ", t("mg.fresh.banner")) : null,
+    !serving && !contested ? h("div", { class: "banner", role: "status" }, icon("alert", 15), " ", t("mg.standby.note")) : null,
     d.frozen ? h("div", { class: "banner", role: "status" }, icon("lock", 15), " ", t("mg.frozen")) : null,
     h("div", { class: "kv" },
       row(t("mg.installed"), dateOf(d.installed_at)),
@@ -49,6 +55,9 @@ function peersCard(ctx, d) {
   const peers = d.peers || [];
   const idle = !d.session || TERMINAL.includes(d.session.state);
   const manual = h("input", { class: "input", placeholder: t("mg.manual.ph"), value: mg.addr, oninput: (e) => { mg.addr = e.target.value; } });
+  // A fresh box (no users, no devices) may receive a handoff even when its
+  // role defaulted to active; the server drops it to standby as it starts.
+  const canReceive = d.role !== "active" || d.empty;
   return h("section", { class: "card c7" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("mg.found")), h("span", { class: "sub" }, t("mg.found.sub"))),
       h("button", { type: "button", class: "btn ghost sm", disabled: mg.busy, onclick: () => act(ctx, "/api/migration/scan") }, icon("search", 15), t("mg.scan"))),
@@ -56,11 +65,11 @@ function peersCard(ctx, d) {
       h("div", {}, h("b", {}, p.hostname), " ", chip(p.serving ? "ok" : "", p.serving ? t("mg.serving") : t("mg.role." + (p.role === "active" ? "active" : "standby")))),
       h("div", { class: "note" }, `${p.addr} · ${t("mg.installed")} ${dateOf(p.installed_at)} · ${num(p.users, 0)} ${t("mg.users")} · ${num(p.devices, 0)} ${t("mg.devices")} · v${p.version}`),
       h("div", { class: "note" }, t("mg.key"), " ", h("code", {}, p.key_fp)),
-      d.role !== "active" && p.serving && idle
+      canReceive && p.serving && idle
         ? h("button", { type: "button", class: "btn primary sm", disabled: mg.busy, onclick: () => act(ctx, "/api/migration/connect", { instance_id: p.instance_id }) }, icon("bolt", 15), t("mg.takefrom"))
         : null)))
       : h("div", { class: "empty" }, h("b", {}, t("mg.none")), h("span", {}, t("mg.none.sub"))),
-    d.role !== "active" && idle ? h("div", { class: "mg-manual" }, manual,
+    canReceive && idle ? h("div", { class: "mg-manual" }, manual,
       h("button", { type: "button", class: "btn sm", disabled: mg.busy, onclick: () => act(ctx, "/api/migration/connect", { addr: mg.addr.trim() }) }, t("mg.connect"))) : null);
 }
 
