@@ -316,9 +316,12 @@ export default function wanCard(ctx) {
       // schedule it applies to, behind a divider so the two stay readable
       // without spending another card's worth of screen.
       h("div", { style: { "border-top": "1px solid var(--line)", margin: "16px 0 12px" } }),
+      // The switch is only meaningful where this box owns the line: in LAN mode
+      // it has no address to renew, and a switch that swallows the click reads
+      // as broken. Say why instead.
       h("div", { class: "row-sw" },
-        h("div", {}, h("b", {}, t("i.rep")), h("span", { class: "sub" }, t("i.rep.d"))),
-        sw(!!rep.enabled, t("i.rep"), () => { if (renewOk) saveRep(!rep.enabled); })),
+        h("div", {}, h("b", {}, t("i.rep")), h("span", { class: "sub" }, renewOk ? t("i.rep.d") : t("ln.info.wanonly"))),
+        sw(!!rep.enabled, t("i.rep"), () => saveRep(!rep.enabled), !renewOk)),
       h("p", { class: "sub", style: { "margin-top": "6px" } }, t("i.rep.warn")),
       h("p", { class: "sub" }, rep.searching ? t("i.rep.searching")
         : rep.gave_up ? t("i.rep.gaveup").replace("{a}", String(rep.attempts || 0)).replace("{n}", String(rep.stored || 0))

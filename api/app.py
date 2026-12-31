@@ -3071,10 +3071,11 @@ def create_app(
         Same reason as the renew schedule above: the WAN tab reads this from
         the maintenance snapshot.
         """
+        # No topology gate: the switch is a stored preference and the tab must
+        # show what was saved in LAN mode too (there it simply has nothing to
+        # hunt until the box owns the line).
         status = getattr(holder.get(), "wan_status", None)
-        if isinstance(status, dict) and status and (
-                status.get("topology") == "wan"
-                or status.get("configured") == "wan"):
+        if isinstance(status, dict) and status:
             status["ip_reputation"] = dict(payload)
 
     @app.post("/api/wan/ip-reputation", dependencies=[Depends(_require_auth)])

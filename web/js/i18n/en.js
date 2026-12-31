@@ -338,6 +338,7 @@ export default {
   "n.leases.none": "No reservations yet.",
   "n.lease.mac": "Device",
   "n.lease.mac.ph": "aa:bb:cc:dd:ee:ff",
+  "n.lease.notapplied": "The change did not take effect. Reload the page and try again, and check the log if it keeps failing.",
   "n.lease.ip": "IPv4 address",
   "n.lease.ip6": "IPv6 address (optional)",
   "n.lease.host": "Name (optional)",

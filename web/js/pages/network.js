@@ -45,7 +45,12 @@ export default function network(ctx) {
     h("input", { class: "input" + (type === "number" ? "" : " ltr"), type, spellcheck: "false", value: String(udraft[key] ?? ""), oninput: (e) => { udraft[key] = type === "number" ? (+e.target.value || 0) : e.target.value.trim(); } }), hint ? h("span", { class: "sub" }, hint) : null);
   const usel = (label, key, hint) => h("div", { class: "field" }, h("label", {}, label),
     h("select", { class: "input", onchange: (e) => { udraft[key] = e.target.value; } }, [h("option", { value: "" }, t("n.up.auto")), ...(u.interfaces || []).map((n) => h("option", { value: n, selected: udraft[key] === n }, n))]), hint ? h("span", { class: "sub" }, hint) : null);
-  const usave = run(async () => { await api.post("/api/network/uplinks", { ...udraft, check_hosts: String(udraft.check_hosts).split(/[\s,]+/).filter(Boolean) }); });
+  const usave = run(async () => {
+    await api.post("/api/network/uplinks", { ...udraft, check_hosts: String(udraft.check_hosts).split(/[\s,]+/).filter(Boolean) });
+    // The POST alone is not proof: read the saved configuration back.
+    const after = await api.get("/api/network/uplinks").catch(() => null);
+    if (!after || after.error) throw new Error((after && after.error) || t("n.lease.notapplied"));
+  });
   const line = (name, l) => h("div", {}, h("span", { class: "k" }, name), h("span", { class: "v" }, chip(l.healthy === true ? "ok" : l.healthy === false ? "danger" : "", l.healthy === true ? t("n.up.healthy") : l.healthy === false ? t("n.up.down") : t("n.up.unknown")), " ", h("span", { class: "mono" }, l.interface || "—")));
   const v = net.vlan;
   if (v && !vdraft) vdraft = { enabled: !!v.enabled, vlan_id: v.vlan_id, gateway_ip: v.gateway_ip, prefix: v.prefix, pool_start: v.pool_start, pool_end: v.pool_end };
@@ -99,7 +104,16 @@ export default function network(ctx) {
     const f = (l, i) => h("div", { class: "field" }, h("label", {}, l), i);
     openDialog({ title: t("n.lease.title"), submitLabel: t("n.lease.save"),
       content: [f(t("n.lease.mac"), mac), list, h("div", { class: "form-row" }, f(t("n.lease.ip"), ip), f(t("n.lease.ip6"), ip6)), f(t("n.lease.host"), host)],
-      onSubmit: async () => { await api.post("/api/network/static-leases", { mac: mac.value.trim(), ip: ip.value.trim(), ip6: ip6.value.trim(), hostname: host.value.trim() }); await load(ctx, true); toast(t("n.saved")); return true; } });
+      onSubmit: async () => {
+        const want = { mac: mac.value.trim().toLowerCase().replace(/-/g, ":"), ip: ip.value.trim() };
+        await api.post("/api/network/static-leases", { ...want, ip6: ip6.value.trim(), hostname: host.value.trim() });
+        // Read it back: "saved" must mean the reservation is really there, not
+        // that the POST returned 200.
+        const rows = await api.get("/api/network/static-leases").catch(() => null);
+        const there = Array.isArray(rows) && rows.some((r) => String(r.mac || "").toLowerCase() === want.mac && r.ip === want.ip);
+        if (!there) throw new Error(t("n.lease.notapplied"));
+        await load(ctx, true); toast(t("n.saved")); return true;
+      } });
   }
   // One row per reserved IP (a device may hold several): delete only that IP.
   const delLease = (l) => h("button", { type: "button", class: "btn danger sm", onclick: async (ev) => {

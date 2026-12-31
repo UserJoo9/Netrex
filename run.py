@@ -4324,15 +4324,18 @@ class Gateway:
         # Only fetched in WAN-ish modes: on a LAN box the setting is irrelevant
         # (it can't dial), and skipping the DB read every 15 s keeps the tick
         # light. Defaults for LAN so the payload always carries the keys.
+        # The avoid-reputation switch is a stored preference; both branches
+        # below must report what is actually saved, or the tab redraws the
+        # switch from its default and a real save looks like it did nothing.
+        try:
+            rep = await self.service.get_ip_reputation_config()
+        except Exception:  # noqa: BLE001 — the tab must still render
+            rep = {"enabled": False, "stored": 0, "max_attempts": 6}
         if effective == "wan" or configured == "wan":
             renew = await self.service.get_wan_renew_config()
             out["renew_enabled"] = renew["enabled"]
             out["renew_minutes"] = renew["minutes"]
             out["renew_last"] = renew["last"]
-            try:
-                rep = await self.service.get_ip_reputation_config()
-            except Exception:  # noqa: BLE001 — the tab must still render
-                rep = {"enabled": False, "stored": 0, "max_attempts": 6}
             out["ip_reputation"] = {
                 **rep,
                 "attempts": int(self._last_ip_search.get("attempts") or 0),
@@ -4345,10 +4348,14 @@ class Gateway:
             out["renew_enabled"] = False
             out["renew_minutes"] = 15
             out["renew_last"] = ""
-            out["ip_reputation"] = {"enabled": False, "stored": 0,
-                                    "max_attempts": 6, "attempts": 0,
-                                    "last_ip": "", "fresh": False,
-                                    "searching": False, "gave_up": False}
+            # LAN mode has no line to renew, but the SAVED preference must
+            # still be reported: hard-coding it off here is what made the
+            # switch snap back after a save that really did store it.
+            out["ip_reputation"] = {
+                **rep,
+                "attempts": 0, "last_ip": "", "fresh": False,
+                "searching": False, "gave_up": False,
+            }
         if effective == "wan":
             # detect_ppp runs `ip` subprocesses — off the event loop.
             ppp = await asyncio.to_thread(detect_ppp, "ppp0")

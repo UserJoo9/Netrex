@@ -1,0 +1,6 @@
+<!doctype html><meta charset="utf-8"><title>login</title>
+<script type="module">
+const H = { "Content-Type": "application/json", "X-QM-CSRF": "1" };
+const r = await fetch("/api/login", { method: "POST", headers: H, body: JSON.stringify({ password: "admin" }) });
+document.title = "login-" + r.status;
+</script>

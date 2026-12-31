@@ -337,6 +337,7 @@ export default {
   "n.leases.none": "مفيش حجوزات لسه.",
   "n.lease.mac": "الجهاز",
   "n.lease.mac.ph": "aa:bb:cc:dd:ee:ff",
+  "n.lease.notapplied": "التغيير ما اتطبقش. اعمل تحديث للصفحة وجرّب تاني، ولو فضل بيفشل بص على السجل.",
   "n.lease.ip": "عنوان IPv4",
   "n.lease.ip6": "عنوان IPv6 (اختياري)",
   "n.lease.host": "الاسم (اختياري)",
