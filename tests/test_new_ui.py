@@ -220,9 +220,13 @@ def test_release_notes_are_rendered_not_dumped_as_raw_markdown():
     into nodes (never innerHTML) and lets each line pick its own direction."""
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]
-    js = (root / "web/js/pages/systemTabs.js").read_text(encoding="utf-8")
-    assert "export function mdLite" in js and 'dir: "auto"' in js
-    assert "mdLite(c.body)" in js and "pre-wrap" not in js[js.index("const details"):js.index("const details") + 600]
+    page = (root / "web/js/pages/systemTabs.js").read_text(encoding="utf-8")
+    # The renderer lives in its own module now (core/markdown.js) so the dialog
+    # and the release notes share one implementation; the page imports it.
+    md = (root / "web/js/core/markdown.js").read_text(encoding="utf-8")
+    assert "export function mdLite" in md and 'dir: "auto"' in md
+    assert 'from "../core/markdown.js"' in page
+    assert "mdLite(c.body)" in page and "pre-wrap" not in page[page.index("const details"):page.index("const details") + 600]
     assert ".cl-li" in (root / "web/css/components.css").read_text(encoding="utf-8")
 
 
