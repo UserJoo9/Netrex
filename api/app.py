@@ -1018,6 +1018,14 @@ def create_app(
 
     async def _dashboard_payload() -> dict[str, Any]:
         await service.sync_recharges()
+        # An abandoned "add person" leaves a nameless row with no devices that
+        # the UI can only draw as "Unknown person" (issue #179). Clear those
+        # here: every path that can orphan one (device removed, device moved to
+        # another person, dialog abandoned) ends up in this payload.
+        try:
+            await database.prune_empty_people()
+        except Exception:  # noqa: BLE001 — cleanup must never break the page
+            log.debug("could not prune empty people", exc_info=True)
         bundle = await database.get_bundle()
         users = await database.list_users()
         devices = await database.list_devices()

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import datetime as _dt
 import ipaddress
 import json
@@ -77,7 +78,8 @@ from quota.service import QuotaService
 from quota.uplinks import UplinkMonitor
 from quota.topology import (check_internet, check_internet_dns, detect_ppp,
                             router_reachable,
-                            diagnose_pppoe, ensure_ppp_peer_options, is_cgnat,
+                            PPP_PEER_OVERRIDES, diagnose_pppoe,
+                            ensure_ppp_peer_options, is_cgnat,
                             probe_router_internet, read_pppoe_journal,
                             restart_pppoe)
 from quota.updater import Updater
@@ -528,8 +530,19 @@ class Gateway:
         self._uplink_task: asyncio.Task | None = None
         self._uplink_started = False
         #: injectable PPPoE dial restarter (tests fake the systemctl calls);
-        #: default quota.topology.restart_pppoe.
-        self._pppoe_restart: Callable[..., dict[str, object]] = restart_pppoe
+        #: default quota.topology.restart_pppoe, wired with the renewal timing
+        #: from config.yaml (wan.renew_*). ``renew_settle_s: 10`` there puts
+        #: the old fixed-settle behaviour back in one line.
+        _wan_cfg = getattr(cfg, "wan", None)
+        _settle = float(getattr(_wan_cfg, "renew_settle_s", 0.0) or 0.0)
+        self._pppoe_restart: Callable[..., dict[str, object]] = functools.partial(
+            restart_pppoe,
+            settle_s=None if _settle <= 0 else _settle,
+            max_tries=int(getattr(_wan_cfg, "renew_max_tries", 1) or 1),
+            ready_wait_s=float(getattr(_wan_cfg, "renew_ready_wait_s", 6.0) or 6.0),
+            retry_delay_s=float(getattr(_wan_cfg, "renew_retry_delay_s", 2.0) or 2.0),
+            read_address=lambda: (detect_ppp("ppp0") or {}).get("local", ""),
+        )
         #: dead-session watchdog (see _wan_dead_session_tick): when the dead
         #: state was first seen, how many re-dials in a row, and the earliest
         #: monotonic time the next re-dial may run.
@@ -996,7 +1009,7 @@ class Gateway:
 
         # -- PPPoE peer options (holdoff + LCP echo, issue #41) ---------------
         try:
-            ensure_ppp_peer_options()
+            ensure_ppp_peer_options(overrides=PPP_PEER_OVERRIDES)
         except Exception:  # noqa: BLE001 — never block startup
             log.debug("ppp peer option check skipped", exc_info=True)
         if getattr(self.cfg.engine, "topology", "lan") == "wan":

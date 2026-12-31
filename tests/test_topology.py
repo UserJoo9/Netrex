@@ -504,3 +504,94 @@ def test_peer_options_include_debug_so_the_journal_shows_auth_and_ipcp(tmp_path)
     assert ensure_ppp_peer_options(str(peer)) is True
     assert "debug" in peer.read_text().split()
     assert ensure_ppp_peer_options(str(peer)) is False       # idempotent
+
+
+# restart_pppoe — the adaptive dial (no fixed settle) -------------------------
+
+def _dial_run(events):
+    def run(argv):
+        if argv[0] == "pgrep":
+            return (1, "")
+        if argv[0] == "conntrack":
+            events.append("conntrack")
+            return (0, "")
+        events.append((argv[1], argv[2] if len(argv) > 2 else ""))
+        return (0, "active\n")
+    return run
+
+
+def test_adaptive_dial_starts_immediately_and_reports_the_address():
+    events = []
+    restart_pppoe("ppp0", run_command=_dial_run(events), sleep=_no_sleep,
+                  read_address=lambda: "197.44.10.9")
+    starts = [e for e in events if e[0] == "start"]
+    assert len(starts) == 1
+    assert not [e for e in events if isinstance(e, tuple) and e[0] == "sleep"], \
+        "no fixed settle in the adaptive path"
+
+
+def test_adaptive_dial_flushes_conntrack_once_the_address_lands():
+    events = []
+    out = restart_pppoe("ppp0", run_command=_dial_run(events), sleep=_no_sleep,
+                        read_address=lambda: "197.44.10.9")
+    assert out["restarted"] is True and out["ip"] == "197.44.10.9"
+    assert "conntrack" in events
+
+
+def test_cgnat_address_is_not_a_working_session():
+    """100.64/10 is the dead pool a second session on the same username gets."""
+    seen = {"n": 0}
+
+    def read():
+        seen["n"] += 1
+        return "100.127.66.162"
+
+    events = []
+    out = restart_pppoe("ppp0", run_command=_dial_run(events), sleep=_no_sleep,
+                        read_address=read, ready_wait_s=1.0, max_tries=1,
+                        settle_s=None)
+    assert out["restarted"] is False
+    assert out["fallback"] is True
+    assert "conntrack" not in events
+    assert seen["n"] > 1, "it must keep looking, not accept the dead address"
+
+
+def test_adaptive_falls_back_to_the_fixed_settle_and_still_wins():
+    calls = {"dial": 0}
+
+    def read():
+        calls["dial"] += 1
+        # the quick dial sees nothing; the fallback dial lands an address
+        return "" if calls["dial"] < 2 else "197.44.10.9"
+
+    events = []
+    out = restart_pppoe("ppp0", run_command=_dial_run(events),
+                        sleep=lambda s: events.append(("sleep", s)),
+                        read_address=read, ready_wait_s=0.0, max_tries=1)
+    assert out["fallback"] is True
+    assert out["restarted"] is True
+    assert out["ip"] == "197.44.10.9"
+    assert [e for e in events if isinstance(e, tuple) and e[0] == "sleep"], \
+        "the fallback must use the old settle wait"
+
+
+def test_fixed_settle_config_restores_the_old_path():
+    events = []
+    out = restart_pppoe("ppp0", run_command=_dial_run(events),
+                        sleep=lambda s: events.append(("sleep", s)),
+                        settle_s=10, read_address=lambda: "197.44.10.9")
+    assert out["attempts"] == 1 and out["fallback"] is False
+    assert ("sleep", 10) in events
+    assert "conntrack" not in events, "the old path flushed nothing"
+
+
+def test_peer_holdoff_is_rewritten_not_left_at_twenty(tmp_path):
+    from quota.topology import PPP_PEER_OVERRIDES
+    peer = tmp_path / "quota-wan"
+    peer.write_text("plugin pppoe.so\nppp0\nholdoff 20\npersist\n")
+    assert ensure_ppp_peer_options(str(peer), overrides=PPP_PEER_OVERRIDES) is True
+    text = peer.read_text()
+    assert "holdoff 5" in text and "holdoff 20" not in text
+    assert "debug" in text  # the missing options are still added
+    assert ensure_ppp_peer_options(str(peer),
+                                   overrides=PPP_PEER_OVERRIDES) is False

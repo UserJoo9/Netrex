@@ -63,7 +63,10 @@
 .cbar{fill:url(#barGrad);transition:opacity .15s}
 .cbar:hover{opacity:.8}
 .cbar.today{fill:var(--accent-2)}
-.ylab{position:absolute;inset-inline-start:0;top:0;bottom:0;display:flex;flex-direction:column;justify-content:space-between;font-size:10.5px;color:var(--text-3);pointer-events:none;padding:0 0 2px;direction:ltr}
+/* The labels sit in a gutter of their own: drawn on top of the plot, the
+   bottom "0 bps" sat exactly where an idle line runs (issue #175). */
+.chart.has-ylab{padding-inline-start:60px}
+.ylab{position:absolute;inset-inline-start:0;top:0;bottom:0;width:54px;display:flex;flex-direction:column;justify-content:space-between;font-size:10.5px;white-space:nowrap;color:var(--text-3);pointer-events:none;padding:0 0 3px;direction:ltr;text-align:start}
 .xlab{display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-3);margin-top:6px;direction:ltr}
 .chart-empty{height:190px;display:grid;place-items:center;color:var(--text-3);font-size:13px;text-align:center}
 .talkers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}

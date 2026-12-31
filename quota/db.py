@@ -1469,6 +1469,36 @@ class Database:
                                     (cur.lastrowid,))
         return _row_to_user(row)  # type: ignore[arg-type]
 
+    async def prune_empty_people(self, older_than_s: float = 60.0) -> int:
+        """Delete people who never got a name and own nothing.
+
+        The "add person" flow can be abandoned between creating the row and
+        adding a device, which leaves a nameless row that the dashboard draws
+        as "Unknown person" forever — and it cannot be removed from the UI
+        because it has no name to click. This clears those rows.
+
+        Deliberately narrow: blank name, no devices, not the protected
+        Gateway account, and at least ``older_than_s`` old so a person being
+        filled in right now is never yanked from under the admin.
+        """
+        cutoff = time.time() - max(0.0, float(older_than_s))
+        rows = await self.conn.execute_fetchall(
+            "SELECT id FROM users WHERE TRIM(COALESCE(name, '')) = '' "
+            "AND protected = 0 AND created_at <= ? "
+            "AND id NOT IN (SELECT user_id FROM devices "
+            "               WHERE user_id IS NOT NULL)",
+            (cutoff,))
+        removed = 0
+        for row in rows:
+            try:
+                await self.delete_user(int(row["id"]), cascade=False)
+                removed += 1
+            except Exception:  # noqa: BLE001 — a raced device keeps its owner
+                continue
+        if removed:
+            log.info("removed %d nameless person(s) with no devices", removed)
+        return removed
+
     async def get_user(self, user_id: int) -> User | None:
         row = await self._fetch_one("SELECT * FROM users WHERE id=?", (user_id,))
         return _row_to_user(row) if row else None

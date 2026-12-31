@@ -116,7 +116,7 @@ function liveCard(ctx, live) {
       const devs = (ov.live?.devices || []).filter((x) => bpsOf(x) > 0).sort((a, c) => bpsOf(c) - bpsOf(a)).slice(0, 3);
       const dmax = bpsOf(devs[0] || {}) || 1;
       body = h("div", {},
-        h("div", { class: "chart", dir: "ltr" }, lineChart(s.map((x) => x.down), s.map((x) => x.up), max), yLabels(max, fmtBps)),
+        h("div", { class: "chart has-ylab", dir: "ltr" }, lineChart(s.map((x) => x.down), s.map((x) => x.up), max), yLabels(max, fmtBps)),
         h("div", { class: "xlab" }, h("span", {}, t("ov.chart.ago")), h("span", {}, t("ov.chart.now"))),
         s.length < 3 ? h("div", { class: "note" }, t("ov.chart.collecting")) : null,
         devs.length ? h("div", { class: "talkers" }, devs.map((x) => h("div", { class: "tk" },

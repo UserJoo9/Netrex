@@ -214,29 +214,8 @@ def probe_router_internet(router_ip: str, interface: str,
 PPPOE_SETTLE_S = 10.0
 
 
-def restart_pppoe(interface: str = "ppp0",
-                  run_command: RunCommand | None = None,
-                  settle_s: float = PPPOE_SETTLE_S,
-                  sleep: Callable[[float], None] = time.sleep) -> dict[str, object]:
-    """Restart the PPPoE dial to renew the public IP (the WAN-tab Restart).
-
-    In WAN mode the box dials the line itself through the ``quota-wan-ppp``
-    systemd unit (pppd in the foreground with ``persist`` — see
-    ``scripts/topology.sh``). Restarting that unit tears the session down and
-    re-dials; on metered Egyptian lines the ISP hands out a fresh public IP on
-    the new session — the same effect as restarting the router. The dial is
-    interrupted for a few seconds while ppp0 comes back up.
-
-    Returns ``{"restarted": bool, "state": "active"|"inactive"|"unknown",
-    "detail": str}`` — ``state`` is ``systemctl is-active``'s answer right
-    after the restart. Never raises: a missing ``systemctl``, no root, or a
-    failed restart degrades to ``restarted=False`` with an honest ``detail``
-    (mirrors :func:`detect_ppp`'s best-effort contract). ``run_command`` is
-    injectable for tests (default: a subprocess).
-    """
-    run = run_command or _default_run_command
-    # stop -> wait for pppd to be really gone -> settle -> start, not `restart`:
-    # see PPPOE_SETTLE_S.
+def _ppp_stop(run: RunCommand, sleep: Callable[[float], None]) -> str:
+    """Stop the dial and wait until pppd is really gone. Returns a stop error."""
     rc, out = run(["systemctl", "stop", "quota-wan-ppp"])
     stop_error = ""
     if rc != 0:
@@ -254,7 +233,11 @@ def restart_pppoe(interface: str = "ppp0",
         if code != 0:
             break
         sleep(1.0)
-    sleep(settle_s)
+    return stop_error
+
+
+def _ppp_start(run: RunCommand, sleep: Callable[[float], None]) -> tuple[bool, str]:
+    """Start the dial, retrying once. Returns (started, detail)."""
     rc, out = run(["systemctl", "start", "quota-wan-ppp"])
     if rc != 0:
         # The dial is stopped and the box has no internet: never leave it so.
@@ -263,18 +246,174 @@ def restart_pppoe(interface: str = "ppp0",
         sleep(2.0)
         rc, out = run(["systemctl", "start", "quota-wan-ppp"])
     if rc != 0:
+        return False, out.strip() or f"systemctl start quota-wan-ppp exited {rc}"
+    return True, ""
+
+
+def _ppp_state(run: RunCommand) -> str:
+    _code, out = run(["systemctl", "is-active", "quota-wan-ppp"])
+    text = (out or "").strip().lower()
+    return text if text in ("active", "inactive") else "unknown"
+
+
+def _wait_usable_address(read_address: Callable[[], str],
+                         sleep: Callable[[float], None],
+                         timeout_s: float) -> str:
+    """Poll for a real address; "" means the session is not usable yet.
+
+    A 100.64/10 address is the dead pool the ISP hands to a SECOND session on
+    the same username — it answers on ppp0 but carries no internet, so it is
+    "not yet", exactly like having no address at all.
+    """
+    waited = 0.0
+    while True:
+        try:
+            address = str(read_address() or "").strip()
+        except Exception:  # noqa: BLE001 — a probe failure is "not yet"
+            address = ""
+        if address and not is_cgnat(address):
+            return address
+        if waited >= max(0.0, timeout_s):
+            return ""
+        sleep(0.5)
+        waited += 0.5
+
+
+def restart_pppoe(interface: str = "ppp0",
+                  run_command: RunCommand | None = None,
+                  settle_s: float | None = None,
+                  sleep: Callable[[float], None] = time.sleep,
+                  *,
+                  max_tries: int = 1,
+                  ready_wait_s: float = 6.0,
+                  retry_delay_s: float = 2.0,
+                  read_address: Callable[[], str] | None = None,
+                  flush_conntrack: Callable[[], None] | None = None
+                  ) -> dict[str, object]:
+    """Restart the PPPoE dial to renew the public IP (the WAN-tab Restart).
+
+    In WAN mode the box dials the line itself through the ``quota-wan-ppp``
+    systemd unit (pppd in the foreground with ``persist`` — see
+    ``scripts/topology.sh``). Restarting that unit tears the session down and
+    re-dials; on metered Egyptian lines the ISP hands out a fresh public IP on
+    the new session — the same effect as restarting the router.
+
+    Two strategies:
+
+    * **Adaptive** (``settle_s=None``, the default): dial as soon as the old
+      pppd is gone and watch ppp0 for a usable address. No address, or a
+      100.64/10 one, means the ISP still holds the old session, so stop and
+      try again (``max_tries``, ``retry_delay_s`` apart). When every attempt
+      fails it falls back to the old fixed settle, so a box whose ISP is slow
+      to release the session ends up exactly where it would have anyway
+      instead of hunting.
+    * **Fixed** (``settle_s=<seconds>``): the old behaviour — stop, sleep,
+      start. ``wan.renew_settle_s`` in config.yaml selects it (set 10 to
+      restore the pre-adaptive path in one line).
+
+    ``read_address`` reads the current ppp0 address (production passes
+    :func:`detect_ppp`); without it the dial still goes out immediately after
+    the old pppd is gone, but nothing can be checked or retried.
+    ``flush_conntrack`` clears stale NAT entries once a usable address lands
+    (default: ``conntrack -F``).
+
+    Returns ``{"restarted": bool, "state": ..., "detail": str, "ip": str,
+    "attempts": int, "fallback": bool}``. Never raises: a missing
+    ``systemctl``, no root, or a failed restart degrades to
+    ``restarted=False`` with an honest ``detail``.
+    """
+    run = run_command or _default_run_command
+    adaptive = settle_s is None
+    legacy_settle = PPPOE_SETTLE_S if adaptive else max(0.0, float(settle_s))
+
+    def flush() -> None:
+        if flush_conntrack is not None:
+            try:
+                flush_conntrack()
+            except Exception:  # noqa: BLE001 — never fail a renewal on this
+                log.debug("conntrack flush failed", exc_info=True)
+            return
+        code, out = run(["conntrack", "-F"])
+        if code != 0:
+            log.debug("conntrack -F exited %s: %s", code, out.strip())
+
+    stop_error = _ppp_stop(run, sleep)
+
+    if not adaptive:
+        sleep(legacy_settle)
+        started, detail = _ppp_start(run, sleep)
+        if not started:
+            return {"restarted": False, "state": "unknown", "stage": "service",
+                    "detail": detail or stop_error, "ip": "", "attempts": 1,
+                    "fallback": False}
+        return {"restarted": True, "state": _ppp_state(run),
+                "detail": _ok_detail(interface, stop_error), "ip": "",
+                "attempts": 1, "fallback": False}
+
+    if read_address is None:
+        # No way to judge the session: dial straight away, exactly once.
+        started, detail = _ppp_start(run, sleep)
+        if not started:
+            return {"restarted": False, "state": "unknown", "stage": "service",
+                    "detail": detail or stop_error, "ip": "", "attempts": 1,
+                    "fallback": False}
+        return {"restarted": True, "state": _ppp_state(run),
+                "detail": _ok_detail(interface, stop_error), "ip": "",
+                "attempts": 1, "fallback": False}
+
+    tries = max(1, int(max_tries))
+    for attempt in range(1, tries + 1):
+        started, detail = _ppp_start(run, sleep)
+        if not started:
+            return {"restarted": False, "state": "unknown", "stage": "service",
+                    "detail": detail or stop_error, "ip": "", "attempts": attempt,
+                    "fallback": False}
+        address = _wait_usable_address(read_address, sleep, ready_wait_s)
+        if address:
+            flush()
+            return {"restarted": True, "state": _ppp_state(run),
+                    "detail": _ok_detail(interface, stop_error) +
+                              f" (fresh address after {attempt} dial"
+                              f"{'' if attempt == 1 else 's'})",
+                    "ip": address, "attempts": attempt, "fallback": False}
+        log.info("wan renew: no usable address after dial %d — the ISP is "
+                 "still holding the old session", attempt)
+        if attempt < tries:
+            _ppp_stop(run, sleep)
+            sleep(retry_delay_s)
+
+    # Every quick attempt hit the ISP's session hold: do it the old way.
+    log.warning("wan renew: quick dial did not land a usable address — "
+                "falling back to the %ss settle", legacy_settle)
+    _ppp_stop(run, sleep)
+    sleep(legacy_settle)
+    started, detail = _ppp_start(run, sleep)
+    if not started:
         return {"restarted": False, "state": "unknown", "stage": "service",
-                "detail": out.strip() or stop_error or
-                f"systemctl start quota-wan-ppp exited {rc}"}
-    code, out2 = run(["systemctl", "is-active", "quota-wan-ppp"])
-    text = (out2 or "").strip().lower()
-    state = text if text in ("active", "inactive") else "unknown"
+                "detail": detail or stop_error, "ip": "", "attempts": tries,
+                "fallback": True}
+    address = _wait_usable_address(read_address, sleep, ready_wait_s)
+    if not address:
+        return {"restarted": False, "state": _ppp_state(run),
+                "stage": "address", "attempts": tries, "fallback": True,
+                "ip": "",
+                "detail": ("The dial restarted but the line came back without "
+                           "a usable address. Check the ISP side (account in "
+                           "use elsewhere, line down) and the WAN log.")}
+    flush()
+    return {"restarted": True, "state": _ppp_state(run),
+            "detail": _ok_detail(interface, stop_error) +
+                      " (after the fallback settle)", "ip": address,
+            "attempts": tries, "fallback": True}
+
+
+def _ok_detail(interface: str, stop_error: str) -> str:
     detail = (f"quota-wan-ppp restarted — the PPPoE session re-dialed "
               f"on {interface} (a fresh public IP if the ISP rotates "
               f"it per session)")
     if stop_error:
         detail += f" (stopping first reported: {stop_error})"
-    return {"restarted": True, "state": state, "detail": detail}
+    return detail
 
 
 #: Seconds to wait for the old pppd to exit after ``systemctl stop``.
@@ -418,17 +557,24 @@ def is_cgnat(address: str) -> bool:
 #: ``debug`` makes pppd log every LCP/auth/IPCP packet to the journal (the
 #: password is hidden by ``hide-password``), so a dial that dies before it
 #: gets an address shows WHY (auth refused, no LCP reply, ...) next time.
-PPP_PEER_OPTIONS = ("holdoff 20", "lcp-echo-interval 10", "lcp-echo-failure 6",
+PPP_PEER_OPTIONS = ("holdoff 5", "lcp-echo-interval 10", "lcp-echo-failure 6",
                     "debug")
+#: Values to force onto an EXISTING peer file. ``holdoff`` was 20 s, which is
+#: most of a failed dial's cost: pppd sat idle for 20 s after one refusal
+#: before trying again. 5 s keeps the renewal's worst case close to a working
+#: dial while still leaving the ISP's server alone.
+PPP_PEER_OVERRIDES = {"holdoff": "5"}
 
 
 def ensure_ppp_peer_options(path: str = "/etc/ppp/peers/quota-wan",
-                            options: tuple[str, ...] = PPP_PEER_OPTIONS) -> bool:
+                            options: tuple[str, ...] = PPP_PEER_OPTIONS,
+                            overrides: dict[str, str] | None = None) -> bool:
     """Add any missing ``options`` to an existing pppd peer file.
 
     Boxes set up before these options existed keep their old peer file until
     the next WAN apply; this brings them in line at startup (golden rule 8).
-    An option whose keyword is already present (any value) is left alone.
+    An option whose keyword is already present is left alone UNLESS it is
+    listed in ``overrides``, whose value is written over the old one.
     Returns True when the file was changed. Never raises; a missing or
     unreadable file is a no-op (LAN mode, tests).
     """
@@ -440,11 +586,25 @@ def ensure_ppp_peer_options(path: str = "/etc/ppp/peers/quota-wan",
     present = {line.split()[0] for line in text.splitlines()
                if line.strip() and not line.lstrip().startswith("#")}
     missing = [opt for opt in options if opt.split()[0] not in present]
-    if not missing:
+    # An option that exists with an OLD value (holdoff 20) is rewritten, not
+    # left alone: a stale value there is the whole point of the override.
+    lines = text.rstrip("\n").splitlines()
+    changed = False
+    for index, line in enumerate(lines):
+        parts = line.split(None, 1)
+        if not parts or parts[0] not in (overrides or {}):
+            continue
+        want = overrides[parts[0]]
+        if parts[1:] != [want]:
+            lines[index] = f"{parts[0]} {want}"
+            changed = True
+    if not missing and not changed:
         return False
+    body = "\n".join(lines)
+    if missing:
+        body += "\n" + "\n".join(missing)
     try:
-        peer.write_text(text.rstrip("\n") + "\n" + "\n".join(missing) + "\n",
-                        encoding="utf-8")
+        peer.write_text(body + "\n", encoding="utf-8")
     except OSError as exc:
         log.warning("could not update %s: %s", path, exc)
         return False

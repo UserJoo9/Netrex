@@ -655,6 +655,28 @@ class BackupConfig:
 
 
 @dataclass
+class WanConfig:
+    """PPPoE renewal timing (the WAN tab's "renew public IP").
+
+    ``renew_settle_s`` is the one-line rollback: leave it at 0 for the
+    adaptive dial (start as soon as the old pppd is gone, treat a missing or
+    100.64/10 address as "the ISP still holds the session", retry, and only
+    then fall back to the old fixed wait). Set it to 10 to restore exactly
+    the old behaviour, or any other number for a fixed wait of that length.
+    """
+
+    #: Seconds to wait between stopping and starting the dial. 0 = adaptive.
+    renew_settle_s: float = 0.0
+    #: Dial attempts before falling back to the fixed settle above.
+    renew_max_tries: int = 1
+    #: How long one attempt gets to produce a usable address before it is
+    #: treated as "the old session is still alive".
+    renew_ready_wait_s: float = 6.0
+    #: Gap between attempts (only used when renew_max_tries > 1).
+    renew_retry_delay_s: float = 2.0
+
+
+@dataclass
 class Config:
     db_path: str = "data/quota.db"
     log_file: str = "logs/quota.log"
@@ -672,6 +694,7 @@ class Config:
     updates: UpdateConfig = field(default_factory=UpdateConfig)
     firewall: FirewallConfig = field(default_factory=FirewallConfig)
     waf: WafConfig = field(default_factory=WafConfig)
+    wan: WanConfig = field(default_factory=WanConfig)
     migration: MigrationConfig = field(default_factory=MigrationConfig)
     backup: BackupConfig = field(default_factory=BackupConfig)
     timezone: str = ""  # empty => system local timezone
