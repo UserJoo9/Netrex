@@ -1115,3 +1115,8 @@ class UpnpRemove(BaseModel):
 class IpReputationConfig(BaseModel):
     """Body of POST /api/wan/ip-reputation — the avoid-reputation switch."""
     enabled: bool = False
+
+
+class WanAutoFallbackConfig(BaseModel):
+    """Body of POST /api/wan/auto-fallback — the automatic LAN fall-back switch."""
+    enabled: bool = True

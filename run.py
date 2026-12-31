@@ -4344,6 +4344,16 @@ class Gateway:
             rep = await self.service.get_ip_reputation_config()
         except Exception:  # noqa: BLE001 — the tab must still render
             rep = {"enabled": False, "stored": 0, "max_attempts": 6}
+        # Issue #185: the automatic LAN fall-back switch. Carried in both
+        # branches for the same reason as the reputation switch: the tab reads
+        # this snapshot, and a control that is not here redraws from its
+        # default after every save.
+        try:
+            auto_fallback = (
+                await self.database.get_setting("wan_auto_fallback", "1")) != "0"
+        except Exception:  # noqa: BLE001
+            auto_fallback = True
+        out["auto_fallback"] = auto_fallback
         if effective == "wan" or configured == "wan":
             renew = await self.service.get_wan_renew_config()
             out["renew_enabled"] = renew["enabled"]

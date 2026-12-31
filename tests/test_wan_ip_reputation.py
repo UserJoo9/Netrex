@@ -300,3 +300,58 @@ def test_manual_renew_shows_the_new_time_immediately(tmp_path, monkeypatch):
     finally:
         loop.run_until_complete(gw.shutdown())
         loop.close()
+
+
+# -- the automatic LAN fall-back switch (issue #185) -------------------------
+
+def test_auto_fallback_switch_is_reported_in_the_wan_snapshot(tmp_path):
+    """The WAN tab reads this snapshot: a switch that is not carried there
+    redraws from its default after every save."""
+    gw, loop = _gw(tmp_path)
+    try:
+        loop.run_until_complete(
+            gw.database.set_setting("wan_auto_fallback", "0"))
+        status = loop.run_until_complete(gw._wan_status())
+        assert status["auto_fallback"] is False
+
+        loop.run_until_complete(
+            gw.database.set_setting("wan_auto_fallback", "1"))
+        status = loop.run_until_complete(gw._wan_status())
+        assert status["auto_fallback"] is True
+
+        loop.run_until_complete(
+            gw.database.set_setting("wan_auto_fallback", ""))
+        assert loop.run_until_complete(gw._wan_status())["auto_fallback"] is True
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()
+
+
+def test_auto_fallback_off_stops_the_switch_to_lan(tmp_path):
+    """With the switch off the box must never leave WAN mode on its own, even
+    after a long line drop with the router proven online."""
+    gw, loop = _gw(tmp_path)
+    switched = []
+    try:
+        loop.run_until_complete(
+            gw.database.set_setting("wan_auto_fallback", "0"))
+        gw.topology_manager = object()
+        gw._router_online_streak = 99
+        gw._router_online = True
+
+        async def _probe(*_a, **_k):
+            return True
+
+        gw._router_probe = _probe
+
+        class _Mgr:
+            async def apply(self, *_a, **_k):
+                switched.append(1)
+        gw.topology_manager = _Mgr()
+        status = {"topology": "wan", "ppp0": "down", "internet": False}
+        loop.run_until_complete(gw._wan_fallback_tick(status, now=1000.0))
+        loop.run_until_complete(gw._wan_fallback_tick(status, now=1400.0))
+        assert switched == [], "the switch is off: it must not change mode"
+    finally:
+        loop.run_until_complete(gw.shutdown())
+        loop.close()

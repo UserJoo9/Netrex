@@ -275,6 +275,10 @@ export default function wanCard(ctx) {
   const saveRep = run(async (on) => { await api.post("/api/wan/ip-reputation", { enabled: on }); ctx.touch(); }, t("q.saved"));
   const clearRep = run(async () => { await api.post("/api/wan/ip-reputation/clear", {}); ctx.touch(); }, t("i.rep.cleared"));
   const saveAuto = run(async () => { await api.post("/api/wan/renew-config", { enabled: s.auto.enabled, minutes: Math.max(5, s.auto.minutes || 15) }); s.auto = null; }, t("q.saved"));
+  // Issue #185: a bridged router means an automatic LAN switch leaves the whole
+  // house offline with no way back when the line returns, so the admin needs to
+  // be able to forbid it.
+  const saveFallback = run(async (on) => { await api.post("/api/wan/auto-fallback", { enabled: on }); ctx.touch(); }, t("q.saved"));
 
   const working = s.applying || s.testing || (s.prog && !s.prog.done && !s.prog.fail);
   // Nothing to apply: no edits, the switch matches the saved mode, and (in WAN) the line is healthy.
@@ -327,7 +331,14 @@ export default function wanCard(ctx) {
         : rep.gave_up ? t("i.rep.gaveup").replace("{a}", String(rep.attempts || 0)).replace("{n}", String(rep.stored || 0))
         : t("i.rep.state").replace("{n}", String(rep.stored || 0)).replace("{a}", String(rep.attempts || 0)).replace("{ip}", rep.last_ip || "—")),
       h("div", { class: "fa", style: { "margin-top": "10px" } },
-        h("button", { type: "button", class: "btn ghost sm", disabled: !rep.stored || s.busy, onclick: clearRep }, t("i.rep.clear"))))];
+        h("button", { type: "button", class: "btn ghost sm", disabled: !rep.stored || s.busy, onclick: clearRep }, t("i.rep.clear"))),
+      // The mode guard belongs to the whole card, not to the reputation
+      // block, so it sits after it, behind its own divider (issue #185).
+      h("div", { style: { "border-top": "1px solid var(--line)", margin: "16px 0 12px" } }),
+      h("div", { class: "row-sw" },
+        h("div", {}, h("b", {}, t("i.fallback")), h("span", { class: "sub" }, t("i.fallback.d"))),
+        sw(w.auto_fallback !== false, t("i.fallback"), () => saveFallback(w.auto_fallback === false), s.busy)),
+      h("p", { class: "sub", style: { "margin-top": "6px" } }, t("i.fallback.warn")))];
 
   return h("section", { class: "card c12" },
     h("header", { class: "card-h" }, h("div", {}, h("h3", {}, t("wan.title")), h("span", { class: "sub" }, t("wan.sub"))),

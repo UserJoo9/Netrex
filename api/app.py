@@ -60,6 +60,7 @@ from api.schemas import (BundleUpdate, ConsumptionSpoofRequest, DeviceCreate, Fi
                          GuestVoucherReveal,
                          UplinkFailoverUpdate,
                          HistoryDelete, Ipv6ToggleRequest, IpReputationConfig,
+                         WanAutoFallbackConfig,
                          LoginRequest, LoginSettingsUpdate, MacListsUpdate,
                          MilestoneNotify, MilestoneDailyPlan,
                          NetworkUpdate, PasskeyFinish, PasskeyRename, PasswordUpdate, ProfileUpdate, RechargeCreate, SetupComplete,
@@ -3085,6 +3086,27 @@ def create_app(
         status = getattr(holder.get(), "wan_status", None)
         if isinstance(status, dict) and status:
             status["ip_reputation"] = dict(payload)
+
+    @app.post("/api/wan/auto-fallback", dependencies=[Depends(_require_auth)])
+    async def set_wan_auto_fallback(body: WanAutoFallbackConfig) -> dict[str, Any]:
+        """Turn the automatic LAN fall-back on or off (issue #185).
+
+        On (default): when ppp0 has been down for five minutes and the router
+        provably has internet, the box switches itself to LAN mode so the
+        house stays online. Off: the box keeps trying the line and never
+        switches on its own — the right choice when the router is bridged,
+        because then a LAN switch leaves nobody with internet and the line
+        coming back does not recover it by itself.
+        """
+        enabled = bool(body.enabled)
+        await database.set_setting("wan_auto_fallback", "1" if enabled else "0")
+        _publish_wan_status(auto_fallback=enabled)
+        await database.add_event(
+            "Automatic return to LAN mode is ON: a long line drop switches the "
+            "box so the house stays online" if enabled else
+            "Automatic return to LAN mode is OFF: the box keeps trying the "
+            "line and never switches on its own", "info")
+        return {"enabled": enabled}
 
     @app.post("/api/wan/ip-reputation", dependencies=[Depends(_require_auth)])
     async def set_ip_reputation(body: IpReputationConfig) -> dict[str, Any]:

@@ -351,6 +351,7 @@ export default {
   "i.ppp": "Link",
   "i.peer": "ISP gateway",
   "i.last": "Last renewed",
+  "i.fallback": "Return to LAN mode on its own", "i.fallback.d": "When the line stays down for five minutes and the router proves it has internet, the box switches itself to LAN mode so the house stays online.", "i.fallback.warn": "Turn this off if the router is bridged: the box then keeps trying the line and never switches by itself, so the internet comes back the moment the line does.",
   "i.rep": "Avoid IP reputation", "i.rep.d": "When on, every renewal keeps re-dialling until the line comes back on an address this box has never held, so a provider that hands back a flagged address is not accepted. Every address the box holds is remembered for the comparison.", "i.rep.on": "Only accept an address never used before", "i.rep.warn": "Warning: this makes the IP change take longer — each dial drops the internet for a few seconds.", "i.rep.state": "Stored addresses: {n} · last change: {a} dial(s) · current address: {ip}", "i.rep.searching": "Searching for an address this box has never had…", "i.rep.gaveup": "No unseen address after {a} dial(s) — the current line was kept so the internet stays up. Stored addresses: {n}.", "i.rep.clear": "Clear stored base", "i.rep.cleared": "Stored addresses cleared",
   "i.renew": "Renew public IP",
   "i.renew.d": "Re-dials the line to get a fresh IP. Internet drops for a few seconds.",
