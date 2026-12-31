@@ -6,6 +6,63 @@ language: what changed and how it affects you.
 _(For developers: versions live in `quota/version.py`; a release tag must
 match it. Release notes are composed from a version's section below.)_
 
+## [0.7.6] — 2026-12-31
+
+### Added
+- **A switch for the automatic return to LAN mode.** When the line stayed down for five minutes and
+  the router proved it had internet, the box switched itself to LAN mode so the house kept working.
+  On a bridged router that is the wrong move: the line coming back does not restore a bridged
+  router, so nobody has internet until someone switches WAN mode back by hand. The WAN tab now
+  carries "Return to LAN mode on its own", on by default, and turning it off means the box keeps
+  trying the line and never changes mode by itself.
+
+### Changed
+- **Renewing the public IP takes a shorter bite out of the internet.** The dial used to wait a fixed
+  ten seconds before reconnecting, because the provider keeps the old session alive briefly and an
+  instant redial lands on a dead address. It now redials as soon as the old session is gone and
+  watches for a real address; a missing address, or the 100.64/10 pool the provider hands to a
+  second session, counts as "not yet" and it tries again, then falls back to the old timed wait so a
+  slow provider ends up exactly where it did before. Stale connection tracking is cleared once the
+  new address lands. `wan.renew_settle_s: 10` in config.yaml restores the old behaviour in one line.
+
+### Fixed
+- **The "avoid IP reputation" switch said "saved" and then showed off again.** The switch was stored
+  correctly, but the WAN tab drew it from a snapshot that reported it as off in LAN mode, and in LAN
+  mode the click did nothing at all. The saved value is now reported in every mode, and where the box
+  has no line to renew the switch is shown disabled with the reason instead of swallowing the click.
+- **Saving a static lease or an uplink could say "saved" without applying anything.** Both now read
+  the result back and report the real failure instead of a success message from the request alone.
+- **The Ultra ad-blocker list was loading about a third of what it should.** Its main source moved in
+  August and answered 404, so the tier quietly ran on roughly 124,000 domains instead of 350,000.
+- **An abandoned "add person" stayed behind as "Unknown person" forever.** A person with no name and
+  no devices is now removed automatically.
+- **The "add device" dialog opened with one enormous empty option and no MAC validation.**
+- **The Gateway box header sat flush against the card edge.**
+- **The chart's "0 bps" label sat on top of the trace.** The axis labels now have their own gutter, so
+  an idle line no longer runs through the text.
+
+### بالعربي
+- **مفتاح جديد: الرجوع التلقائي لوضع LAN.** قبل كده، لو الخط قعد واقف خمس دقايق والراوتر مأكد إن عنده
+  إنترنت، الجهاز كان بيرجع لوضع LAN لوحده. ده غلط لو الراوتر على وضع Bridge: الخط لما يرجع مش بيرجّع
+  الراوتر الشغّال Bridge، فالبيت بيفضل من غير نت لحد ما حد يرجّع وضع WAN بإيده. المفتاح بقى في صفحة
+  الإنترنت، شغّال افتراضيًا، ولو قفلته الجهاز بيفضل يحاول على الخط ومش بيغيّر الوضع لوحده.
+- **تغيير عنوان الـ IP بقى بياخد وقت أقل من غير نت.** كان بيستنى ١٠ ثواني ثابتة قبل ما يعيد الاتصال،
+  عشان الشبكة بتسيب الجلسة القديمة شوية. بقى بيعيد الاتصال أول ما الجلسة القديمة تخرج، ولو العنوان
+  لسه مش جاهز أو جه من الـ pool الميت (100.64/10) بيحاول تاني، وبعدين يرجع للانتظار القديم عشان
+  الخط البطيء ميتأثرش. ولو عايز ترجّع السلوك القديم: `wan.renew_settle_s: 10` في config.yaml.
+- **مفتاح "تجنب سمعة الـ IP" كان بيقول "تم الحفظ" وبعدين يرجع مقفول.** القيمة كانت بتتحفظ فعلًا، بس
+  الصفحة كانت بتقراها من مكان بيقول إنها مقفولة في وضع LAN، وفي وضع LAN الضغط على المفتاح ما كانش
+  بيعمل حاجة أصلًا. دلوقتي القيمة بتظهر في كل الأوضاع، ولو الجهاز مش هو اللي بيمسك الخط المفتاح بيبان
+  مقفول ومكتوب جنبه السبب.
+- **حفظ حجز عنوان ثابت أو الأبلينك كان ممكن يقول "تم الحفظ" من غير ما يتطبق حاجة.** الاتنين بقوا
+  بيقرّوا النتيجة بعد الحفظ ويقولوا الخطأ الحقيقي بدل رسالة نجاح من الطلب لوحده.
+- **قايمة Ultra للحجب كانت بتحمّل ثلث اللي المفروض.** المصدر الأساسي اتغيّر في أغسطس وبقى بيرجع 404،
+  فالقايمة كانت شغالة على حوالي ١٢٤ ألف دومين بدل ٣٥٠ ألف.
+- **شخص فاضي من غير اسم كان بيفضل "شخص غير معروف" للأبد.** دلوقتي بيتشال لوحده.
+- **نافذة "إضافة جهاز" كانت بتفتح بقايمة فاضية ضخمة ومن غير تحقق من الـ MAC.**
+- **عنوان قسم Gateway كان لازق في حرف الكارت.**
+- **كلمة "0 bps" على الرسم كانت فوق الخط.** المحور بقى ليه مساحة لوحده والخط مش بيعدي على الكلام.
+
 ## [0.7.5] — 2026-12-30
 
 ### Added
